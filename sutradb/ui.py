@@ -22,6 +22,6 @@ def _load_workbench_template() -> str:
         ) from exc
 
 
-def get_dashboard_html(version: str = "5.5.0") -> str:
+def get_dashboard_html(version: str = "5.6.0") -> str:
     """Returns the standalone HTML/CSS/JS developer workbench string."""
     return _load_workbench_template().replace("__VERSION__", version)
