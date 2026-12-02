@@ -1,20 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher;
 use roaring::RoaringBitmap;
 
+use crate::bm25::{Analyzer, AnalyzerConfig, BM25Index};
 use crate::colbert::ColbertCentroids;
 use crate::distance::pq::PQCodebook;
 use crate::distance::{BQArena, Metric, PQArena};
 use crate::error::SutraError;
+use crate::filter::SecondaryMetadataIndex;
 use crate::index::hnsw::{HNSWConfig, HNSWIndex};
 use crate::index::ivf::{IVFConfig, IVFIndex};
 
 pub const IDX_MAGIC: &[u8; 8] = b"SUTRAIDX";
-pub const IDX_VERSION: u32 = 1;
+pub const IDX_VERSION_V1: u32 = 1;
+pub const IDX_VERSION: u32 = 2;
 pub const IDX_HEADER_SIZE: usize = 64;
 
 const SECTION_HNSW: u8 = 1;
@@ -22,6 +25,9 @@ const SECTION_IVF: u8 = 2;
 const SECTION_BQ: u8 = 3;
 const SECTION_PQ: u8 = 4;
 const SECTION_COLBERT_CENTROIDS: u8 = 5;
+const SECTION_METADATA_INDEX: u8 = 6;
+const SECTION_BM25: u8 = 7;
+const SECTION_DOC_DIRECTORY: u8 = 8;
 
 /// Returns the canonical index sidecar path `<primary>.idx` (e.g. `foo.sutra.idx`).
 pub fn index_sidecar_path<P: AsRef<Path>>(primary_path: P) -> PathBuf {
@@ -36,6 +42,22 @@ fn temp_sidecar_path(idx_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Borrowed document directory metadata for lazy mmap `.sutra` payload decoding.
+pub struct PersistedDocDirectory<'a> {
+    pub ids: &'a [String],
+    pub namespaces: Vec<(u32, &'a str)>,
+    pub payload_offsets: &'a [(u64, u32)],
+    pub multimodal_docs: &'a RoaringBitmap,
+}
+
+/// Owned document directory restored from `SUTRAIDX v2`.
+pub struct DocDirectory {
+    pub ids: Vec<String>,
+    pub namespaces: HashMap<usize, String>,
+    pub payload_offsets: Vec<(u64, u32)>,
+    pub multimodal_docs: RoaringBitmap,
+}
+
 /// Borrowed references to all optional built/trained indexes for persistence.
 pub struct PersistedIndexes<'a> {
     pub hnsw: Option<&'a HNSWIndex>,
@@ -43,6 +65,9 @@ pub struct PersistedIndexes<'a> {
     pub bq: Option<(&'a BQArena, Option<&'a [f32]>)>,
     pub pq: Option<(&'a PQArena, &'a PQCodebook)>,
     pub colbert_centroids: Option<(usize, &'a ColbertCentroids)>,
+    pub metadata_index: Option<&'a SecondaryMetadataIndex>,
+    pub bm25: Option<&'a BM25Index>,
+    pub doc_directory: Option<PersistedDocDirectory<'a>>,
     pub dirty_index: bool,
 }
 
@@ -53,6 +78,9 @@ impl<'a> PersistedIndexes<'a> {
             && self.bq.is_none()
             && self.pq.is_none()
             && self.colbert_centroids.is_none()
+            && self.metadata_index.is_none()
+            && self.bm25.is_none()
+            && self.doc_directory.is_none()
     }
 }
 
@@ -63,6 +91,9 @@ pub struct RestoredIndexes {
     pub bq: Option<(BQArena, Option<Vec<f32>>)>,
     pub pq: Option<(PQArena, PQCodebook)>,
     pub colbert_centroids: Option<(usize, ColbertCentroids)>,
+    pub metadata_index: Option<SecondaryMetadataIndex>,
+    pub bm25: Option<BM25Index>,
+    pub doc_directory: Option<DocDirectory>,
     pub dirty_index: bool,
 }
 
@@ -117,6 +148,19 @@ impl<'a> ByteReader<'a> {
     fn read_f64(&mut self) -> Result<f64, SutraError> {
         let b = self.read_exact(8)?;
         Ok(f64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, SutraError> {
+        let b = self.read_exact(4)?;
+        Ok(f32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_string(&mut self) -> Result<String, SutraError> {
+        let len = self.read_usize_checked()?;
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| SutraError::InvalidHeader("Invalid UTF-8 string in index section".into()))
     }
 
     fn read_usize_checked(&mut self) -> Result<usize, SutraError> {
@@ -566,7 +610,375 @@ fn decode_colbert_centroids(payload: &[u8]) -> Result<(usize, ColbertCentroids),
     ))
 }
 
-fn write_section(file: &mut File, tag: u8, payload: &[u8]) -> Result<(), SutraError> {
+fn push_string(out: &mut Vec<u8>, s: &str) -> Result<(), SutraError> {
+    let bytes = s.as_bytes();
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| SutraError::InvalidHeader("String length overflows u32".into()))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn push_roaring(out: &mut Vec<u8>, bm: &RoaringBitmap) -> Result<(), SutraError> {
+    let len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    bm.serialize_into(&mut *out)
+        .map_err(|e| SutraError::Serialization(e.to_string()))?;
+    let payload_len = u32::try_from(out.len() - len_pos - 4)
+        .map_err(|_| SutraError::InvalidHeader("RoaringBitmap length overflows u32".into()))?;
+    out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+    Ok(())
+}
+
+fn read_roaring(r: &mut ByteReader<'_>) -> Result<RoaringBitmap, SutraError> {
+    let len = r.read_usize_checked()?;
+    let bytes = r.read_exact(len)?;
+    RoaringBitmap::deserialize_from(bytes)
+        .map_err(|e| SutraError::InvalidHeader(format!("Corrupt RoaringBitmap: {}", e)))
+}
+
+fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraError> {
+    let mut out = Vec::with_capacity(4096);
+    let doc_count = u32::try_from(idx.doc_count())
+        .map_err(|_| SutraError::InvalidHeader("Metadata index doc_count overflows u32".into()))?;
+    out.extend_from_slice(&doc_count.to_le_bytes());
+    push_roaring(&mut out, idx.all_docs())?;
+
+    let cat = idx.categorical_map();
+    out.extend_from_slice(&(cat.len() as u32).to_le_bytes());
+    for (field, val_map) in cat {
+        push_string(&mut out, field)?;
+        out.extend_from_slice(&(val_map.len() as u32).to_le_bytes());
+        for (val, bm) in val_map {
+            push_string(&mut out, val)?;
+            push_roaring(&mut out, bm)?;
+        }
+    }
+
+    let num = idx.numerical_map();
+    out.extend_from_slice(&(num.len() as u32).to_le_bytes());
+    for (field, btree) in num {
+        push_string(&mut out, field)?;
+        out.extend_from_slice(&(btree.len() as u32).to_le_bytes());
+        for (&sort_key, bm) in btree {
+            out.extend_from_slice(&sort_key.to_le_bytes());
+            push_roaring(&mut out, bm)?;
+        }
+    }
+
+    let exists = idx.field_exists_map();
+    out.extend_from_slice(&(exists.len() as u32).to_le_bytes());
+    for (field, bm) in exists {
+        push_string(&mut out, field)?;
+        push_roaring(&mut out, bm)?;
+    }
+
+    Ok(out)
+}
+
+fn decode_metadata_index(payload: &[u8]) -> Result<SecondaryMetadataIndex, SutraError> {
+    let mut r = ByteReader::new(payload);
+    let doc_count = r.read_usize_checked()?;
+    let all_docs = read_roaring(&mut r)?;
+
+    let cat_fields = r.read_usize_checked()?;
+    let mut categorical = HashMap::with_capacity(cat_fields);
+    for _ in 0..cat_fields {
+        let field = r.read_string()?;
+        let val_count = r.read_usize_checked()?;
+        let mut val_map = HashMap::with_capacity(val_count);
+        for _ in 0..val_count {
+            let val = r.read_string()?;
+            let bm = read_roaring(&mut r)?;
+            val_map.insert(val, bm);
+        }
+        categorical.insert(field, val_map);
+    }
+
+    let num_fields = r.read_usize_checked()?;
+    let mut numerical = HashMap::with_capacity(num_fields);
+    for _ in 0..num_fields {
+        let field = r.read_string()?;
+        let key_count = r.read_usize_checked()?;
+        let mut btree = BTreeMap::new();
+        for _ in 0..key_count {
+            let sort_key = r.read_u64()?;
+            let bm = read_roaring(&mut r)?;
+            btree.insert(sort_key, bm);
+        }
+        numerical.insert(field, btree);
+    }
+
+    let exists_fields = r.read_usize_checked()?;
+    let mut field_exists = HashMap::with_capacity(exists_fields);
+    for _ in 0..exists_fields {
+        let field = r.read_string()?;
+        let bm = read_roaring(&mut r)?;
+        field_exists.insert(field, bm);
+    }
+
+    if r.remaining() != 0 {
+        return Err(SutraError::InvalidHeader(
+            "Trailing bytes in metadata index section".into(),
+        ));
+    }
+
+    Ok(SecondaryMetadataIndex::from_persisted(
+        categorical,
+        numerical,
+        field_exists,
+        all_docs,
+        doc_count,
+    ))
+}
+
+fn encode_bm25(bm25: &BM25Index) -> Result<Vec<u8>, SutraError> {
+    let mut out = Vec::with_capacity(8192);
+    out.extend_from_slice(&bm25.k1.to_le_bytes());
+    out.extend_from_slice(&bm25.b.to_le_bytes());
+
+    let cfg = &bm25.analyzer.config;
+    out.push(u8::from(cfg.lowercase));
+    out.push(u8::from(cfg.stemmer));
+    out.push(u8::from(cfg.stopwords));
+    out.push(u8::from(cfg.split_identifiers));
+    out.push(u8::from(cfg.cjk_bigrams));
+    push_string(&mut out, &cfg.language)?;
+
+    out.extend_from_slice(&bm25.doc_count.to_le_bytes());
+    out.extend_from_slice(&bm25.total_length.to_le_bytes());
+    out.extend_from_slice(&(bm25.stale_postings() as u64).to_le_bytes());
+
+    let slots = bm25.doc_lengths.len();
+    if bm25.doc_active.len() != slots || bm25.doc_generations.len() != slots {
+        return Err(SutraError::InvalidHeader("BM25 parallel array length mismatch".into()));
+    }
+    let slots_u32 = u32::try_from(slots)
+        .map_err(|_| SutraError::InvalidHeader("BM25 slot_count overflows u32".into()))?;
+    out.extend_from_slice(&slots_u32.to_le_bytes());
+    push_u32_slice(&mut out, &bm25.doc_lengths);
+    push_u32_slice(&mut out, &bm25.doc_generations);
+
+    let packed_len = slots.div_ceil(8);
+    let active_start = out.len();
+    out.resize(active_start + packed_len, 0u8);
+    for (i, &active) in bm25.doc_active.iter().enumerate() {
+        if active {
+            out[active_start + (i >> 3)] |= 1u8 << (i & 7);
+        }
+    }
+
+    push_roaring(&mut out, &bm25.tombstones)?;
+
+    let term_count = u32::try_from(bm25.inverted_index.len())
+        .map_err(|_| SutraError::InvalidHeader("BM25 term count overflows u32".into()))?;
+    out.extend_from_slice(&term_count.to_le_bytes());
+    for (term, postings) in &bm25.inverted_index {
+        push_string(&mut out, term)?;
+        let df = *bm25.doc_frequencies.get(term).unwrap_or(&0);
+        out.extend_from_slice(&df.to_le_bytes());
+        let p_len = u32::try_from(postings.len())
+            .map_err(|_| SutraError::InvalidHeader("BM25 postings length overflows u32".into()))?;
+        out.extend_from_slice(&p_len.to_le_bytes());
+        out.reserve(postings.len() * 12);
+        for &(doc_idx, tf, gen) in postings {
+            out.extend_from_slice(&doc_idx.to_le_bytes());
+            out.extend_from_slice(&tf.to_le_bytes());
+            out.extend_from_slice(&gen.to_le_bytes());
+        }
+    }
+
+    // Encode any doc_frequencies entry absent from inverted_index (edge consistency)
+    let mut extra_dfs: Vec<(&String, u32)> = Vec::new();
+    for (term, &df) in &bm25.doc_frequencies {
+        if !bm25.inverted_index.contains_key(term) {
+            extra_dfs.push((term, df));
+        }
+    }
+    out.extend_from_slice(&(extra_dfs.len() as u32).to_le_bytes());
+    for (term, df) in extra_dfs {
+        push_string(&mut out, term)?;
+        out.extend_from_slice(&df.to_le_bytes());
+    }
+
+    Ok(out)
+}
+
+fn decode_bm25(payload: &[u8]) -> Result<BM25Index, SutraError> {
+    let mut r = ByteReader::new(payload);
+    let k1 = r.read_f32()?;
+    let b = r.read_f32()?;
+
+    let lowercase = r.read_u8()? != 0;
+    let stemmer = r.read_u8()? != 0;
+    let stopwords = r.read_u8()? != 0;
+    let split_identifiers = r.read_u8()? != 0;
+    let cjk_bigrams = r.read_u8()? != 0;
+    let language = r.read_string()?;
+    let analyzer = Analyzer::new(AnalyzerConfig {
+        lowercase,
+        stemmer,
+        stopwords,
+        language,
+        split_identifiers,
+        cjk_bigrams,
+    });
+
+    let doc_count = r.read_u32()?;
+    let total_length = r.read_u64()?;
+    let stale_postings = usize::try_from(r.read_u64()?)
+        .map_err(|_| SutraError::InvalidHeader("BM25 stale_postings overflows usize".into()))?;
+
+    let slots = r.read_usize_checked()?;
+    let doc_lengths = r.read_u32_vec(slots)?;
+    let doc_generations = r.read_u32_vec(slots)?;
+    let packed_bytes = r.read_exact(slots.div_ceil(8))?;
+    let mut doc_active = Vec::with_capacity(slots);
+    for i in 0..slots {
+        doc_active.push(((packed_bytes[i >> 3] >> (i & 7)) & 1) != 0);
+    }
+
+    let tombstones = read_roaring(&mut r)?;
+
+    let term_count = r.read_usize_checked()?;
+    let mut inverted_index = HashMap::with_capacity(term_count);
+    let mut doc_frequencies = HashMap::with_capacity(term_count);
+    for _ in 0..term_count {
+        let term = r.read_string()?;
+        let df = r.read_u32()?;
+        let p_len = r.read_usize_checked()?;
+        let raw_bytes = r.read_exact(
+            p_len
+                .checked_mul(12)
+                .ok_or_else(|| SutraError::InvalidHeader("BM25 postings byte len overflow".into()))?,
+        )?;
+        let mut postings = Vec::with_capacity(p_len);
+        let (chunks, _) = raw_bytes.as_chunks::<12>();
+        for &chunk in chunks {
+            let doc_idx = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let tf = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let gen = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            postings.push((doc_idx, tf, gen));
+        }
+        if df > 0 {
+            doc_frequencies.insert(term.clone(), df);
+        }
+        inverted_index.insert(term, postings);
+    }
+
+    let extra_df_count = r.read_usize_checked()?;
+    for _ in 0..extra_df_count {
+        let term = r.read_string()?;
+        let df = r.read_u32()?;
+        doc_frequencies.insert(term, df);
+    }
+
+    if r.remaining() != 0 {
+        return Err(SutraError::InvalidHeader(
+            "Trailing bytes in BM25 section".into(),
+        ));
+    }
+
+    Ok(BM25Index::from_persisted(
+        k1,
+        b,
+        doc_count,
+        doc_lengths,
+        doc_active,
+        doc_generations,
+        tombstones,
+        total_length,
+        analyzer,
+        inverted_index,
+        doc_frequencies,
+        stale_postings,
+    ))
+}
+
+fn encode_doc_directory(dir: &PersistedDocDirectory<'_>) -> Result<Vec<u8>, SutraError> {
+    if dir.ids.len() != dir.payload_offsets.len() {
+        return Err(SutraError::InvalidHeader(
+            "Document directory IDs and payload_offsets length mismatch".into(),
+        ));
+    }
+    let count = u32::try_from(dir.ids.len())
+        .map_err(|_| SutraError::InvalidHeader("Doc directory count overflows u32".into()))?;
+
+    let mut out = Vec::with_capacity(dir.ids.len() * 28 + 64);
+    out.extend_from_slice(&count.to_le_bytes());
+
+    for &(off, len) in dir.payload_offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+
+    for id in dir.ids {
+        push_string(&mut out, id)?;
+    }
+
+    let ns_count = u32::try_from(dir.namespaces.len())
+        .map_err(|_| SutraError::InvalidHeader("Namespace count overflows u32".into()))?;
+    out.extend_from_slice(&ns_count.to_le_bytes());
+    for &(doc_idx, ns) in &dir.namespaces {
+        out.extend_from_slice(&doc_idx.to_le_bytes());
+        push_string(&mut out, ns)?;
+    }
+
+    push_roaring(&mut out, dir.multimodal_docs)?;
+    Ok(out)
+}
+
+fn decode_doc_directory(payload: &[u8]) -> Result<DocDirectory, SutraError> {
+    let mut r = ByteReader::new(payload);
+    let doc_count = r.read_usize_checked()?;
+
+    let off_bytes_len = doc_count
+        .checked_mul(12)
+        .ok_or_else(|| SutraError::InvalidHeader("Doc directory offsets byte len overflow".into()))?;
+    let raw_offsets = r.read_exact(off_bytes_len)?;
+    let mut payload_offsets = Vec::with_capacity(doc_count);
+    let (chunks, _) = raw_offsets.as_chunks::<12>();
+    for &chunk in chunks {
+        let off = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let len = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        payload_offsets.push((off, len));
+    }
+
+    let mut ids = Vec::with_capacity(doc_count);
+    for _ in 0..doc_count {
+        ids.push(r.read_string()?);
+    }
+
+    let ns_count = r.read_usize_checked()?;
+    let mut namespaces = HashMap::with_capacity(ns_count);
+    for _ in 0..ns_count {
+        let idx = r.read_usize_checked()?;
+        if idx >= doc_count {
+            return Err(SutraError::InvalidHeader(
+                "Doc directory namespace index out of bounds".into(),
+            ));
+        }
+        let ns = r.read_string()?;
+        namespaces.insert(idx, ns);
+    }
+
+    let multimodal_docs = read_roaring(&mut r)?;
+
+    if r.remaining() != 0 {
+        return Err(SutraError::InvalidHeader(
+            "Trailing bytes in doc directory section".into(),
+        ));
+    }
+
+    Ok(DocDirectory {
+        ids,
+        namespaces,
+        payload_offsets,
+        multimodal_docs,
+    })
+}
+
+fn write_section(writer: &mut impl Write, tag: u8, payload: &[u8]) -> Result<(), SutraError> {
     let mut hasher = Hasher::new();
     hasher.update(payload);
     let payload_crc = hasher.finalize();
@@ -577,8 +989,8 @@ fn write_section(file: &mut File, tag: u8, payload: &[u8]) -> Result<(), SutraEr
     framing[4..12].copy_from_slice(&(payload.len() as u64).to_le_bytes());
     framing[12..16].copy_from_slice(&payload_crc.to_le_bytes());
 
-    file.write_all(&framing)?;
-    file.write_all(payload)?;
+    writer.write_all(&framing)?;
+    writer.write_all(payload)?;
     Ok(())
 }
 
@@ -618,6 +1030,15 @@ impl IndexStorage {
         if let Some((token_dim, cc)) = indexes.colbert_centroids {
             sections.push((SECTION_COLBERT_CENTROIDS, encode_colbert_centroids(token_dim, cc)));
         }
+        if let Some(meta_idx) = indexes.metadata_index {
+            sections.push((SECTION_METADATA_INDEX, encode_metadata_index(meta_idx)?));
+        }
+        if let Some(bm25) = indexes.bm25 {
+            sections.push((SECTION_BM25, encode_bm25(bm25)?));
+        }
+        if let Some(ref doc_dir) = indexes.doc_directory {
+            sections.push((SECTION_DOC_DIRECTORY, encode_doc_directory(doc_dir)?));
+        }
 
         let mut header = [0u8; IDX_HEADER_SIZE];
         header[0..8].copy_from_slice(IDX_MAGIC);
@@ -638,13 +1059,14 @@ impl IndexStorage {
         }
         let temp_path = temp_sidecar_path(&idx_path);
         {
-            let mut file = File::create(&temp_path)?;
-            file.write_all(&header)?;
+            let file = File::create(&temp_path)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            writer.write_all(&header)?;
             for (tag, payload) in &sections {
-                write_section(&mut file, *tag, payload)?;
+                write_section(&mut writer, *tag, payload)?;
             }
-            file.flush()?;
-            file.sync_data()?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
         }
 
         std::fs::rename(&temp_path, &idx_path)?;
@@ -691,7 +1113,7 @@ impl IndexStorage {
         }
 
         let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
-        if version != IDX_VERSION {
+        if version != IDX_VERSION_V1 && version != IDX_VERSION {
             return Err(SutraError::InvalidHeader(format!(
                 "Unsupported index sidecar version: {}",
                 version
@@ -718,6 +1140,9 @@ impl IndexStorage {
             bq: None,
             pq: None,
             colbert_centroids: None,
+            metadata_index: None,
+            bm25: None,
+            doc_directory: None,
             dirty_index,
         };
 
@@ -765,6 +1190,13 @@ impl IndexStorage {
                 SECTION_PQ => restored.pq = Some(decode_pq(payload)?),
                 SECTION_COLBERT_CENTROIDS => {
                     restored.colbert_centroids = Some(decode_colbert_centroids(payload)?)
+                }
+                SECTION_METADATA_INDEX => {
+                    restored.metadata_index = Some(decode_metadata_index(payload)?)
+                }
+                SECTION_BM25 => restored.bm25 = Some(decode_bm25(payload)?),
+                SECTION_DOC_DIRECTORY => {
+                    restored.doc_directory = Some(decode_doc_directory(payload)?)
                 }
                 unknown => {
                     return Err(SutraError::InvalidHeader(format!(

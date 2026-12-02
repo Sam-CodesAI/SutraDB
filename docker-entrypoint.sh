@@ -23,7 +23,7 @@ if [ "$#" -gt 0 ]; then
 fi
 
 echo "=========================================================="
-echo "  SutraDB v5.5.0 Production Daemon Manager"
+echo "  SutraDB v5.6.0 Production Daemon Manager"
 echo "  Mode       : ${SUTRA_MODE}"
 echo "  Storage    : ${SUTRA_DATA_DIR}"
 echo "  UID / GID  : $(id -u):$(id -g)"
@@ -40,8 +40,8 @@ if [ "$SUTRA_MODE" = "rest" ]; then
 fi
 
 if [ "$SUTRA_MODE" = "all" ]; then
-    echo "[SutraDB] Launching Unified Mode: gRPC (${SUTRA_GRPC_PORT}) + HTTP Bridge (${SUTRA_REST_PORT})..."
-    echo "[SutraDB] Single-owner /data: gRPC server owns storage; REST proxies via HTTP bridge."
+    echo "[SutraDB] Launching Unified Mode: gRPC (${SUTRA_GRPC_PORT}) + REST /ui /metrics (${SUTRA_REST_PORT})..."
+    echo "[SutraDB] Single-owner /data: sutradb-server serves gRPC + HTTP bridge + Workbench /ui with zero Python process."
     
     # Launch gRPC as sole owner of /data, with an HTTP bridge on the REST port
     sutradb-server --host "$SUTRA_HOST" --port "$SUTRA_GRPC_PORT" --data-dir "$SUTRA_DATA_DIR" \

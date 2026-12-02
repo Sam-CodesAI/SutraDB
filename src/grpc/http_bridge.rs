@@ -22,6 +22,7 @@ use crate::sparse::SparseVector;
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKBENCH_HTML_TEMPLATE: &str = include_str!("../ui_assets/workbench.html");
 
 struct HttpRequest {
     method: String,
@@ -498,7 +499,7 @@ fn sparse_to_json(sv: &Option<SparseVector>) -> Value {
 }
 
 fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Value {
-    let doc = &col.documents[idx];
+    let doc = col.get_document(idx).expect("Document index out of bounds");
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(doc.id.clone()));
     obj.insert("text".to_string(), Value::String(doc.text.clone()));
@@ -897,6 +898,47 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             )
         }
 
+        // GET /ui or GET /dashboard (public HTML console; API calls pass Bearer/X-API-Key)
+        ("GET", ["ui"]) | ("GET", ["dashboard"]) => {
+            let html = WORKBENCH_HTML_TEMPLATE.replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+            HttpResponse::text(200, "text/html; charset=utf-8", html)
+        }
+
+        // GET /ui/stats (RBAC-filtered collection summary for Workbench console)
+        ("GET", ["ui", "stats"]) => {
+            let policy = match service.auth().authorize_http(&req.headers, Role::Read, None) {
+                Ok(p) => p,
+                Err(err) => return HttpResponse::from_auth_err(err),
+            };
+            let pairs: Vec<(String, Arc<RwLock<NativeCollection>>)> = {
+                let map = service.collections().read().await;
+                let mut list: Vec<_> = map
+                    .iter()
+                    .filter(|(k, _)| policy.as_ref().is_none_or(|p| p.allows_collection(k)))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+                list
+            };
+
+            let mut total_documents: usize = 0;
+            let mut cols = Vec::with_capacity(pairs.len());
+            for (_, col_arc) in pairs {
+                let col = col_arc.read().await;
+                total_documents += col.count();
+                cols.push(col_stats_json(&col));
+            }
+            HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "total_collections": cols.len(),
+                    "total_documents": total_documents,
+                    "collections": cols,
+                }),
+            )
+        }
+
         // GET /metrics
         ("GET", ["metrics"]) => {
             if let Err(err) = service.auth().authorize_http(&req.headers, Role::Read, None) {
@@ -1127,10 +1169,13 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             };
             let col = col_arc.read().await;
             let mut vectors = Vec::new();
-            for (idx, doc) in col.documents.iter().enumerate() {
+            for idx in 0..col.documents.len() {
                 if idx < col.tombstones.len() && col.tombstones[idx] {
                     continue;
                 }
+                let Some(doc) = col.get_document(idx) else {
+                    continue;
+                };
                 let preview_vec: Vec<f32> = col
                     .get_vector(idx)
                     .map(|v| v.iter().take(128).copied().collect())

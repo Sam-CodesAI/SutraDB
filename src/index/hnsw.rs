@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::{Mutex, RwLock};
@@ -7,6 +8,23 @@ use roaring::RoaringBitmap;
 use crate::distance::simd::compute_vector_score;
 use crate::distance::{Metric, VectorStore};
 use crate::error::SutraError;
+
+#[inline(always)]
+fn prefetch_vector_slice(slice: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let ptr = slice.as_ptr() as *const i8;
+        let byte_len = std::mem::size_of_val(slice);
+        let mut off = 0usize;
+        while off < byte_len && off < 256 {
+            _mm_prefetch(ptr.add(off), _MM_HINT_T0);
+            off += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = slice;
+}
 
 #[derive(Debug, Clone)]
 pub struct HNSWConfig {
@@ -127,6 +145,13 @@ struct SearchScratch {
     results: BinaryHeap<std::cmp::Reverse<Candidate>>,
     candidates: BinaryHeap<Candidate>,
     nbr_buf: Vec<u32>,
+    unvisited_buf: Vec<u32>,
+    layer_out: Vec<Candidate>,
+    filtered_cands: Vec<Candidate>,
+    selected_buf: Vec<u32>,
+    discarded_buf: Vec<u32>,
+    scored_nbrs: Vec<Candidate>,
+    enter_pts: Vec<u32>,
 }
 
 impl SearchScratch {
@@ -136,8 +161,19 @@ impl SearchScratch {
             results: BinaryHeap::with_capacity(ef + 1),
             candidates: BinaryHeap::with_capacity(ef * 2),
             nbr_buf: Vec::with_capacity(64),
+            unvisited_buf: Vec::with_capacity(64),
+            layer_out: Vec::with_capacity(ef + 1),
+            filtered_cands: Vec::with_capacity(ef + 1),
+            selected_buf: Vec::with_capacity(64),
+            discarded_buf: Vec::with_capacity(ef + 1),
+            scored_nbrs: Vec::with_capacity(64),
+            enter_pts: Vec::with_capacity(ef + 1),
         }
     }
+}
+
+thread_local! {
+    static QUERY_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new(1024, 128));
 }
 
 trait NeighborSource {
@@ -315,21 +351,32 @@ impl HNSWIndex {
     /// HNSW Algorithm 4 diversity heuristic in distance space:
     /// prunes candidate `e` only if it is strictly closer to an already-selected
     /// neighbor `r` (`dist(e, r) < dist(q, e)`) than to the base node `q`.
-    fn select_neighbors_heuristic<V: VectorStore + ?Sized>(
+    fn select_neighbors_heuristic_into<V: VectorStore + ?Sized>(
         candidates: &[Candidate],
         m_max: usize,
         all_vectors: &V,
         metric: Metric,
         is_normalized: bool,
-    ) -> Vec<u32> {
+        selected: &mut Vec<u32>,
+        discarded: &mut Vec<u32>,
+    ) {
+        selected.clear();
+        discarded.clear();
         if candidates.len() <= m_max {
-            return candidates.iter().map(|c| c.id).collect();
+            selected.extend(candidates.iter().map(|c| c.id));
+            return;
         }
-        let mut selected: Vec<u32> = Vec::with_capacity(m_max);
-        let mut discarded: Vec<u32> = Vec::new();
-        for cand in candidates {
+        selected.reserve(m_max);
+        let c_len = candidates.len();
+        if c_len > 0 {
+            prefetch_vector_slice(all_vectors.vec_slice(candidates[0].id as usize));
+        }
+        for (j, cand) in candidates.iter().enumerate() {
             if selected.len() >= m_max {
                 break;
+            }
+            if j + 1 < c_len {
+                prefetch_vector_slice(all_vectors.vec_slice(candidates[j + 1].id as usize));
             }
             if selected.is_empty() {
                 selected.push(cand.id);
@@ -338,7 +385,14 @@ impl HNSWIndex {
             let dist_q = Self::score_to_distance(cand.score, metric);
             let cand_vec = all_vectors.vec_slice(cand.id as usize);
             let mut closer_to_existing = false;
-            for &sel_id in &selected {
+            let sel_len = selected.len();
+            if sel_len > 0 {
+                prefetch_vector_slice(all_vectors.vec_slice(selected[0] as usize));
+            }
+            for (k, &sel_id) in selected.iter().enumerate() {
+                if k + 1 < sel_len {
+                    prefetch_vector_slice(all_vectors.vec_slice(selected[k + 1] as usize));
+                }
                 let sim_r = compute_vector_score(
                     cand_vec,
                     all_vectors.vec_slice(sel_id as usize),
@@ -358,12 +412,32 @@ impl HNSWIndex {
                 discarded.push(cand.id);
             }
         }
-        for id in discarded {
+        for &id in discarded.iter() {
             if selected.len() >= m_max {
                 break;
             }
             selected.push(id);
         }
+    }
+
+    fn select_neighbors_heuristic<V: VectorStore + ?Sized>(
+        candidates: &[Candidate],
+        m_max: usize,
+        all_vectors: &V,
+        metric: Metric,
+        is_normalized: bool,
+    ) -> Vec<u32> {
+        let mut selected = Vec::with_capacity(m_max);
+        let mut discarded = Vec::new();
+        Self::select_neighbors_heuristic_into(
+            candidates,
+            m_max,
+            all_vectors,
+            metric,
+            is_normalized,
+            &mut selected,
+            &mut discarded,
+        );
         selected
     }
 
@@ -455,7 +529,7 @@ impl HNSWIndex {
                 .collect();
             let neighbors = Self::select_neighbors_heuristic(
                 &filtered_cands,
-                m_max,
+                self.config.m,
                 all_vectors,
                 metric,
                 is_normalized,
@@ -495,8 +569,8 @@ impl HNSWIndex {
                 }
             }
 
-            if !candidates.is_empty() {
-                enter_pts = candidates.into_iter().map(|c| c.id).collect();
+            if let Some(best) = candidates.first() {
+                enter_pts = vec![best.id];
             }
         }
 
@@ -561,7 +635,8 @@ impl HNSWIndex {
         let insert_top = node_level.min(self.max_level);
         for l in (0..=insert_top).rev() {
             let m_max = if l == 0 { self.config.m0 } else { self.config.m };
-            let candidates = Self::search_layer_source(
+            let m_select = self.config.m;
+            Self::search_layer_source(
                 self.layers[l].as_slice(),
                 &self.tombstones,
                 vector,
@@ -574,18 +649,22 @@ impl HNSWIndex {
                 scratch,
             )?;
 
-            let filtered_cands: Vec<Candidate> = candidates
-                .iter()
-                .copied()
-                .filter(|c| c.id != doc_id && !self.tombstones.contains(c.id))
-                .collect();
-            let neighbors = Self::select_neighbors_heuristic(
-                &filtered_cands,
-                m_max,
+            scratch.filtered_cands.clear();
+            for &c in &scratch.layer_out {
+                if c.id != doc_id && !self.tombstones.contains(c.id) {
+                    scratch.filtered_cands.push(c);
+                }
+            }
+            Self::select_neighbors_heuristic_into(
+                &scratch.filtered_cands,
+                m_select,
                 all_vectors,
                 metric,
                 is_normalized,
+                &mut scratch.selected_buf,
+                &mut scratch.discarded_buf,
             );
+            let neighbors = scratch.selected_buf.clone();
             self.layers[l][idx] = neighbors.clone();
 
             for &nbr in &neighbors {
@@ -595,10 +674,9 @@ impl HNSWIndex {
                     nbr_neighbors.push(doc_id);
                     if nbr_neighbors.len() > m_max {
                         let nbr_vec = all_vectors.vec_slice(nbr_idx);
-                        let mut scored_nbrs: Vec<Candidate> = nbr_neighbors
-                            .iter()
-                            .filter(|&&n| !self.tombstones.contains(n))
-                            .map(|&n| {
+                        scratch.scored_nbrs.clear();
+                        for &n in nbr_neighbors.iter() {
+                            if !self.tombstones.contains(n) {
                                 let s = compute_vector_score(
                                     nbr_vec,
                                     all_vectors.vec_slice(n as usize),
@@ -606,23 +684,28 @@ impl HNSWIndex {
                                     is_normalized,
                                 )
                                 .unwrap_or(f32::NEG_INFINITY);
-                                Candidate { id: n, score: s }
-                            })
-                            .collect();
-                        scored_nbrs.sort_by(|a, b| b.cmp(a));
-                        self.layers[l][nbr_idx] = Self::select_neighbors_heuristic(
-                            &scored_nbrs,
+                                scratch.scored_nbrs.push(Candidate { id: n, score: s });
+                            }
+                        }
+                        scratch.scored_nbrs.sort_by(|a, b| b.cmp(a));
+                        Self::select_neighbors_heuristic_into(
+                            &scratch.scored_nbrs,
                             m_max,
                             all_vectors,
                             metric,
                             is_normalized,
+                            &mut scratch.selected_buf,
+                            &mut scratch.discarded_buf,
                         );
+                        nbr_neighbors.clear();
+                        nbr_neighbors.extend_from_slice(&scratch.selected_buf);
                     }
                 }
             }
 
-            if !candidates.is_empty() {
-                enter_pts = candidates.into_iter().map(|c| c.id).collect();
+            if let Some(best) = scratch.layer_out.first() {
+                enter_pts.clear();
+                enter_pts.push(best.id);
             }
         }
 
@@ -760,17 +843,19 @@ impl HNSWIndex {
                     }
 
                     let insert_top = node_level.min(top_level);
-                    let mut enter_pts = vec![curr_obj];
+                    scratch.enter_pts.clear();
+                    scratch.enter_pts.push(curr_obj);
                     let mut selected_by_level: Vec<(usize, usize, Vec<u32>)> =
                         Vec::with_capacity(insert_top + 1);
 
                     for l in (0..=insert_top).rev() {
                         let m_max = if l == 0 { m0 } else { m };
-                        let candidates = Self::search_layer_source(
+                        let enter_copy: [u32; 1] = [scratch.enter_pts[0]];
+                        Self::search_layer_source(
                             locked_layers[l].as_slice(),
                             tombs,
                             vector,
-                            &enter_pts,
+                            &enter_copy,
                             ef_construction,
                             all_vectors,
                             metric,
@@ -779,24 +864,28 @@ impl HNSWIndex {
                             scratch,
                         )?;
 
-                        let filtered_cands: Vec<Candidate> = candidates
-                            .iter()
-                            .copied()
-                            .filter(|c| c.id != doc_id && !tombs.contains(c.id))
-                            .collect();
-                        let neighbors = Self::select_neighbors_heuristic(
-                            &filtered_cands,
-                            m_max,
+                        scratch.filtered_cands.clear();
+                        for &c in &scratch.layer_out {
+                            if c.id != doc_id && !tombs.contains(c.id) {
+                                scratch.filtered_cands.push(c);
+                            }
+                        }
+                        Self::select_neighbors_heuristic_into(
+                            &scratch.filtered_cands,
+                            m,
                             all_vectors,
                             metric,
                             is_normalized,
+                            &mut scratch.selected_buf,
+                            &mut scratch.discarded_buf,
                         );
+                        let neighbors = scratch.selected_buf.clone();
                         *locked_layers[l][idx].write().unwrap_or_else(|p| p.into_inner()) =
                             neighbors.clone();
                         selected_by_level.push((l, m_max, neighbors));
 
-                        if !candidates.is_empty() {
-                            enter_pts = candidates.into_iter().map(|c| c.id).collect();
+                        if let Some(best) = scratch.layer_out.first() {
+                            scratch.enter_pts[0] = best.id;
                         }
                     }
 
@@ -812,10 +901,20 @@ impl HNSWIndex {
                                 nbr_guard.push(doc_id);
                                 if nbr_guard.len() > m_max {
                                     let nbr_vec = all_vectors.vec_slice(nbr_idx);
-                                    let mut scored_nbrs: Vec<Candidate> = nbr_guard
-                                        .iter()
-                                        .filter(|&&n| !tombs.contains(n))
-                                        .map(|&n| {
+                                    scratch.scored_nbrs.clear();
+                                    let guard_len = nbr_guard.len();
+                                    if guard_len > 0 {
+                                        prefetch_vector_slice(
+                                            all_vectors.vec_slice(nbr_guard[0] as usize),
+                                        );
+                                    }
+                                    for (k, &n) in nbr_guard.iter().enumerate() {
+                                        if k + 1 < guard_len {
+                                            prefetch_vector_slice(
+                                                all_vectors.vec_slice(nbr_guard[k + 1] as usize),
+                                            );
+                                        }
+                                        if !tombs.contains(n) {
                                             let s = compute_vector_score(
                                                 nbr_vec,
                                                 all_vectors.vec_slice(n as usize),
@@ -823,17 +922,20 @@ impl HNSWIndex {
                                                 is_normalized,
                                             )
                                             .unwrap_or(f32::NEG_INFINITY);
-                                            Candidate { id: n, score: s }
-                                        })
-                                        .collect();
-                                    scored_nbrs.sort_by(|a, b| b.cmp(a));
-                                    *nbr_guard = Self::select_neighbors_heuristic(
-                                        &scored_nbrs,
+                                            scratch.scored_nbrs.push(Candidate { id: n, score: s });
+                                        }
+                                    }
+                                    scratch.scored_nbrs.sort_by(|a, b| b.cmp(a));
+                                    Self::select_neighbors_heuristic_into(
+                                        &scratch.scored_nbrs,
                                         m_max,
                                         all_vectors,
                                         metric,
                                         is_normalized,
+                                        &mut scratch.selected_buf,
+                                        &mut scratch.discarded_buf,
                                     );
+                                    *nbr_guard = scratch.selected_buf.clone();
                                 }
                             }
                         }
@@ -946,7 +1048,7 @@ impl HNSWIndex {
         is_normalized: bool,
         filter: FilterMask<'_>,
         scratch: &mut SearchScratch,
-    ) -> Result<Vec<Candidate>, SutraError> {
+    ) -> Result<(), SutraError> {
         let is_valid = |id: u32| -> bool { !tombstones.contains(id) && filter.contains(id) };
 
         scratch
@@ -954,6 +1056,7 @@ impl HNSWIndex {
             .reset(all_vectors.vec_len().max(layer_vecs.node_len()));
         scratch.results.clear();
         scratch.candidates.clear();
+        scratch.layer_out.clear();
 
         for &ep in enter_points {
             if !scratch.visited.insert(ep) {
@@ -984,40 +1087,61 @@ impl HNSWIndex {
                 }
             }
 
-            let nbrs = layer_vecs.read_neighbors(current.id, &mut scratch.nbr_buf);
-            for &nbr in nbrs {
-                if scratch.visited.insert(nbr) {
-                    let score = compute_vector_score(
-                        query,
-                        all_vectors.vec_slice(nbr as usize),
-                        metric,
-                        is_normalized,
-                    )?;
-                    let cand = Candidate { id: nbr, score };
-                    let worst = scratch
-                        .results
-                        .peek()
-                        .map(|r| r.0.score)
-                        .unwrap_or(f32::NEG_INFINITY);
+            scratch.unvisited_buf.clear();
+            {
+                let nbrs = layer_vecs.read_neighbors(current.id, &mut scratch.nbr_buf);
+                for &nbr in nbrs {
+                    if scratch.visited.insert(nbr) {
+                        scratch.unvisited_buf.push(nbr);
+                    }
+                }
+            }
 
-                    // Traverse masked-out / tombstoned nodes in `candidates` to preserve graph connectivity;
-                    // filter & tombstone checks run BEFORE inserting into `results`.
-                    if score > worst || scratch.results.len() < ef {
-                        scratch.candidates.push(cand);
-                        if is_valid(nbr) {
-                            scratch.results.push(std::cmp::Reverse(cand));
-                            if scratch.results.len() > ef {
-                                scratch.results.pop();
-                            }
+            let unvis_len = scratch.unvisited_buf.len();
+            if unvis_len > 0 {
+                prefetch_vector_slice(all_vectors.vec_slice(scratch.unvisited_buf[0] as usize));
+                if unvis_len > 1 {
+                    prefetch_vector_slice(all_vectors.vec_slice(scratch.unvisited_buf[1] as usize));
+                }
+            }
+
+            for i in 0..unvis_len {
+                if i + 2 < unvis_len {
+                    prefetch_vector_slice(
+                        all_vectors.vec_slice(scratch.unvisited_buf[i + 2] as usize),
+                    );
+                }
+                let nbr = scratch.unvisited_buf[i];
+                let score = compute_vector_score(
+                    query,
+                    all_vectors.vec_slice(nbr as usize),
+                    metric,
+                    is_normalized,
+                )?;
+                let cand = Candidate { id: nbr, score };
+                let worst = scratch
+                    .results
+                    .peek()
+                    .map(|r| r.0.score)
+                    .unwrap_or(f32::NEG_INFINITY);
+
+                // Traverse masked-out / tombstoned nodes in `candidates` to preserve graph connectivity;
+                // filter & tombstone checks run BEFORE inserting into `results`.
+                if score > worst || scratch.results.len() < ef {
+                    scratch.candidates.push(cand);
+                    if is_valid(nbr) {
+                        scratch.results.push(std::cmp::Reverse(cand));
+                        if scratch.results.len() > ef {
+                            scratch.results.pop();
                         }
                     }
                 }
             }
         }
 
-        let mut out: Vec<Candidate> = scratch.results.drain().map(|r| r.0).collect();
-        out.sort_by(|a, b| b.cmp(a));
-        Ok(out)
+        scratch.layer_out.extend(scratch.results.drain().map(|r| r.0));
+        scratch.layer_out.sort_by(|a, b| b.cmp(a));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1033,19 +1157,39 @@ impl HNSWIndex {
         filter: FilterMask<'_>,
     ) -> Result<Vec<Candidate>, SutraError> {
         let layer_vecs = self.layers[level].as_slice();
-        let mut scratch = SearchScratch::new(all_vectors.vec_len().max(layer_vecs.len()), ef);
-        Self::search_layer_source(
-            layer_vecs,
-            &self.tombstones,
-            query,
-            enter_points,
-            ef,
-            all_vectors,
-            metric,
-            is_normalized,
-            filter,
-            &mut scratch,
-        )
+        QUERY_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                Self::search_layer_source(
+                    layer_vecs,
+                    &self.tombstones,
+                    query,
+                    enter_points,
+                    ef,
+                    all_vectors,
+                    metric,
+                    is_normalized,
+                    filter,
+                    &mut scratch,
+                )?;
+                Ok(std::mem::take(&mut scratch.layer_out))
+            } else {
+                let mut fallback =
+                    SearchScratch::new(all_vectors.vec_len().max(layer_vecs.len()), ef);
+                Self::search_layer_source(
+                    layer_vecs,
+                    &self.tombstones,
+                    query,
+                    enter_points,
+                    ef,
+                    all_vectors,
+                    metric,
+                    is_normalized,
+                    filter,
+                    &mut fallback,
+                )?;
+                Ok(fallback.layer_out)
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

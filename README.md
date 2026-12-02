@@ -1,11 +1,11 @@
-# सूत्र DB (SutraDB) v5.5.0: Zero-Build Embedded Developer Workbench & Distributed Edition
+# सूत्र DB (SutraDB) v5.6.0: Zero-Copy Mmap HNSW, Standalone Rust Workbench & `sutra>` CLI
 
 [![PyPI](https://img.shields.io/pypi/v/sutradb-core.svg?style=flat&color=blue&logo=pypi)](https://pypi.org/project/sutradb-core/)
 [![Docker Pulls](https://img.shields.io/docker/pulls/samcodesai/sutradb.svg?style=flat&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
-[![Docker Image Version](https://img.shields.io/docker/v/samcodesai/sutradb/5.5.0?style=flat&logo=docker&logoColor=white&label=docker%20image&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
+[![Docker Image Version](https://img.shields.io/docker/v/samcodesai/sutradb/5.6.0?style=flat&logo=docker&logoColor=white&label=docker%20image&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
 [![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fsam--codesai%2Fsutradb-blue?logo=github)](https://github.com/Sam-CodesAI/SutraDB/pkgs/container/sutradb)
-[![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=purple)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v5.5.0)
-[![Tests](https://img.shields.io/badge/Tests-332%2F332%20Passing-brightgreen)](https://github.com/Sam-CodesAI/SutraDB)
+[![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=purple)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v5.6.0)
+[![Tests](https://img.shields.io/badge/Tests-337%2F337%20Passing-brightgreen)](https://github.com/Sam-CodesAI/SutraDB)
 [![Rust](https://img.shields.io/badge/Engine-Rust%20SIMD%20%2B%20gRPC-orange?logo=rust)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.14-blue?logo=python)](https://python.org)
 [![Cluster](https://img.shields.io/badge/Distributed-Multi--Node%20Raft-purple)](https://github.com/Sam-CodesAI/SutraDB)
@@ -18,16 +18,16 @@
 
 > **सूत्र (Sūtra)**: *An aphorism or thread of knowledge designed to hold vast wisdom in the most concise, unbreakable form.*
 
-**SutraDB** is an **embedded Rust + Python hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel (or standalone Rust binary), it combines dense **HNSW**, **BM25** lexical search, **WAND sparse** retrieval, and **ColBERT** MaxSim reranking over contiguous memory slabs with runtime AVX-512, AVX2+FMA, and ARM NEON SIMD. A cost-based `RoaringBitmap` planner delivers **sub-millisecond metadata filtering** (`0.187 ms` P50 at 100K × 768d, 100% Recall@10), backed by 32× 1-bit binary quantization, `.sutra.idx` sidecars, and a `SWB1` binary WAL.
+**SutraDB** is an **embedded Rust + Python hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel (or zero-Python standalone `sutradb-server` binary), it combines dense **HNSW**, **BM25** lexical search, **WAND sparse** retrieval, and **ColBERT** MaxSim reranking over zero-copy mmap vector slabs with runtime AVX-512, AVX2+FMA, and ARM NEON SIMD. A cost-based `RoaringBitmap` planner delivers **sub-millisecond metadata filtering** (`0.183 ms` P50 at 100K × 768d, 100% Recall@10), backed by `SUTRAIDX v2` instant cold start (`96.6 ms`), 32× 1-bit binary quantization, a `SWB1` binary WAL, native Rust `/ui`, and the interactive `sutra>` CLI shell.
 
 ---
 
 ## Quickstart
 
-Install prebuilt Linux, macOS, or Windows wheels (`pip install sutradb-core==5.5.0`) and run embedded hybrid search with **zero Docker** setup:
+Install prebuilt Linux, macOS, or Windows wheels (`pip install sutradb-core==5.6.0`) and run embedded hybrid search with **zero Docker** setup:
 
 ```bash
-pip install sutradb-core==5.5.0
+pip install sutradb-core==5.6.0
 ```
 
 ```python
@@ -38,20 +38,50 @@ col.add_texts(["Rust HNSW with Roaring filtering", "BM25 + ColBERT local RAG"], 
 print(col.search("sub-millisecond metadata filtering", filter={"tier": "prod"}, top_k=2))
 ```
 
-### Optional: 1-Click Workbench & Standalone Server (`:8765` / `:50051`)
+### Interactive `sutra>` CLI Shell (Local Embedded or Remote Server)
 
 ```bash
-docker run -d --name sutradb -p 8765:8765 -p 50051:50051 -v sutra_data:/data samcodesai/sutradb:5.5.0
-# Developer Workbench: http://localhost:8765/ui
+# 1. Inspect or query a local .sutra folder directly (no server needed)
+sutra --path ./sutra_data
+
+# 2. Or connect to a running sutradb-server with optional RBAC bearer token
+sutra --url http://127.0.0.1:8765 --api-key "$SUTRA_API_KEY"
+```
+
+```sql
+sutra> SHOW COLLECTIONS;
+sutra> USE kb;
+sutra (kb)> STATS;
+sutra (kb)> SEARCH "sub-millisecond metadata filtering" WHERE {"tier": "prod"} TOP 5;
+sutra (kb)> COMPACT;
+```
+
+### Optional: 1-Click Workbench & Standalone Rust Server (`:8765` / `:50051`)
+
+```bash
+docker run -d --name sutradb -p 8765:8765 -p 50051:50051 -v sutra_data:/data samcodesai/sutradb:5.6.0
+# Standalone Rust sutradb-server serves gRPC + REST + Developer Workbench /ui with zero Python process
 ```
 
 ---
 
 ## Verified 100K × 768d Benchmarks
 
-Measured on a 2-vCPU Linux `x86_64` host (`AMD EPYC 7763`, `AVX2 / FMA`, `Python 3.14.2`, Cosine metric, `top_k=10`). Reproducible scripts live in [`benches/scale_benchmark.py`](benches/scale_benchmark.py) and [`benches/benchmark.py`](benches/benchmark.py).
+### SutraDB v5.6.0 vs. ChromaDB 1.5.9 (Same-Host `100,000 × 768d`)
 
-### Out-of-L3-Cache Scale (`100,000` vectors × `768` dims — `293.0 MiB` raw FP32)
+Measured in isolated fresh subprocesses on the same 2-vCPU Linux `x86_64` host (`AMD EPYC 7763`, `AVX2 / FMA`, Cosine space, `M=16`, `ef_construction=100`, `ef_search=128`, `100` unfiltered + `100` 1%-filtered queries vs. exact NumPy top-10 ground truth). Full methodology and phase timings live in [`benches/CHROMA_COMPARISON.md`](benches/CHROMA_COMPARISON.md) and [`benches/compare_chroma.py`](benches/compare_chroma.py).
+
+| Engine & Variant | Ingest + Build (s) | Unfiltered P50 (ms) | 1%-Filtered P50 (ms) | Cold Start + 1st Query | Cold RSS | Steady / Peak RSS | Disk Size |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| **ChromaDB 1.5.9** (`PersistentClient`) | 77.80 | 1.961 | 48.018 | 511.7 ms | 437.7 MiB | 933.6 / 961.0 MiB | 383.8 MiB |
+| **SutraDB v5.6.0** (`HNSW`, zero-copy mmap + `SUTRAIDX v2`) | **41.71** | **0.398** | **0.183** | **96.6 ms** | **274.2 MiB** | **900.4** / 1,179.6 MiB | **334.8 MiB** |
+| **SutraDB v5.6.0** (`1-Bit BQ`, heap index + mmap FP32) | **5.14** | **1.952** | **0.185** | **375.6 ms** | **400.7 MiB** | **9.2 MiB** heap index + disk-backed mmap FP32 (`880.1` steady) | **322.5 MiB** |
+
+* **Clean Sweep on HNSW:** `1.87x` faster ingest+HNSW build (`41.71 s` vs. `77.80 s`), `4.9x` lower unfiltered P50 (`0.398 ms` vs. `1.961 ms`, `100.00%` Recall@10), `263x` faster 1%-filtered P50 (`0.183 ms` vs. `48.018 ms`), `5.3x` faster cold restart (`96.6 ms` vs. `511.7 ms`), lower cold & steady RSS (`274.2` / `900.4 MiB` vs. `437.7` / `933.6 MiB`), and smaller disk footprint (`334.8 MiB` vs. `383.8 MiB`).
+
+### Out-of-L3-Cache Scale (`100,000` vectors × `768` dims — `293.0 MiB` raw FP32, v5.5.0 Baseline)
+
+Measured on a 2-vCPU Linux `x86_64` host (`AMD EPYC 7763`, `AVX2 / FMA`, `Python 3.14.2`, Cosine metric, `top_k=10`). Reproducible scripts live in [`benches/scale_benchmark.py`](benches/scale_benchmark.py) and [`benches/benchmark.py`](benches/benchmark.py).
 
 | Variant | Ingest / Build | P50 (ms) | P99 (ms) | QPS | Vector/Index RAM | Recall@10 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -137,7 +167,7 @@ Verified with [`benches/peak_stress_test.py`](benches/peak_stress_test.py) again
                     └───────────────────────────────┘
 ```
 
-* **Runtime SIMD Auto-Dispatch & Single-Slab Arenas:** Contiguous `VectorArena`, `SQ8Arena`, `BQArena`, and `PQArena` slabs paired with AVX-512, AVX2+FMA, and ARM NEON kernels (`std::arch`) + Rayon parallelism with zero Python GIL contention.
+* **Zero-Copy Mmap HNSW & `SUTRAIDX v2` Persistence:** Contiguous `VectorArena::from_mmap`, `SQ8Arena`, `BQArena`, and `PQArena` slabs paired with AVX-512, AVX2+FMA, and ARM NEON kernels (`std::arch`), software prefetching, and Rayon parallelism with zero Python GIL contention. Persisted Roaring `SecondaryMetadataIndex`, `BM25Index`, and lazy document payloads deliver sub-100 ms cold starts.
 * **Linguistic NLP Analyzer Pipeline:** Zero-dependency English Porter stemmer, Spanish/French/German suffix stemmers, CJK bigrams, and code identifier splitting (`getUserProfile` → `["get", "user", "profile"]`).
 * **Quantization Suite:** **SQ8** (4× RAM reduction, `97.90%` Recall@10 at 100K×768d), **1-Bit BQ** (32× RAM reduction with hardware `POPCNT` and two-stage reranking), and **PQ** (up to 64× RAM reduction via subspace k-means ADC).
 * **Persistence, Auth & Observability:** Atomic `.sutra.idx` sidecars, buffered `SWB1` binary WAL with CRC32 partial-tail auto-healing, constant-time API key RBAC (`admin` | `write` | `read`), Prometheus `0.0.4` histograms (`GET /metrics`), and zero-build Developer Workbench (`/ui`).
@@ -453,11 +483,11 @@ for r in results:
 
 ## 🛠️ Zero-Build Embedded Developer Workbench (`/ui`)
 
-SutraDB v5.5.0 ships with an industrial, **zero-build, zero-external-CDN Developer Workbench** served natively directly from the engine at `http://localhost:8765/ui`.
+SutraDB v5.6.0 embeds its **zero-build, zero-external-CDN Developer Workbench** (`src/ui_assets/workbench.html`) directly into the standalone Rust `sutradb-server` binary — serving `GET /ui`, `GET /dashboard`, and RBAC-filtered `GET /ui/stats` natively on `--http-bridge-addr` with **zero Python process required** (while Python `sutradb/ui.py` serves the exact same UI). Supports `sessionStorage`-scoped Bearer API key authentication (`Authorization: Bearer <key>`) for RBAC-protected clusters.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│ ⚡ SutraDB Console | Developer Workbench                       v5.5.0  │
+│ ⚡ SutraDB Console | Developer Workbench                       v5.6.0  │
 ├────────────┬─────────────┬──────────────┬──────────┬──────────┬────────┤
 │ Hybrid Lab │ Batch Ingest│ Doc Explorer │  2D PCA  │ Admin    │ Code   │
 ├────────────┴─────────────┴──────────────┴──────────┴──────────┴────────┤
@@ -505,9 +535,29 @@ python3 -m sutradb.server 8765
 | **💻 Dynamic Code Generator** | • Automatically synchronizes with your active query, filters, and RRF weights.<br>• Live, syntax-highlighted snippets ready to copy for **Python SDK**, **LangChain**, **cURL REST**, and **Rust gRPC**. |
 
 ### 🔒 Zero-Build & Air-Gapped Supply-Chain Guarantee
-- **No Node.js / npm required:** Embedded entirely inside `sutradb/ui.py` using standard HTML5, CSS Grid, and vanilla ES6.
+- **Zero Python Runtime Needed for `/ui`:** Compiled directly into `sutradb-server` via `include_str!("../ui_assets/workbench.html")` using standard HTML5, CSS Grid, and vanilla ES6 (shared by `sutradb/ui.py`).
 - **Zero External CDNs:** 100% offline and air-gapped compliant. No external fonts, icons, or JavaScript bundles that could leak telemetry or cause supply-chain poisoning.
 - **Unprivileged Runtime:** Packaged inside Docker running strictly under non-root UID `10001:10001`.
+
+---
+
+## 💻 Interactive `sutra>` CLI Shell
+
+Connect directly to an embedded local `.sutra` data folder or a remote `sutradb-server` HTTP bridge (with RBAC Bearer auth support via `--api-key` or `SUTRA_API_KEY`):
+
+```bash
+# Local embedded folder (interactive REPL or one-shot -e script)
+sutra --path ./sutra_data
+sutra --path ./sutra_data -e "SHOW COLLECTIONS; USE kb; STATS;"
+
+# Remote sutradb-server HTTP bridge
+sutra --url http://127.0.0.1:8765 --api-key "$SUTRA_API_KEY"
+```
+
+Supported commands:
+- `SHOW COLLECTIONS` · `USE <collection>` · `CREATE COLLECTION <name> DIM <dim> [METRIC cosine|dot|l2]` · `DROP COLLECTION <name>`
+- `STATS` · `GET <doc_id>` · `SEARCH "<query>" [WHERE <json_filter>] [TOP <k>]`
+- `BUILD HNSW` · `ENABLE BQ` · `ENABLE SQ8` · `COMPACT` · `SAVE` · `HELP` · `EXIT` / `QUIT`
 
 ---
 
@@ -579,8 +629,8 @@ SutraDB is packaged as a supply-chain hardened, multi-stage container image conf
 
 | Registry | Image Name | Pull Command |
 | :--- | :--- | :--- |
-| **Docker Hub** | `samcodesai/sutradb` | `docker pull samcodesai/sutradb:5.5.0` |
-| **GitHub Packages (GHCR)** | `ghcr.io/sam-codesai/sutradb` | `docker pull ghcr.io/sam-codesai/sutradb:5.5.0` |
+| **Docker Hub** | `samcodesai/sutradb` | `docker pull samcodesai/sutradb:5.6.0` |
+| **GitHub Packages (GHCR)** | `ghcr.io/sam-codesai/sutradb` | `docker pull ghcr.io/sam-codesai/sutradb:5.6.0` |
 
 ### 1. Docker Compose (Quickstart)
 
@@ -643,13 +693,13 @@ kubectl rollout status statefulset/sutradb -n sutradb
 
 ## 🧪 Test Suite
 
-Run both native Rust and Python test suites (`332/332` passing):
+Run both native Rust and Python test suites (`337/337` passing):
 
 ```bash
-# 1. Rust engine, cluster & gRPC integration tests (98 tests)
+# 1. Rust engine, cluster & gRPC integration tests (100 tests)
 cargo test --release
 
-# 2. Python test suite (234 tests)
+# 2. Python test suite (237 tests)
 pytest -v
 ```
 

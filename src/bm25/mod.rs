@@ -119,6 +119,43 @@ impl BM25Index {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_persisted(
+        k1: f32,
+        b: f32,
+        doc_count: u32,
+        doc_lengths: Vec<u32>,
+        doc_active: Vec<bool>,
+        doc_generations: Vec<u32>,
+        tombstones: RoaringBitmap,
+        total_length: u64,
+        analyzer: Analyzer,
+        inverted_index: HashMap<String, Vec<(u32, u32, u32)>>,
+        doc_frequencies: HashMap<String, u32>,
+        stale_postings: usize,
+    ) -> Self {
+        Self {
+            k1,
+            b,
+            doc_count,
+            doc_lengths,
+            doc_active,
+            doc_generations,
+            tombstones,
+            total_length,
+            analyzer,
+            inverted_index,
+            doc_frequencies,
+            idf_cache: RwLock::new(HashMap::new()),
+            stale_postings,
+        }
+    }
+
+    #[inline]
+    pub fn stale_postings(&self) -> usize {
+        self.stale_postings
+    }
+
     #[inline]
     pub fn avg_doc_length(&self) -> f32 {
         if self.doc_count == 0 {
