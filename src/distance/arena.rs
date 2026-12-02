@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::ops::Index;
+use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::bq::{quantize_bq_into_words, try_hamming_distance_words};
 use super::sq8::{quantize_sq8_into, sq8_score_slice};
 use super::Metric;
 use crate::error::SutraError;
+use crate::storage::MmapVectorStorage;
 
 /// Abstract read-only view over either a legacy `Vec<Vec<f32>>` or a contiguous `VectorArena`.
 pub trait VectorStore: Sync {
@@ -36,11 +39,58 @@ impl VectorStore for Vec<Vec<f32>> {
     }
 }
 
-/// Contiguous single-allocation float32 vector arena (`id * dim..(id + 1) * dim`).
-#[derive(Debug, Clone, Default)]
+/// Iterator over rows in `VectorArena` (covering both mmap-backed and delta-heap segments).
+pub struct VectorArenaIter<'a> {
+    arena: &'a VectorArena,
+    idx: usize,
+    total: usize,
+}
+
+impl<'a> Iterator for VectorArenaIter<'a> {
+    type Item = &'a [f32];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.total {
+            return None;
+        }
+        let s = self.arena.vec_slice(self.idx);
+        self.idx += 1;
+        Some(s)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.total.saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for VectorArenaIter<'_> {}
+
+/// Hybrid zero-copy float32 vector store:
+/// - Indices `0..mmap_count` read directly from the OS page-cached `MmapVectorStorage`
+///   (unless sparsely overridden in `mmap_overrides`).
+/// - Indices `>= mmap_count` (or all indices for fresh in-memory collections) live in contiguous `data`.
+#[derive(Clone, Default)]
 pub struct VectorArena {
     pub data: Vec<f32>,
     pub dim: usize,
+    mmap: Option<Arc<MmapVectorStorage>>,
+    mmap_count: usize,
+    mmap_overrides: HashMap<usize, Vec<f32>>,
+}
+
+impl std::fmt::Debug for VectorArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VectorArena")
+            .field("dim", &self.dim)
+            .field("len", &self.len())
+            .field("mmap_count", &self.mmap_count)
+            .field("delta_floats", &self.data.len())
+            .field("overrides", &self.mmap_overrides.len())
+            .finish()
+    }
 }
 
 impl VectorArena {
@@ -48,33 +98,112 @@ impl VectorArena {
         Self {
             data: Vec::new(),
             dim,
+            mmap: None,
+            mmap_count: 0,
+            mmap_overrides: HashMap::new(),
+        }
+    }
+
+    pub fn from_flat(data: Vec<f32>, dim: usize) -> Self {
+        Self {
+            data,
+            dim,
+            mmap: None,
+            mmap_count: 0,
+            mmap_overrides: HashMap::new(),
+        }
+    }
+
+    /// Creates a zero-copy mmap-backed `VectorArena` over an open FP32 `.sutra` file.
+    pub fn from_mmap(mmap: Arc<MmapVectorStorage>) -> Self {
+        let dim = mmap.header().dimension as usize;
+        let mmap_count = mmap.doc_count();
+        Self {
+            data: Vec::new(),
+            dim,
+            mmap: Some(mmap),
+            mmap_count,
+            mmap_overrides: HashMap::new(),
         }
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
+    pub fn has_mmap_backing(&self) -> bool {
+        self.mmap.is_some()
+    }
+
+    #[inline]
+    pub fn mmap_count(&self) -> usize {
+        self.mmap_count
+    }
+
+    #[inline]
+    pub fn has_overrides(&self) -> bool {
+        !self.mmap_overrides.is_empty()
+    }
+
+    #[inline]
+    pub fn delta_len(&self) -> usize {
         self.data.len().checked_div(self.dim).unwrap_or(0)
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.mmap_count + self.delta_len()
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.mmap_count == 0 && self.data.is_empty()
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.data.len() * 4
+            + self
+                .mmap_overrides
+                .values()
+                .map(|v| v.len() * 4)
+                .sum::<usize>()
     }
 
     pub fn clear(&mut self) {
         self.data.clear();
+        self.mmap = None;
+        self.mmap_count = 0;
+        self.mmap_overrides.clear();
     }
 
     pub fn shrink_to_fit(&mut self) {
         self.data.shrink_to_fit();
+        self.mmap_overrides.shrink_to_fit();
+    }
+
+    pub fn reserve_delta(&mut self, additional_docs: usize) {
+        self.data.reserve(additional_docs.saturating_mul(self.dim));
     }
 
     #[inline]
     pub fn get(&self, idx: usize) -> Option<&[f32]> {
-        if self.dim == 0 {
-            return None;
+        if idx < self.mmap_count {
+            if let Some(ov) = self.mmap_overrides.get(&idx) {
+                return Some(ov.as_slice());
+            }
+            return self
+                .mmap
+                .as_ref()
+                .and_then(|m| m.try_get_vector_f32(idx).ok());
         }
-        let start = idx.checked_mul(self.dim)?;
+        if self.dim == 0 {
+            let delta = idx - self.mmap_count;
+            return if delta < self.len() - self.mmap_count {
+                Some(&[])
+            } else {
+                None
+            };
+        }
+        let delta_idx = idx - self.mmap_count;
+        let start = delta_idx.checked_mul(self.dim)?;
         let end = start.checked_add(self.dim)?;
         self.data.get(start..end)
     }
@@ -86,26 +215,66 @@ impl VectorArena {
 
     #[inline]
     pub fn set_slice(&mut self, idx: usize, v: &[f32]) {
-        let start = idx * self.dim;
+        if idx < self.mmap_count {
+            self.mmap_overrides.insert(idx, v.to_vec());
+            return;
+        }
+        let delta_idx = idx - self.mmap_count;
+        let start = delta_idx * self.dim;
         let end = start + self.dim;
         self.data[start..end].copy_from_slice(v);
     }
 
+    /// Materializes all rows (mmap + overrides + delta) into a flat contiguous `Vec<f32>`.
+    pub fn materialize_flat(&self) -> Vec<f32> {
+        if !self.has_mmap_backing() {
+            return self.data.clone();
+        }
+        let n = self.len();
+        let mut flat = Vec::with_capacity(n * self.dim);
+        for i in 0..n {
+            flat.extend_from_slice(self.vec_slice(i));
+        }
+        flat
+    }
+
+    /// Materializes any mmap-backed rows into heap `self.data` and detaches the mmap handle.
+    pub fn materialize_in_place(&mut self) {
+        if !self.has_mmap_backing() {
+            return;
+        }
+        let n = self.len();
+        let mut flat = Vec::with_capacity(n * self.dim);
+        for i in 0..n {
+            flat.extend_from_slice(self.vec_slice(i));
+        }
+        self.data = flat;
+        self.mmap = None;
+        self.mmap_count = 0;
+        self.mmap_overrides.clear();
+    }
+
     #[inline]
     pub fn as_flat_slice(&self) -> &[f32] {
+        debug_assert!(
+            !self.has_mmap_backing(),
+            "as_flat_slice called on mmap-backed VectorArena"
+        );
         &self.data
     }
 
     #[inline]
-    pub fn iter(&self) -> std::slice::ChunksExact<'_, f32> {
-        debug_assert!(self.dim > 0);
-        self.data.chunks_exact(self.dim.max(1))
+    pub fn iter(&self) -> VectorArenaIter<'_> {
+        VectorArenaIter {
+            arena: self,
+            idx: 0,
+            total: self.len(),
+        }
     }
 
     #[inline]
-    pub fn par_iter(&self) -> rayon::slice::ChunksExact<'_, f32> {
-        debug_assert!(self.dim > 0);
-        self.data.par_chunks_exact(self.dim.max(1))
+    pub fn par_iter(&self) -> impl IndexedParallelIterator<Item = &[f32]> + '_ {
+        (0..self.len()).into_par_iter().map(|i| self.vec_slice(i))
     }
 }
 
@@ -114,8 +283,7 @@ impl Index<usize> for VectorArena {
 
     #[inline]
     fn index(&self, idx: usize) -> &Self::Output {
-        let start = idx * self.dim;
-        &self.data[start..start + self.dim]
+        self.get(idx).expect("VectorArena index out of bounds")
     }
 }
 
@@ -127,7 +295,7 @@ impl VectorStore for VectorArena {
 
     #[inline]
     fn vec_slice(&self, idx: usize) -> &[f32] {
-        &self[idx]
+        self.get(idx).expect("VectorArena index out of bounds")
     }
 }
 
@@ -232,6 +400,23 @@ impl SQ8Arena {
         }
         arena
     }
+
+    /// Quantizes all rows of any `VectorStore` directly into the flat SQ8 slab.
+    pub fn from_store<V: VectorStore + ?Sized>(vectors: &V, dim: usize) -> Self {
+        let n = vectors.vec_len();
+        if dim == 0 || n == 0 {
+            return Self::new(dim);
+        }
+        let mut arena = Self {
+            data: Vec::with_capacity(n * dim),
+            params: Vec::with_capacity(n),
+            dim,
+        };
+        for i in 0..n {
+            arena.push_vec(vectors.vec_slice(i));
+        }
+        arena
+    }
 }
 
 /// Contiguous single-slab 1-bit Binary Quantization arena (`u64` words packed consecutively).
@@ -301,6 +486,29 @@ impl BQArena {
             .zip(flat_f32.par_chunks_exact(dim))
             .for_each(|(out_words, vec_slice)| {
                 quantize_bq_into_words(vec_slice, centroid, out_words);
+            });
+        Self {
+            bits,
+            dim,
+            words_per_vec,
+        }
+    }
+
+    pub fn from_store<V: VectorStore + ?Sized>(
+        vectors: &V,
+        dim: usize,
+        centroid: Option<&[f32]>,
+    ) -> Self {
+        let words_per_vec = dim.div_ceil(64);
+        let n = vectors.vec_len();
+        if dim == 0 || n == 0 {
+            return Self::new(dim);
+        }
+        let mut bits = vec![0u64; n * words_per_vec];
+        bits.par_chunks_exact_mut(words_per_vec)
+            .enumerate()
+            .for_each(|(i, out_words)| {
+                quantize_bq_into_words(vectors.vec_slice(i), centroid, out_words);
             });
         Self {
             bits,

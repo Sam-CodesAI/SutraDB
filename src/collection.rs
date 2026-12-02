@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,8 +20,9 @@ use crate::fusion::{linear_score_fusion, reciprocal_rank_fusion};
 use crate::index::hnsw::{HNSWConfig, HNSWIndex};
 use crate::index::ivf::{auto_n_lists, IVFConfig, IVFIndex};
 use crate::storage::{
-    validate_collection_name, BinaryStorage, IndexStorage, MmapVectorStorage, PersistedIndexes,
-    WalRecord, WriteAheadLog, HEADER_MAGIC_V4,
+    validate_collection_name, BinaryStorage, IndexStorage, MmapVectorStorage,
+    PersistedDocDirectory, PersistedIndexes, WalRecord, WriteAheadLog, HEADER_MAGIC_V4,
+    HEADER_SIZE,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,15 +56,367 @@ pub struct NativeSearchResult {
     pub namespace: Option<String>,
 }
 
+fn default_empty_metadata() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+#[derive(Deserialize)]
+struct PersistedDocDe {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default = "default_empty_metadata")]
+    metadata: Value,
+    #[serde(default)]
+    sparse_vector: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    colbert_tokens: Option<Vec<Vec<f32>>>,
+}
+
+#[derive(Serialize)]
+struct PersistedDocRef<'a> {
+    id: &'a str,
+    namespace: &'a Option<String>,
+    text: &'a str,
+    metadata: &'a Value,
+    sparse_vector: Option<serde_json::Map<String, Value>>,
+    colbert_tokens: &'a Option<Vec<Vec<f32>>>,
+}
+
+fn parse_persisted_doc_slice(slice: &[u8]) -> Result<NativeDocument, SutraError> {
+    let raw: PersistedDocDe = serde_json::from_slice(slice)
+        .map_err(|e| SutraError::Serialization(e.to_string()))?;
+    let sparse_vector = if let Some(map) = raw.sparse_vector {
+        let mut pairs: Vec<(u32, f32)> = map
+            .iter()
+            .filter_map(|(k, val)| {
+                let idx = k.parse::<u32>().ok()?;
+                let f = val.as_f64()? as f32;
+                Some((idx, f))
+            })
+            .collect();
+        pairs.sort_by_key(|p| p.0);
+        let idxs = pairs.iter().map(|p| p.0).collect();
+        let vals = pairs.iter().map(|p| p.1).collect();
+        Some(crate::sparse::SparseVector::try_new(idxs, vals)?)
+    } else {
+        None
+    };
+    Ok(NativeDocument {
+        id: raw.id,
+        namespace: raw.namespace,
+        text: raw.text,
+        metadata: raw.metadata,
+        sparse_vector,
+        colbert_tokens: raw.colbert_tokens,
+    })
+}
+
+fn parse_doc_from_value(d_val: &Value) -> Result<NativeDocument, SutraError> {
+    let id = d_val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let namespace = d_val.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let text = d_val.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let metadata = d_val
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(default_empty_metadata);
+
+    let sparse_vector = if let Some(v) = d_val.get("sparse_vector") {
+        if let Some(map) = v.as_object() {
+            let mut pairs: Vec<(u32, f32)> = map
+                .iter()
+                .filter_map(|(k, val)| {
+                    let idx = k.parse::<u32>().ok()?;
+                    let f = val.as_f64()? as f32;
+                    Some((idx, f))
+                })
+                .collect();
+            pairs.sort_by_key(|p| p.0);
+            let idxs = pairs.iter().map(|p| p.0).collect();
+            let vals = pairs.iter().map(|p| p.1).collect();
+            Some(crate::sparse::SparseVector::try_new(idxs, vals)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let colbert_tokens: Option<Vec<Vec<f32>>> = d_val.get("colbert_tokens").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|tok_arr| {
+                    tok_arr.as_array().map(|vec_arr| {
+                        vec_arr
+                            .iter()
+                            .filter_map(|x| x.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                })
+                .collect()
+        })
+    });
+
+    Ok(NativeDocument {
+        id,
+        namespace,
+        text,
+        metadata,
+        sparse_vector,
+        colbert_tokens,
+    })
+}
+
+fn serialize_doc_json(out: &mut Vec<u8>, doc: &NativeDocument) -> Result<(), SutraError> {
+    let sparse_map = doc.sparse_vector.as_ref().map(|sv| {
+        let mut m = serde_json::Map::new();
+        for (&idx, &val) in sv.indices.iter().zip(sv.values.iter()) {
+            m.insert(idx.to_string(), serde_json::Value::from(val));
+        }
+        m
+    });
+    let doc_ref = PersistedDocRef {
+        id: &doc.id,
+        namespace: &doc.namespace,
+        text: &doc.text,
+        metadata: &doc.metadata,
+        sparse_vector: sparse_map,
+        colbert_tokens: &doc.colbert_tokens,
+    };
+    serde_json::to_writer(out, &doc_ref).map_err(|e| SutraError::Serialization(e.to_string()))
+}
+
+pub struct LazyDocState {
+    pub mmap: Arc<MmapVectorStorage>,
+    pub ids: Vec<String>,
+    pub namespaces: HashMap<usize, String>,
+    pub payload_offsets: Vec<(u64, u32)>,
+    pub multimodal_docs: RoaringBitmap,
+    pub overlay: HashMap<usize, NativeDocument>,
+    pub appended: Vec<NativeDocument>,
+}
+
+/// Hybrid document store supporting full RAM storage and offset-indexed lazy mmap decoding.
+pub enum DocumentStore {
+    Heap(Vec<NativeDocument>),
+    Lazy(Box<LazyDocState>),
+}
+
+impl Default for DocumentStore {
+    fn default() -> Self {
+        Self::Heap(Vec::new())
+    }
+}
+
+pub struct DocumentStoreIter<'a> {
+    store: &'a DocumentStore,
+    idx: usize,
+    total: usize,
+}
+
+impl<'a> Iterator for DocumentStoreIter<'a> {
+    type Item = Cow<'a, NativeDocument>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.total {
+            return None;
+        }
+        let item = self.store.get(self.idx);
+        self.idx += 1;
+        item
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.total.saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for DocumentStoreIter<'_> {}
+
+impl DocumentStore {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.len(),
+            Self::Lazy(l) => l.ids.len() + l.appended.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_lazy(&self) -> bool {
+        matches!(self, Self::Lazy(_))
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::Heap(Vec::new());
+    }
+
+    pub fn iter(&self) -> DocumentStoreIter<'_> {
+        DocumentStoreIter {
+            store: self,
+            idx: 0,
+            total: self.len(),
+        }
+    }
+
+    #[inline]
+    pub fn id_at(&self, idx: usize) -> Option<&str> {
+        match self {
+            Self::Heap(v) => v.get(idx).map(|d| d.id.as_str()),
+            Self::Lazy(l) => {
+                if idx < l.ids.len() {
+                    if let Some(ov) = l.overlay.get(&idx) {
+                        Some(ov.id.as_str())
+                    } else {
+                        Some(l.ids[idx].as_str())
+                    }
+                } else {
+                    l.appended.get(idx - l.ids.len()).map(|d| d.id.as_str())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn namespace_at(&self, idx: usize) -> Option<&str> {
+        match self {
+            Self::Heap(v) => v.get(idx).and_then(|d| d.namespace.as_deref()),
+            Self::Lazy(l) => {
+                if idx < l.ids.len() {
+                    if let Some(ov) = l.overlay.get(&idx) {
+                        ov.namespace.as_deref()
+                    } else {
+                        l.namespaces.get(&idx).map(String::as_str)
+                    }
+                } else {
+                    l.appended
+                        .get(idx - l.ids.len())
+                        .and_then(|d| d.namespace.as_deref())
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, idx: usize) -> Option<Cow<'_, NativeDocument>> {
+        match self {
+            Self::Heap(v) => v.get(idx).map(Cow::Borrowed),
+            Self::Lazy(l) => {
+                if idx < l.ids.len() {
+                    if let Some(ov) = l.overlay.get(&idx) {
+                        return Some(Cow::Borrowed(ov));
+                    }
+                    let (off, len) = *l.payload_offsets.get(idx)?;
+                    let slice = l.mmap.try_get_metadata_slice(off, len).ok()?;
+                    parse_persisted_doc_slice(slice).ok().map(Cow::Owned)
+                } else {
+                    l.appended.get(idx - l.ids.len()).map(Cow::Borrowed)
+                }
+            }
+        }
+    }
+
+    pub fn get_mut_or_load(&mut self, idx: usize) -> Result<Option<&mut NativeDocument>, SutraError> {
+        match self {
+            Self::Heap(v) => Ok(v.get_mut(idx)),
+            Self::Lazy(l) => {
+                if idx < l.ids.len() {
+                    if !l.overlay.contains_key(&idx) {
+                        let (off, len) = l.payload_offsets[idx];
+                        let slice = l.mmap.try_get_metadata_slice(off, len)?;
+                        let doc = parse_persisted_doc_slice(slice)?;
+                        l.overlay.insert(idx, doc);
+                    }
+                    Ok(l.overlay.get_mut(&idx))
+                } else {
+                    Ok(l.appended.get_mut(idx - l.ids.len()))
+                }
+            }
+        }
+    }
+
+    pub fn push(&mut self, doc: NativeDocument) {
+        match self {
+            Self::Heap(v) => v.push(doc),
+            Self::Lazy(l) => l.appended.push(doc),
+        }
+    }
+
+    pub fn set(&mut self, idx: usize, doc: NativeDocument) {
+        match self {
+            Self::Heap(v) => v[idx] = doc,
+            Self::Lazy(l) => {
+                if idx < l.ids.len() {
+                    l.ids[idx] = doc.id.clone();
+                    if doc.sparse_vector.is_some() || doc.colbert_tokens.is_some() {
+                        l.multimodal_docs.insert(idx as u32);
+                    } else {
+                        l.multimodal_docs.remove(idx as u32);
+                    }
+                    l.overlay.insert(idx, doc);
+                } else {
+                    l.appended[idx - l.ids.len()] = doc;
+                }
+            }
+        }
+    }
+
+    pub fn drain_all(&mut self) -> Result<Vec<NativeDocument>, SutraError> {
+        let old = std::mem::replace(self, Self::Heap(Vec::new()));
+        match old {
+            Self::Heap(v) => Ok(v),
+            Self::Lazy(mut l) => {
+                let n = l.ids.len() + l.appended.len();
+                let mut out = Vec::with_capacity(n);
+                for idx in 0..l.ids.len() {
+                    if let Some(ov) = l.overlay.remove(&idx) {
+                        out.push(ov);
+                    } else {
+                        let (off, len) = l.payload_offsets[idx];
+                        let slice = l.mmap.try_get_metadata_slice(off, len)?;
+                        out.push(parse_persisted_doc_slice(slice)?);
+                    }
+                }
+                out.extend(l.appended);
+                Ok(out)
+            }
+        }
+    }
+}
+
+impl Index<usize> for DocumentStore {
+    type Output = NativeDocument;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        match self {
+            Self::Heap(v) => &v[idx],
+            Self::Lazy(l) => {
+                if idx >= l.ids.len() {
+                    &l.appended[idx - l.ids.len()]
+                } else {
+                    l.overlay
+                        .get(&idx)
+                        .expect("Lazy DocumentStore direct Index requires get_document(idx)")
+                }
+            }
+        }
+    }
+}
+
 /// Industrial Multi-Tenant Collection engine supporting HNSW, SQ8, BM25, and Hybrid RRF.
 pub struct NativeCollection {
     pub name: String,
     pub dimension: usize,
     pub metric: Metric,
     pub storage_path: Option<PathBuf>,
-    pub documents: Vec<NativeDocument>,
+    pub documents: DocumentStore,
     pub vectors: VectorArena,
-    pub mmap_storage: Option<MmapVectorStorage>,
+    pub mmap_storage: Option<Arc<MmapVectorStorage>>,
     pub vectors_evicted: bool,
     pub sq8_vectors: SQ8Arena,
     pub use_sq8: bool,
@@ -122,7 +478,7 @@ impl NativeCollection {
             dimension,
             metric,
             storage_path,
-            documents: Vec::new(),
+            documents: DocumentStore::Heap(Vec::new()),
             vectors: VectorArena::new(dimension),
             mmap_storage: None,
             vectors_evicted: false,
@@ -150,7 +506,13 @@ impl NativeCollection {
         Ok(col)
     }
 
-    /// Returns an FP32 vector slice from RAM if resident, zero-copy mmap if evicted, or SQ8 dequantized fallback.
+    /// Returns a document by slot index, lazily decoding from mmap only when needed.
+    #[inline]
+    pub fn get_document(&self, idx: usize) -> Option<Cow<'_, NativeDocument>> {
+        self.documents.get(idx)
+    }
+
+    /// Returns an FP32 vector slice from RAM/mmap if active, or SQ8 dequantized fallback.
     #[inline]
     pub fn get_vector(&self, idx: usize) -> Option<Cow<'_, [f32]>> {
         if idx >= self.documents.len() {
@@ -172,9 +534,19 @@ impl NativeCollection {
         None
     }
 
-    /// Re-materializes evicted FP32 vectors back into the contiguous RAM arena before in-memory mutations.
+    /// Ensures vectors can be read through `self.vectors` without copying mmap-backed vectors onto heap.
+    fn ensure_vectors_accessible(&mut self) -> Result<(), SutraError> {
+        if self.vectors_evicted {
+            self.ensure_vectors_in_ram()?;
+        }
+        Ok(())
+    }
+
+    /// Re-materializes evicted or mmap-backed FP32 vectors into the contiguous heap arena.
     fn ensure_vectors_in_ram(&mut self) -> Result<(), SutraError> {
         if !self.vectors_evicted {
+            self.vectors.materialize_in_place();
+            self.mmap_storage = None;
             return Ok(());
         }
         let n = self.documents.len();
@@ -192,23 +564,27 @@ impl NativeCollection {
                 restored.resize(restored.len() + self.dimension, 0.0);
             }
         }
-        self.vectors = VectorArena {
-            data: restored,
-            dim: self.dimension,
-        };
+        self.vectors = VectorArena::from_flat(restored, self.dimension);
         self.vectors_evicted = false;
         self.mmap_storage = None;
         Ok(())
     }
 
-    /// Evicts in-RAM FP32 arena when quantization is enabled over an active FP32 mmap snapshot.
+    /// Evicts in-RAM / mmap vector view when quantization is enabled over an active FP32 mmap snapshot.
     fn maybe_evict_fp32_arena(&mut self) {
-        if let Some(ref mmap) = self.mmap_storage {
-            if mmap.header().quant_mode == 0 && (self.use_sq8 || self.use_bq || self.use_pq) {
-                self.vectors.clear();
-                self.vectors.shrink_to_fit();
-                self.vectors_evicted = true;
+        let can_evict_mmap = match self.mmap_storage {
+            Some(ref mmap) => {
+                mmap.header().quant_mode == 0
+                    && mmap.doc_count() == self.documents.len()
+                    && !self.vectors.has_overrides()
+                    && (self.vectors.mmap_count() == 0 || self.vectors.delta_len() == 0)
             }
+            None => false,
+        };
+        if can_evict_mmap && (self.use_sq8 || self.use_bq || self.use_pq) {
+            self.vectors.clear();
+            self.vectors.shrink_to_fit();
+            self.vectors_evicted = true;
         }
     }
 
@@ -298,7 +674,7 @@ impl NativeCollection {
                             if let Some(&idx) = self.id_to_index.get(id) {
                                 if idx < self.tombstones.len() && !self.tombstones[idx] {
                                     if let Some(meta_val) = d_val.get("metadata").filter(|v| !v.is_null()) {
-                                        if let Some(target) = self.documents.get_mut(idx) {
+                                        if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.metadata = meta_val.clone();
                                         }
                                         self.metadata_index.remove_document(idx as u32);
@@ -306,7 +682,7 @@ impl NativeCollection {
                                     }
                                     if d_val.get("namespace").is_some() {
                                         let ns = d_val.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string());
-                                        if let Some(target) = self.documents.get_mut(idx) {
+                                        if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.namespace = ns;
                                         }
                                     }
@@ -316,7 +692,7 @@ impl NativeCollection {
                                         if let Some(ref sv) = parsed_sp {
                                             self.sparse_index.add_document(idx as u32, sv);
                                         }
-                                        if let Some(target) = self.documents.get_mut(idx) {
+                                        if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.sparse_vector = parsed_sp;
                                         }
                                     }
@@ -326,12 +702,12 @@ impl NativeCollection {
                                         if let Some(ref tokens) = parsed_cb {
                                             self.colbert_index.try_add_document(idx as u32, tokens.clone())?;
                                         }
-                                        if let Some(target) = self.documents.get_mut(idx) {
+                                        if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.colbert_tokens = parsed_cb;
                                         }
                                     }
                                     if let Some(new_text) = d_val.get("text").and_then(|v| v.as_str()) {
-                                        if let Some(target) = self.documents.get_mut(idx) {
+                                        if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             let old_text = target.text.clone();
                                             target.text = new_text.to_string();
                                             self.bm25.update_document(idx as u32, &old_text, new_text);
@@ -351,8 +727,7 @@ impl NativeCollection {
                                         if is_cosine {
                                             normalize_in_place(&mut vec);
                                         }
-                                        self.ensure_vectors_in_ram()?;
-                                        self.mmap_storage = None;
+                                        self.ensure_vectors_accessible()?;
                                         if idx < self.vectors.len() {
                                             self.vectors.set_slice(idx, &vec);
                                         }
@@ -492,10 +867,7 @@ impl NativeCollection {
             }
         }
 
-        self.ensure_vectors_in_ram()?;
-        if !documents.is_empty() {
-            self.mmap_storage = None;
-        }
+        self.ensure_vectors_accessible()?;
 
         // Phase 2: Normalize in place across the flat slab, pre-encode PQ, and prepare WAL
         let is_cosine = self.metric == Metric::Cosine;
@@ -549,7 +921,7 @@ impl NativeCollection {
         }
 
         // Phase 3: Commit in-memory mutations atomically into contiguous arenas
-        self.vectors.data.reserve(n_docs * dim);
+        self.vectors.reserve_delta(n_docs);
         if self.use_sq8 {
             self.sq8_vectors.reserve(n_docs);
         }
@@ -580,9 +952,10 @@ impl NativeCollection {
                 if let Some(ref tokens) = doc.colbert_tokens {
                     self.colbert_index.try_add_document(existing_idx as u32, tokens.clone())?;
                 }
-                let old_text = &self.documents[existing_idx].text;
-                self.bm25.update_document(existing_idx as u32, old_text, &doc.text);
-                self.documents[existing_idx] = doc;
+                if let Some(old_doc) = self.documents.get(existing_idx) {
+                    self.bm25.update_document(existing_idx as u32, &old_doc.text, &doc.text);
+                }
+                self.documents.set(existing_idx, doc);
                 if existing_idx < self.tombstones.len() {
                     self.tombstones[existing_idx] = false;
                 }
@@ -660,7 +1033,7 @@ impl NativeCollection {
             return Ok(false);
         }
 
-        if let Some(target) = self.documents.get_mut(idx) {
+        if let Some(target) = self.documents.get_mut_or_load(idx)? {
             target.metadata = new_metadata.clone();
             self.metadata_index.remove_document(idx as u32);
             self.metadata_index.index_document(idx as u32, &new_metadata);
@@ -700,11 +1073,13 @@ impl NativeCollection {
                     self.metadata_index.remove_document(idx as u32);
                     self.sparse_index.remove_document(idx as u32);
                     self.colbert_index.remove_document(idx as u32);
-                    self.bm25.remove_document(idx as u32, &self.documents[idx].text);
+                    if let Some(old_doc) = self.documents.get(idx) {
+                        self.bm25.remove_document(idx as u32, &old_doc.text);
+                    }
 
                     // Dynamic online HNSW node deletion and edge healing
                     if self.hnsw.is_some() {
-                        self.ensure_vectors_in_ram()?;
+                        self.ensure_vectors_accessible()?;
                     }
                     if let Some(ref mut hnsw) = self.hnsw {
                         hnsw.delete_node(idx as u32, &self.vectors, self.metric, is_cosine);
@@ -736,7 +1111,7 @@ impl NativeCollection {
     }
 
     pub fn build_hnsw(&mut self, config: Option<HNSWConfig>) -> Result<(), SutraError> {
-        self.ensure_vectors_in_ram()?;
+        self.ensure_vectors_accessible()?;
         let cfg = config.unwrap_or_default();
         let mut index = HNSWIndex::new(cfg);
         let is_cosine = self.metric == Metric::Cosine;
@@ -753,7 +1128,7 @@ impl NativeCollection {
     }
 
     pub fn build_ivf(&mut self, config: Option<IVFConfig>) -> Result<(), SutraError> {
-        self.ensure_vectors_in_ram()?;
+        self.ensure_vectors_accessible()?;
         let active_count = self.count();
         if active_count == 0 {
             return Err(SutraError::IndexNotTrained("Cannot build index on empty collection".into()));
@@ -813,7 +1188,7 @@ impl NativeCollection {
     pub fn enable_sq8(&mut self) {
         if !self.use_sq8 {
             if !self.vectors_evicted {
-                self.sq8_vectors = SQ8Arena::from_flat_f32(&self.vectors.data, self.dimension);
+                self.sq8_vectors = SQ8Arena::from_store(&self.vectors, self.dimension);
             } else {
                 let mut arena = SQ8Arena::new(self.dimension);
                 arena.reserve(self.documents.len());
@@ -836,8 +1211,8 @@ impl NativeCollection {
         if !self.use_bq {
             let centroid = self.compute_bq_centroid();
             if !self.vectors_evicted {
-                self.bq_vectors = BQArena::from_flat_f32(
-                    &self.vectors.data,
+                self.bq_vectors = BQArena::from_store(
+                    &self.vectors,
                     self.dimension,
                     centroid.as_deref(),
                 );
@@ -888,7 +1263,7 @@ impl NativeCollection {
         };
 
         let codebook = PQCodebook::train_flat(&train_flat, actual_train_n, self.dimension, cfg)?;
-        let codes = if !self.vectors_evicted {
+        let codes = if !self.vectors_evicted && !self.vectors.has_mmap_backing() {
             codebook.try_encode_flat(&self.vectors.data, self.documents.len())?
         } else {
             let mut buf = vec![0u8; self.documents.len() * codebook.m];
@@ -912,7 +1287,7 @@ impl NativeCollection {
     pub fn enable_pq(&mut self) -> Result<(), SutraError> {
         if !self.use_pq {
             if let Some(ref cb) = self.pq_codebook {
-                let codes = if !self.vectors_evicted {
+                let codes = if !self.vectors_evicted && !self.vectors.has_mmap_backing() {
                     cb.try_encode_flat(&self.vectors.data, self.documents.len())?
                 } else {
                     let mut buf = vec![0u8; self.documents.len() * cb.m];
@@ -931,6 +1306,31 @@ impl NativeCollection {
             }
         }
         Ok(())
+    }
+
+    fn build_search_result(
+        &self,
+        idx: usize,
+        score: f32,
+        dense_score: Option<f32>,
+        bm25_score: Option<f32>,
+        sparse_score: Option<f32>,
+        colbert_score: Option<f32>,
+    ) -> Result<NativeSearchResult, SutraError> {
+        let doc = self.documents.get(idx).ok_or_else(|| {
+            SutraError::InvalidHeader(format!("Document payload missing at index {}", idx))
+        })?;
+        Ok(NativeSearchResult {
+            id: doc.id.clone(),
+            score,
+            text: doc.text.clone(),
+            metadata: doc.metadata.clone(),
+            dense_score,
+            bm25_score,
+            sparse_score,
+            colbert_score,
+            namespace: doc.namespace.clone(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1032,7 +1432,7 @@ impl NativeCollection {
                                     continue;
                                 }
                                 if let Some(ns) = namespace {
-                                    if self.documents[idx].namespace.as_deref() != Some(ns) {
+                                    if self.documents.namespace_at(idx) != Some(ns) {
                                         continue;
                                     }
                                 }
@@ -1077,23 +1477,12 @@ impl NativeCollection {
                                     .unwrap_or(std::cmp::Ordering::Equal)
                                     .then_with(|| a.0.cmp(&b.0))
                             });
-                            return Ok(scored
+                            return scored
                                 .into_iter()
                                 .map(|(idx, score)| {
-                                    let doc = &self.documents[idx];
-                                    NativeSearchResult {
-                                        id: doc.id.clone(),
-                                        score,
-                                        text: doc.text.clone(),
-                                        metadata: doc.metadata.clone(),
-                                        dense_score: Some(score),
-                                        bm25_score: None,
-                                        sparse_score: None,
-                                        colbert_score: None,
-                                        namespace: doc.namespace.clone(),
-                                    }
+                                    self.build_search_result(idx, score, Some(score), None, None, None)
                                 })
-                                .collect());
+                                .collect();
                         }
                     }
                 }
@@ -1119,7 +1508,11 @@ impl NativeCollection {
         if !index_exact || filter.is_some_and(crate::filter::has_complex_operators) {
             for (i, m) in mask.iter_mut().enumerate() {
                 if *m {
-                    *m = FilterEngine::evaluate(Some(&self.documents[i].metadata), filter);
+                    *m = self
+                        .documents
+                        .get(i)
+                        .map(|doc| FilterEngine::evaluate(Some(&doc.metadata), filter))
+                        .unwrap_or(false);
                 }
             }
         }
@@ -1131,9 +1524,9 @@ impl NativeCollection {
         }
 
         if let Some(ns) = namespace {
-            for (i, doc) in self.documents.iter().enumerate() {
-                if i < mask.len() && mask[i] && doc.namespace.as_deref() != Some(ns) {
-                    mask[i] = false;
+            for (i, m) in mask.iter_mut().enumerate() {
+                if *m && self.documents.namespace_at(i) != Some(ns) {
+                    *m = false;
                 }
             }
         }
@@ -1181,36 +1574,34 @@ impl NativeCollection {
                     } else {
                         hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, None)?
                     };
-                    return Ok(ann_res.into_iter().map(|(id, score)| {
-                        let doc = &self.documents[id as usize];
-                        NativeSearchResult {
-                            id: doc.id.clone(),
-                            score,
-                            text: doc.text.clone(),
-                            metadata: doc.metadata.clone(),
-                            dense_score: Some(score),
-                            bm25_score: None,
-                            sparse_score: None,
-                            colbert_score: None,
-                            namespace: doc.namespace.clone(),
-                        }
-                    }).collect());
+                    return ann_res
+                        .into_iter()
+                        .map(|(id, score)| {
+                            self.build_search_result(
+                                id as usize,
+                                score,
+                                Some(score),
+                                None,
+                                None,
+                                None,
+                            )
+                        })
+                        .collect();
                 } else if let Some(ref ivf) = self.ivf {
                     let ann_res = ivf.search(&normalized_q, &self.vectors, top_k, self.metric, is_cosine, Some(&mask))?;
-                    return Ok(ann_res.into_iter().map(|(id, score)| {
-                        let doc = &self.documents[id as usize];
-                        NativeSearchResult {
-                            id: doc.id.clone(),
-                            score,
-                            text: doc.text.clone(),
-                            metadata: doc.metadata.clone(),
-                            dense_score: Some(score),
-                            bm25_score: None,
-                            sparse_score: None,
-                            colbert_score: None,
-                            namespace: doc.namespace.clone(),
-                        }
-                    }).collect());
+                    return ann_res
+                        .into_iter()
+                        .map(|(id, score)| {
+                            self.build_search_result(
+                                id as usize,
+                                score,
+                                Some(score),
+                                None,
+                                None,
+                                None,
+                            )
+                        })
+                        .collect();
                 }
             }
 
@@ -1417,40 +1808,24 @@ impl NativeCollection {
                     .then_with(|| a.0.cmp(&b.0))
             });
 
-            return Ok(valid.into_iter().map(|(idx, score)| {
-                let doc = &self.documents[idx];
-                NativeSearchResult {
-                    id: doc.id.clone(),
-                    score,
-                    text: doc.text.clone(),
-                    metadata: doc.metadata.clone(),
-                    dense_score: Some(score),
-                    bm25_score: None,
-                    sparse_score: None,
-                    colbert_score: None,
-                    namespace: doc.namespace.clone(),
-                }
-            }).collect());
+            return valid
+                .into_iter()
+                .map(|(idx, score)| {
+                    self.build_search_result(idx, score, Some(score), None, None, None)
+                })
+                .collect();
         }
 
         // Fast-path return for pure BM25 lexical query without allocating O(N) score buffers
         if let Some(q_text) = text.filter(|t| !t.trim().is_empty()) {
             if (!hybrid || num_modalities < 2) && !has_vector && !has_colbert && !has_sparse {
                 let valid = self.bm25.search_top_k(q_text, top_k, Some(&mask));
-                return Ok(valid.into_iter().map(|(idx, score)| {
-                    let doc = &self.documents[idx];
-                    NativeSearchResult {
-                        id: doc.id.clone(),
-                        score,
-                        text: doc.text.clone(),
-                        metadata: doc.metadata.clone(),
-                        dense_score: None,
-                        bm25_score: Some(score),
-                        sparse_score: None,
-                        colbert_score: None,
-                        namespace: doc.namespace.clone(),
-                    }
-                }).collect());
+                return valid
+                    .into_iter()
+                    .map(|(idx, score)| {
+                        self.build_search_result(idx, score, None, Some(score), None, None)
+                    })
+                    .collect();
             }
         }
 
@@ -1543,20 +1918,19 @@ impl NativeCollection {
                 )
             };
 
-            return Ok(fused.into_iter().map(|c| {
-                let doc = &self.documents[c.doc_idx];
-                NativeSearchResult {
-                    id: doc.id.clone(),
-                    score: c.score,
-                    text: doc.text.clone(),
-                    metadata: doc.metadata.clone(),
-                    dense_score: Some(c.dense_score),
-                    bm25_score: Some(c.bm25_score),
-                    sparse_score: Some(c.sparse_score),
-                    colbert_score: Some(c.colbert_score),
-                    namespace: doc.namespace.clone(),
-                }
-            }).collect());
+            return fused
+                .into_iter()
+                .map(|c| {
+                    self.build_search_result(
+                        c.doc_idx,
+                        c.score,
+                        Some(c.dense_score),
+                        Some(c.bm25_score),
+                        Some(c.sparse_score),
+                        Some(c.colbert_score),
+                    )
+                })
+                .collect();
         }
 
         if has_colbert && !has_vector && !has_text && !has_sparse {
@@ -1564,20 +1938,12 @@ impl NativeCollection {
             valid.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             valid.truncate(top_k);
 
-            return Ok(valid.into_iter().map(|(idx, score)| {
-                let doc = &self.documents[idx];
-                NativeSearchResult {
-                    id: doc.id.clone(),
-                    score,
-                    text: doc.text.clone(),
-                    metadata: doc.metadata.clone(),
-                    dense_score: None,
-                    bm25_score: None,
-                    sparse_score: None,
-                    colbert_score: Some(score),
-                    namespace: doc.namespace.clone(),
-                }
-            }).collect());
+            return valid
+                .into_iter()
+                .map(|(idx, score)| {
+                    self.build_search_result(idx, score, None, None, None, Some(score))
+                })
+                .collect();
         }
 
         if has_sparse && !has_vector && !has_text {
@@ -1585,20 +1951,12 @@ impl NativeCollection {
             valid.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             valid.truncate(top_k);
 
-            return Ok(valid.into_iter().map(|(idx, score)| {
-                let doc = &self.documents[idx];
-                NativeSearchResult {
-                    id: doc.id.clone(),
-                    score,
-                    text: doc.text.clone(),
-                    metadata: doc.metadata.clone(),
-                    dense_score: None,
-                    bm25_score: None,
-                    sparse_score: Some(score),
-                    colbert_score: None,
-                    namespace: doc.namespace.clone(),
-                }
-            }).collect());
+            return valid
+                .into_iter()
+                .map(|(idx, score)| {
+                    self.build_search_result(idx, score, None, None, Some(score), None)
+                })
+                .collect();
         }
 
         if has_vector {
@@ -1609,20 +1967,12 @@ impl NativeCollection {
             valid.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             valid.truncate(top_k);
 
-            return Ok(valid.into_iter().map(|(idx, score)| {
-                let doc = &self.documents[idx];
-                NativeSearchResult {
-                    id: doc.id.clone(),
-                    score,
-                    text: doc.text.clone(),
-                    metadata: doc.metadata.clone(),
-                    dense_score: Some(score),
-                    bm25_score: None,
-                    sparse_score: None,
-                    colbert_score: None,
-                    namespace: doc.namespace.clone(),
-                }
-            }).collect());
+            return valid
+                .into_iter()
+                .map(|(idx, score)| {
+                    self.build_search_result(idx, score, Some(score), None, None, None)
+                })
+                .collect();
         }
 
         if has_text {
@@ -1630,20 +1980,12 @@ impl NativeCollection {
             valid.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             valid.truncate(top_k);
 
-            return Ok(valid.into_iter().map(|(idx, score)| {
-                let doc = &self.documents[idx];
-                NativeSearchResult {
-                    id: doc.id.clone(),
-                    score,
-                    text: doc.text.clone(),
-                    metadata: doc.metadata.clone(),
-                    dense_score: None,
-                    bm25_score: Some(score),
-                    sparse_score: None,
-                    colbert_score: None,
-                    namespace: doc.namespace.clone(),
-                }
-            }).collect());
+            return valid
+                .into_iter()
+                .map(|(idx, score)| {
+                    self.build_search_result(idx, score, None, Some(score), None, None)
+                })
+                .collect();
         }
 
         Err(SutraError::InvalidQuery("Query must specify a vector, text, sparse vector, or combination".into()))
@@ -1681,7 +2023,11 @@ impl NativeCollection {
         if !index_exact || filter.is_some_and(crate::filter::has_complex_operators) {
             for (i, m) in mask.iter_mut().enumerate() {
                 if *m {
-                    *m = FilterEngine::evaluate(Some(&self.documents[i].metadata), filter);
+                    *m = self
+                        .documents
+                        .get(i)
+                        .map(|doc| FilterEngine::evaluate(Some(&doc.metadata), filter))
+                        .unwrap_or(false);
                 }
             }
         }
@@ -1691,28 +2037,19 @@ impl NativeCollection {
             }
         }
         if let Some(ns) = namespace {
-            for (i, doc) in self.documents.iter().enumerate() {
-                if i < mask.len() && mask[i] && doc.namespace.as_deref() != Some(ns) {
-                    mask[i] = false;
+            for (i, m) in mask.iter_mut().enumerate() {
+                if *m && self.documents.namespace_at(i) != Some(ns) {
+                    *m = false;
                 }
             }
         }
 
         let hits = self.colbert_index.try_query_maxsim(query_tokens, Some(&mask), top_k)?;
-        Ok(hits.into_iter().map(|(idx, score)| {
-            let doc = &self.documents[idx as usize];
-            NativeSearchResult {
-                id: doc.id.clone(),
-                score,
-                text: doc.text.clone(),
-                metadata: doc.metadata.clone(),
-                dense_score: None,
-                bm25_score: None,
-                sparse_score: None,
-                colbert_score: Some(score),
-                namespace: doc.namespace.clone(),
-            }
-        }).collect())
+        hits.into_iter()
+            .map(|(idx, score)| {
+                self.build_search_result(idx as usize, score, None, None, None, Some(score))
+            })
+            .collect()
     }
 
     pub fn save<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<u64, SutraError> {
@@ -1728,35 +2065,72 @@ impl NativeCollection {
         // Compact tombstones before saving
         self.compact()?;
 
-        let doc_count = u32::try_from(self.documents.len())
+        let doc_count_usize = self.documents.len();
+        let doc_count = u32::try_from(doc_count_usize)
             .map_err(|_| SutraError::InvalidHeader("Document count exceeds u32::MAX".into()))?;
         let dim = u32::try_from(self.dimension)
             .map_err(|_| SutraError::InvalidHeader("Dimension exceeds u32::MAX".into()))?;
 
-        let doc_payloads: Vec<Value> = self.documents.iter().map(|d| {
-            serde_json::json!({
-                "id": d.id,
-                "namespace": d.namespace,
-                "text": d.text,
-                "metadata": d.metadata,
-                "sparse_vector": d.sparse_vector.as_ref().map(|sv| {
-                    let mut m = serde_json::Map::new();
-                    for (&idx, &val) in sv.indices.iter().zip(sv.values.iter()) {
-                        m.insert(idx.to_string(), serde_json::Value::from(val));
-                    }
-                    serde_json::Value::Object(m)
-                }),
-                "colbert_tokens": d.colbert_tokens
-            })
-        }).collect();
+        let meta_base_offset = if self.use_sq8 {
+            HEADER_SIZE + doc_count_usize * 8 + doc_count_usize * self.dimension
+        } else {
+            HEADER_SIZE + doc_count_usize * self.dimension * 4
+        };
 
-        let meta_bytes = serde_json::to_vec(&doc_payloads)
-            .map_err(|e| SutraError::Serialization(e.to_string()))?;
+        let mut meta_bytes = Vec::with_capacity(doc_count_usize * 128 + 2);
+        meta_bytes.push(b'[');
+        let mut payload_offsets: Vec<(u64, u32)> = Vec::with_capacity(doc_count_usize);
+        let mut dir_ids: Vec<String> = Vec::with_capacity(doc_count_usize);
+        let mut dir_namespaces: Vec<(u32, String)> = Vec::new();
+        let mut multimodal_docs = RoaringBitmap::new();
+
+        for i in 0..doc_count_usize {
+            if i > 0 {
+                meta_bytes.push(b',');
+            }
+            let obj_rel_start = meta_bytes.len();
+            match &self.documents {
+                DocumentStore::Lazy(l) if i < l.ids.len() && !l.overlay.contains_key(&i) => {
+                    let (old_off, old_len) = l.payload_offsets[i];
+                    let raw_slice = l.mmap.try_get_metadata_slice(old_off, old_len)?;
+                    meta_bytes.extend_from_slice(raw_slice);
+                    dir_ids.push(l.ids[i].clone());
+                    if let Some(ns) = l.namespaces.get(&i) {
+                        dir_namespaces.push((i as u32, ns.clone()));
+                    }
+                    if l.multimodal_docs.contains(i as u32) {
+                        multimodal_docs.insert(i as u32);
+                    }
+                }
+                _ => {
+                    let doc = self.documents.get(i).ok_or_else(|| {
+                        SutraError::InvalidHeader(format!("Document missing at index {}", i))
+                    })?;
+                    serialize_doc_json(&mut meta_bytes, doc.as_ref())?;
+                    dir_ids.push(doc.id.clone());
+                    if let Some(ref ns) = doc.namespace {
+                        dir_namespaces.push((i as u32, ns.clone()));
+                    }
+                    if doc.sparse_vector.is_some() || doc.colbert_tokens.is_some() {
+                        multimodal_docs.insert(i as u32);
+                    }
+                }
+            }
+            let obj_len = u32::try_from(meta_bytes.len() - obj_rel_start)
+                .map_err(|_| SutraError::InvalidHeader("Document payload length overflows u32".into()))?;
+            let abs_off = u64::try_from(meta_base_offset + obj_rel_start)
+                .map_err(|_| SutraError::InvalidHeader("Document payload offset overflows u64".into()))?;
+            payload_offsets.push((abs_off, obj_len));
+        }
+        meta_bytes.push(b']');
+
+        let had_mmap_vectors = !self.use_sq8 && self.vectors.has_mmap_backing();
+        let was_lazy_docs = !self.use_sq8 && self.documents.is_lazy();
 
         let written = if self.use_sq8 {
-            if self.sq8_vectors.len() != self.documents.len() {
+            if self.sq8_vectors.len() != doc_count_usize {
                 return Err(SutraError::DimensionMismatch {
-                    expected: self.documents.len(),
+                    expected: doc_count_usize,
                     got: self.sq8_vectors.len(),
                 });
             }
@@ -1770,16 +2144,37 @@ impl NativeCollection {
                 &meta_bytes,
             )?
         } else {
-            self.ensure_vectors_in_ram()?;
-            let written = BinaryStorage::write_f32(
+            self.ensure_vectors_accessible()?;
+            let written = BinaryStorage::write_f32_from_store(
                 &p,
-                &self.vectors.data,
+                &self.vectors,
                 doc_count,
                 dim,
                 self.metric.as_str(),
                 &meta_bytes,
             )?;
-            self.mmap_storage = MmapVectorStorage::open_lazy(&p).ok();
+            if let Ok(new_mmap_raw) = MmapVectorStorage::open_lazy(&p) {
+                let new_mmap = Arc::new(new_mmap_raw);
+                self.mmap_storage = Some(Arc::clone(&new_mmap));
+                if had_mmap_vectors {
+                    self.vectors = VectorArena::from_mmap(Arc::clone(&new_mmap));
+                }
+                if was_lazy_docs {
+                    let ns_map: HashMap<usize, String> = dir_namespaces
+                        .iter()
+                        .map(|(idx, ns)| (*idx as usize, ns.clone()))
+                        .collect();
+                    self.documents = DocumentStore::Lazy(Box::new(LazyDocState {
+                        mmap: new_mmap,
+                        ids: dir_ids.clone(),
+                        namespaces: ns_map,
+                        payload_offsets: payload_offsets.clone(),
+                        multimodal_docs: multimodal_docs.clone(),
+                        overlay: HashMap::new(),
+                        appended: Vec::new(),
+                    }));
+                }
+            }
             written
         };
 
@@ -1793,6 +2188,10 @@ impl NativeCollection {
             MmapVectorStorage::open_lazy(&p)?.header().crc32
         };
 
+        let ns_refs: Vec<(u32, &str)> = dir_namespaces
+            .iter()
+            .map(|(idx, s)| (*idx, s.as_str()))
+            .collect();
         let persisted = PersistedIndexes {
             hnsw: self.hnsw.as_ref(),
             ivf: self.ivf.as_ref(),
@@ -1813,6 +2212,14 @@ impl NativeCollection {
                 .centroids
                 .as_ref()
                 .map(|cc| (self.colbert_index.token_dim, cc)),
+            metadata_index: Some(&self.metadata_index),
+            bm25: Some(&self.bm25),
+            doc_directory: Some(PersistedDocDirectory {
+                ids: &dir_ids,
+                namespaces: ns_refs,
+                payload_offsets: &payload_offsets,
+                multimodal_docs: &multimodal_docs,
+            }),
             dirty_index: self.dirty_index,
         };
         let _idx_written = IndexStorage::write_for_parent(
@@ -1836,7 +2243,7 @@ impl NativeCollection {
             },
         };
 
-        let storage = MmapVectorStorage::open_lazy(&p)?;
+        let storage = Arc::new(MmapVectorStorage::open_lazy(&p)?);
         let header = storage.header().clone();
         self.dimension = header.dimension as usize;
         self.metric = Metric::from_str(&header.metric)?;
@@ -1849,24 +2256,17 @@ impl NativeCollection {
         )?;
 
         let doc_count = header.doc_count as usize;
-        let doc_vals: Vec<Value> = serde_json::from_slice(storage.metadata_bytes())
-            .map_err(|e| SutraError::Serialization(e.to_string()))?;
-        if doc_vals.len() != doc_count {
-            return Err(SutraError::InvalidHeader(format!(
-                "Metadata document count mismatch: header={}, metadata={}",
-                doc_count,
-                doc_vals.len()
-            )));
-        }
+        let saved_analyzer = self.bm25.analyzer.clone();
+        let saved_k1 = self.bm25.k1;
+        let saved_b = self.bm25.b;
 
         self.documents.clear();
         self.vectors = VectorArena::new(self.dimension);
-        self.vectors.data.reserve(doc_count * self.dimension);
         self.mmap_storage = None;
         self.vectors_evicted = false;
         self.id_to_index.clear();
         self.tombstones.clear();
-        self.bm25 = BM25Index::with_analyzer(self.bm25.k1, self.bm25.b, self.bm25.analyzer.clone());
+        self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer.clone());
         self.metadata_index.clear();
         self.sparse_index = crate::sparse::SparseIndex::new();
         self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
@@ -1898,78 +2298,171 @@ impl NativeCollection {
             self.sq8_vectors.reserve(doc_count);
         }
 
-        for (i, d_val) in doc_vals.iter().enumerate() {
+        let can_use_v2_lazy = match restored_idx.as_ref() {
+            Some(sidecar) => {
+                sidecar.doc_directory.is_some()
+                    && sidecar.metadata_index.is_some()
+                    && sidecar
+                        .bm25
+                        .as_ref()
+                        .is_some_and(|b| b.analyzer.config == saved_analyzer.config)
+            }
+            None => false,
+        };
+
+        if can_use_v2_lazy {
+            let sidecar = restored_idx.as_mut().unwrap();
+            let doc_dir = sidecar.doc_directory.take().unwrap();
+            let meta_idx = sidecar.metadata_index.take().unwrap();
+            let bm25_restored = sidecar.bm25.take().unwrap();
+
+            if doc_dir.ids.len() != doc_count || doc_dir.payload_offsets.len() != doc_count {
+                return Err(SutraError::InvalidHeader(format!(
+                    "Sidecar doc directory count mismatch: header={}, ids={}, offsets={}",
+                    doc_count,
+                    doc_dir.ids.len(),
+                    doc_dir.payload_offsets.len()
+                )));
+            }
+            let min_off = storage.metadata_offset() as u64;
+            let max_end = storage.payload_end() as u64;
+            for &(off, len) in &doc_dir.payload_offsets {
+                let end = off
+                    .checked_add(len as u64)
+                    .ok_or_else(|| SutraError::InvalidHeader("Payload offset overflow".into()))?;
+                if off < min_off || end > max_end {
+                    return Err(SutraError::InvalidHeader(
+                        "Sidecar payload offset outside .sutra metadata region".into(),
+                    ));
+                }
+            }
+
+            if header.quant_mode == 0 {
+                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+            } else if is_v4_sq8 {
+                self.vectors.data.reserve(doc_count * self.dimension);
+                for i in 0..doc_count {
+                    let (min_val, scale) = storage.get_sq8_params(i)?;
+                    let data = storage.try_get_vector_sq8(i)?;
+                    self.sq8_vectors.push_raw(data, min_val, scale);
+                    let mut dequant = Vec::with_capacity(self.dimension);
+                    for &b in data {
+                        dequant.push(min_val + (b as f32) * scale);
+                    }
+                    self.vectors.push_slice(&dequant);
+                }
+                self.use_sq8 = true;
+            } else {
+                self.vectors.data.reserve(doc_count * self.dimension);
+                for i in 0..doc_count {
+                    let sq8_slice = storage.try_get_vector_sq8(i)?;
+                    let vec: Vec<f32> = sq8_slice.iter().map(|&b| (b as f32) / 255.0).collect();
+                    self.vectors.push_slice(&vec);
+                }
+                self.enable_sq8();
+            }
+
+            self.id_to_index.reserve(doc_count);
+            for (i, id) in doc_dir.ids.iter().enumerate() {
+                self.id_to_index.insert(id.clone(), i);
+            }
+
+            for idx_u32 in doc_dir.multimodal_docs.iter() {
+                let idx = idx_u32 as usize;
+                if idx < doc_count {
+                    let (off, len) = doc_dir.payload_offsets[idx];
+                    let slice = storage.try_get_metadata_slice(off, len)?;
+                    let doc = parse_persisted_doc_slice(slice)?;
+                    if let Some(ref sv) = doc.sparse_vector {
+                        self.sparse_index.add_document(idx_u32, sv);
+                    }
+                    if let Some(ref tokens) = doc.colbert_tokens {
+                        if has_persisted_colbert_centroids {
+                            self.colbert_index.restore_document_tokens(idx_u32, tokens.clone())?;
+                        } else {
+                            self.colbert_index.try_add_document(idx_u32, tokens.clone())?;
+                        }
+                    }
+                }
+            }
+
+            self.documents = DocumentStore::Lazy(Box::new(LazyDocState {
+                mmap: Arc::clone(&storage),
+                ids: doc_dir.ids,
+                namespaces: doc_dir.namespaces,
+                payload_offsets: doc_dir.payload_offsets,
+                multimodal_docs: doc_dir.multimodal_docs,
+                overlay: HashMap::new(),
+                appended: Vec::new(),
+            }));
+            self.tombstones = vec![false; doc_count];
+            self.metadata_index = meta_idx;
+            self.bm25 = bm25_restored;
+        } else {
+            let doc_vals: Vec<Value> = serde_json::from_slice(storage.metadata_bytes())
+                .map_err(|e| SutraError::Serialization(e.to_string()))?;
+            if doc_vals.len() != doc_count {
+                return Err(SutraError::InvalidHeader(format!(
+                    "Metadata document count mismatch: header={}, metadata={}",
+                    doc_count,
+                    doc_vals.len()
+                )));
+            }
+
+            if header.quant_mode == 0 {
+                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+            } else {
+                self.vectors.data.reserve(doc_count * self.dimension);
+            }
+
+            let mut heap_docs = Vec::with_capacity(doc_count);
+            self.id_to_index.reserve(doc_count);
+            for (i, d_val) in doc_vals.iter().enumerate() {
+                if is_v4_sq8 {
+                    let (min_val, scale) = storage.get_sq8_params(i)?;
+                    let data = storage.try_get_vector_sq8(i)?;
+                    self.sq8_vectors.push_raw(data, min_val, scale);
+                    let mut dequant = Vec::with_capacity(self.dimension);
+                    for &b in data {
+                        dequant.push(min_val + (b as f32) * scale);
+                    }
+                    self.vectors.push_slice(&dequant);
+                } else if header.quant_mode == 1 {
+                    let sq8_slice = storage.try_get_vector_sq8(i)?;
+                    let vec: Vec<f32> = sq8_slice.iter().map(|&b| (b as f32) / 255.0).collect();
+                    self.vectors.push_slice(&vec);
+                }
+
+                let doc = parse_doc_from_value(d_val)?;
+                if let Some(ref sv) = doc.sparse_vector {
+                    self.sparse_index.add_document(i as u32, sv);
+                }
+                if let Some(ref tokens) = doc.colbert_tokens {
+                    if has_persisted_colbert_centroids {
+                        self.colbert_index.restore_document_tokens(i as u32, tokens.clone())?;
+                    } else {
+                        self.colbert_index.try_add_document(i as u32, tokens.clone())?;
+                    }
+                }
+
+                self.id_to_index.insert(doc.id.clone(), i);
+                self.metadata_index.index_document(i as u32, &doc.metadata);
+                heap_docs.push(doc);
+                self.tombstones.push(false);
+            }
+            self.documents = DocumentStore::Heap(heap_docs);
+
             if is_v4_sq8 {
-                let (min_val, scale) = storage.get_sq8_params(i)?;
-                let data = storage.try_get_vector_sq8(i)?;
-                self.sq8_vectors.push_raw(data, min_val, scale);
-                let mut dequant = Vec::with_capacity(self.dimension);
-                for &b in data {
-                    dequant.push(min_val + (b as f32) * scale);
-                }
-                self.vectors.push_slice(&dequant);
+                self.use_sq8 = true;
             } else if header.quant_mode == 1 {
-                let sq8_slice = storage.try_get_vector_sq8(i)?;
-                let vec: Vec<f32> = sq8_slice.iter().map(|&b| (b as f32) / 255.0).collect();
-                self.vectors.push_slice(&vec);
-            } else {
-                self.vectors.push_slice(storage.try_get_vector_f32(i)?);
+                self.enable_sq8();
             }
 
-            let id = d_val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let namespace = d_val.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let text = d_val.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let metadata = d_val.get("metadata").cloned().unwrap_or(Value::Object(serde_json::Map::new()));
-
-            let sparse_vec = if let Some(v) = d_val.get("sparse_vector") {
-                if let Some(map) = v.as_object() {
-                    let mut pairs: Vec<(u32, f32)> = map.iter().filter_map(|(k, val)| {
-                        let idx = k.parse::<u32>().ok()?;
-                        let f = val.as_f64()? as f32;
-                        Some((idx, f))
-                    }).collect();
-                    pairs.sort_by_key(|p| p.0);
-                    let idxs = pairs.iter().map(|p| p.0).collect();
-                    let vals = pairs.iter().map(|p| p.1).collect();
-                    Some(crate::sparse::SparseVector::try_new(idxs, vals)?)
-                } else {
-                    None
-                }
-            } else {
-                None
+            let corpus: Vec<String> = match &self.documents {
+                DocumentStore::Heap(v) => v.iter().map(|d| d.text.clone()).collect(),
+                DocumentStore::Lazy(_) => unreachable!(),
             };
-
-            let colbert_tokens: Option<Vec<Vec<f32>>> = d_val.get("colbert_tokens").and_then(|v| {
-                v.as_array().map(|arr| {
-                    arr.iter().filter_map(|tok_arr| {
-                        tok_arr.as_array().map(|vec_arr| {
-                            vec_arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect()
-                        })
-                    }).collect()
-                })
-            });
-
-            if let Some(ref sv) = sparse_vec {
-                self.sparse_index.add_document(i as u32, sv);
-            }
-            if let Some(ref tokens) = colbert_tokens {
-                if has_persisted_colbert_centroids {
-                    self.colbert_index.restore_document_tokens(i as u32, tokens.clone())?;
-                } else {
-                    self.colbert_index.try_add_document(i as u32, tokens.clone())?;
-                }
-            }
-
-            self.id_to_index.insert(id.clone(), i);
-            self.metadata_index.index_document(i as u32, &metadata);
-            self.documents.push(NativeDocument { id, namespace, text, metadata, sparse_vector: sparse_vec, colbert_tokens });
-            self.tombstones.push(false);
-        }
-
-        if is_v4_sq8 {
-            self.use_sq8 = true;
-        } else if header.quant_mode == 1 {
-            self.enable_sq8();
+            self.bm25.add_documents(&corpus);
         }
 
         if let Some(sidecar) = restored_idx {
@@ -1988,11 +2481,8 @@ impl NativeCollection {
             self.dirty_index = sidecar.dirty_index;
         }
 
-        let corpus: Vec<String> = self.documents.iter().map(|d| d.text.clone()).collect();
-        self.bm25.add_documents(&corpus);
-
-        let wal_applied = self.replay_wal_if_present()?;
-        if header.quant_mode == 0 && wal_applied == 0 {
+        let _wal_applied = self.replay_wal_if_present()?;
+        if header.quant_mode == 0 {
             self.mmap_storage = Some(storage);
         }
         Ok(self.count())
@@ -2014,7 +2504,8 @@ impl NativeCollection {
         let prev_hnsw_cfg = self.hnsw.as_ref().map(|h| h.config.clone());
         let prev_ivf_cfg = self.ivf.as_ref().map(|ivf| ivf.config.clone());
 
-        let mut new_docs = Vec::new();
+        let old_docs = self.documents.drain_all()?;
+        let mut new_docs = Vec::with_capacity(old_docs.len());
         let mut new_vecs = VectorArena::new(self.dimension);
         let mut new_id_map = HashMap::new();
         let mut new_bm25 = BM25Index::with_analyzer(self.bm25.k1, self.bm25.b, self.bm25.analyzer.clone());
@@ -2029,7 +2520,7 @@ impl NativeCollection {
             new_colbert_idx.is_trained = true;
         }
 
-        for (i, doc) in self.documents.drain(..).enumerate() {
+        for (i, doc) in old_docs.into_iter().enumerate() {
             if i < self.tombstones.len() && self.tombstones[i] {
                 continue;
             }
@@ -2049,7 +2540,7 @@ impl NativeCollection {
         let corpus: Vec<String> = new_docs.iter().map(|d| d.text.clone()).collect();
         new_bm25.add_documents(&corpus);
 
-        self.documents = new_docs;
+        self.documents = DocumentStore::Heap(new_docs);
         self.vectors = new_vecs;
         self.id_to_index = new_id_map;
         self.tombstones = vec![false; self.documents.len()];
@@ -2090,7 +2581,8 @@ impl NativeCollection {
 
     pub fn stats(&self) -> Value {
         let active_count = self.count();
-        let vector_bytes = self.vectors.data.len() * 4;
+        let vector_bytes = self.vectors.heap_bytes();
+        let vector_mmap_bytes = self.vectors.mmap_count() * self.dimension * 4;
         let sq8_bytes = if self.use_sq8 { self.sq8_vectors.data.len() } else { 0 };
         let bq_bytes = if self.use_bq { self.bq_vectors.bits.len() * 8 } else { 0 };
         let pq_bytes = if self.use_pq { self.pq_vectors.codes.len() } else { 0 };
@@ -2106,6 +2598,8 @@ impl NativeCollection {
             "enable_wal": self.wal.is_some(),
             "vector_memory_bytes": total_vec_bytes,
             "vector_memory_mb": ((total_vec_bytes) as f64) / (1024.0 * 1024.0),
+            "vector_mmap_bytes": vector_mmap_bytes,
+            "lazy_documents": self.documents.is_lazy(),
             "quantized_sq8": self.use_sq8,
             "quantized_bq": self.use_bq,
             "quantized_pq": self.use_pq,

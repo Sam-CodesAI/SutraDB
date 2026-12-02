@@ -3214,3 +3214,294 @@ fn test_wal_drop_flushes_buffered_records() {
     }
     assert_eq!(WriteAheadLog::count_records_at(&wal_path), 1);
 }
+
+#[test]
+fn test_v2_lazy_mmap_load_mutations_and_compact_roundtrip() {
+    use _sutradb::distance::simd::normalize_copy;
+    use _sutradb::distance::VectorStore;
+    use _sutradb::storage::index_file::{index_sidecar_path, IDX_MAGIC, IDX_VERSION};
+
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("lazy_v2.sutra");
+    let dim = 16;
+    let n = 64;
+
+    let mut docs = Vec::with_capacity(n);
+    let mut vecs = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut v = vec![0.0f32; dim];
+        v[i % dim] = 1.0;
+        v[(i + 5) % dim] = 0.25 * ((i % 4 + 1) as f32);
+        docs.push(NativeDocument {
+            id: format!("doc_{:03}", i),
+            namespace: if i % 10 == 0 { Some("vip".into()) } else { None },
+            text: format!("zero copy mmap payload document number {}", i),
+            metadata: json!({"bucket": i % 8, "score": i as f64}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        });
+        vecs.push(normalize_copy(&v));
+    }
+
+    let mut col = NativeCollection::new(
+        "lazy_v2".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        false,
+    )
+    .unwrap();
+    col.insert(docs, vecs.clone()).unwrap();
+    col.build_hnsw(Some(HNSWConfig {
+        m: 16,
+        m0: 32,
+        ef_construction: 64,
+        ef_search: 48,
+        ..HNSWConfig::default()
+    }))
+    .unwrap();
+    col.save::<PathBuf>(None).unwrap();
+
+    // Verify SUTRAIDX v2 header written
+    let idx_bytes = std::fs::read(index_sidecar_path(&col_path)).unwrap();
+    assert_eq!(&idx_bytes[0..8], IDX_MAGIC);
+    let idx_ver = u32::from_le_bytes(idx_bytes[8..12].try_into().unwrap());
+    assert_eq!(idx_ver, IDX_VERSION);
+
+    // Cold reload using zero-copy mmap vectors + lazy document payloads
+    let mut reloaded = NativeCollection::new(
+        "lazy_v2".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        false,
+    )
+    .unwrap();
+    let loaded_n = reloaded.load::<PathBuf>(None).unwrap();
+    assert_eq!(loaded_n, n);
+    assert!(reloaded.mmap_storage.is_some());
+    assert!(reloaded.vectors.has_mmap_backing());
+    assert!(reloaded.documents.is_lazy());
+    assert_eq!(reloaded.stats()["vector_memory_bytes"].as_u64().unwrap(), 0);
+    assert_eq!(
+        reloaded.stats()["vector_mmap_bytes"].as_u64().unwrap(),
+        (n * dim * 4) as u64
+    );
+    assert_eq!(reloaded.vectors.vec_slice(0), vecs[0].as_slice());
+
+    // Filtered Roaring HNSW query + exact text/metadata payload hydration on top_k
+    let q_res = reloaded
+        .query(
+            Some(&vecs[10]),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 2})),
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            true,
+        )
+        .unwrap();
+    assert!(!q_res.is_empty());
+    assert_eq!(q_res[0].id, "doc_010");
+    assert_eq!(q_res[0].text, "zero copy mmap payload document number 10");
+    assert_eq!(q_res[0].metadata["bucket"], 2);
+    assert_eq!(q_res[0].namespace.as_deref(), Some("vip"));
+
+    // Lazy get_document() + BM25 query
+    let d5 = reloaded.get_document(5).unwrap();
+    assert_eq!(d5.id, "doc_005");
+    assert_eq!(d5.metadata["bucket"], 5);
+    let bm25_hits = reloaded
+        .query(
+            None,
+            Some("number 42"),
+            None,
+            None,
+            None,
+            None,
+            3,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+        )
+        .unwrap();
+    assert_eq!(bm25_hits[0].id, "doc_042");
+
+    // Post-load mutations: insert new doc, update_metadata, delete, compact, save, reload
+    let mut new_v = vec![0.0f32; dim];
+    new_v[0] = 1.0;
+    let new_v_norm = normalize_copy(&new_v);
+    reloaded
+        .insert(
+            vec![NativeDocument {
+                id: "doc_new".into(),
+                namespace: Some("vip".into()),
+                text: "newly appended delta document".into(),
+                metadata: json!({"bucket": 99, "score": 999.0}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![new_v_norm.clone()],
+        )
+        .unwrap();
+    assert!(reloaded.update_metadata("doc_005", json!({"bucket": 77, "score": 5.0})).unwrap());
+    assert_eq!(reloaded.delete(&["doc_001".into()]).unwrap(), 1);
+    assert_eq!(reloaded.count(), n); // 64 - 1 + 1
+
+    // Updated metadata filter finds doc_005 in new bucket and excludes old bucket
+    let upd_hits = reloaded
+        .query(
+            Some(&vecs[5]),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 77})),
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(upd_hits.len(), 1);
+    assert_eq!(upd_hits[0].id, "doc_005");
+
+    // Compact + save + cold reload again
+    reloaded.compact().unwrap();
+    reloaded.save::<PathBuf>(None).unwrap();
+
+    let mut reloaded2 = NativeCollection::new(
+        "lazy_v2".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(reloaded2.load::<PathBuf>(None).unwrap(), n);
+    assert!(!reloaded2.id_to_index.contains_key("doc_001"));
+    let new_idx = *reloaded2.id_to_index.get("doc_new").unwrap();
+    let new_doc = reloaded2.get_document(new_idx).unwrap();
+    assert_eq!(new_doc.text, "newly appended delta document");
+    assert_eq!(reloaded2.vectors.vec_slice(new_idx), new_v_norm.as_slice());
+}
+
+#[test]
+fn test_legacy_sutra_without_v2_sidecar_and_v1_sidecar_compat() {
+    use crc32fast::Hasher;
+    use _sutradb::storage::index_file::{index_sidecar_path, IDX_HEADER_SIZE, IDX_VERSION_V1};
+    use _sutradb::storage::MmapVectorStorage;
+
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("legacy_compat.sutra");
+    let dim = 8;
+
+    let mut col = NativeCollection::new(
+        "legacy_compat".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        false,
+    )
+    .unwrap();
+    let docs: Vec<NativeDocument> = (0..16)
+        .map(|i| NativeDocument {
+            id: format!("leg_{}", i),
+            namespace: None,
+            text: format!("legacy compatibility entry {}", i),
+            metadata: json!({"grp": i % 2}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        })
+        .collect();
+    let vecs: Vec<Vec<f32>> = (0..16)
+        .map(|i| {
+            let mut v = vec![0.0f32; dim];
+            v[i % dim] = 1.0;
+            v
+        })
+        .collect();
+    col.insert(docs, vecs.clone()).unwrap();
+    col.build_hnsw(None).unwrap();
+    col.save::<PathBuf>(None).unwrap();
+
+    // 1. Delete .sutra.idx -> fallback loads legacy .sutra JSON + zero-copy mmap FP32 vectors cleanly
+    let idx_path = index_sidecar_path(&col_path);
+    std::fs::remove_file(&idx_path).unwrap();
+    let mut no_idx = NativeCollection::new(
+        "legacy_compat".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(no_idx.load::<PathBuf>(None).unwrap(), 16);
+    assert!(!no_idx.documents.is_lazy());
+    assert!(no_idx.vectors.has_mmap_backing());
+    let hits = no_idx
+        .query(
+            Some(&vecs[3]),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"grp": 1})),
+            3,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+        )
+        .unwrap();
+    assert_eq!(hits[0].id, "leg_3");
+
+    // 2. Write a minimal valid SUTRAIDX v1 sidecar (0 sections, version=1, matching header CRC)
+    // and confirm v1 sidecar header is accepted with fallback document loading.
+    let mmap = MmapVectorStorage::open_lazy(&col_path).unwrap();
+    let mut hdr = [0u8; IDX_HEADER_SIZE];
+    hdr[0..8].copy_from_slice(b"SUTRAIDX");
+    hdr[8..12].copy_from_slice(&IDX_VERSION_V1.to_le_bytes());
+    hdr[12..16].copy_from_slice(&16u32.to_le_bytes());
+    hdr[16..20].copy_from_slice(&(dim as u32).to_le_bytes());
+    hdr[20..24].copy_from_slice(&mmap.header().crc32.to_le_bytes());
+    hdr[24..28].copy_from_slice(&0u32.to_le_bytes()); // section_count = 0
+    let mut hasher = Hasher::new();
+    hasher.update(&hdr[0..60]);
+    hdr[60..64].copy_from_slice(&hasher.finalize().to_le_bytes());
+    std::fs::write(&idx_path, hdr).unwrap();
+
+    let mut v1_loader = NativeCollection::new(
+        "legacy_compat".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(v1_loader.load::<PathBuf>(None).unwrap(), 16);
+    assert!(!v1_loader.documents.is_lazy());
+    assert!(v1_loader.vectors.has_mmap_backing());
+}

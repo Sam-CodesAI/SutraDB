@@ -512,8 +512,8 @@ impl PyNativeCollection {
                 if idx < guard.tombstones.len() && guard.tombstones[idx] {
                     return Ok(None);
                 }
-                if let (Some(doc), Some(vec)) = (guard.documents.get(idx), guard.get_vector(idx)) {
-                    return Ok(Some((doc.clone(), vec.into_owned())));
+                if let (Some(doc), Some(vec)) = (guard.get_document(idx), guard.get_vector(idx)) {
+                    return Ok(Some((doc.into_owned(), vec.into_owned())));
                 }
             }
             Ok(None)
@@ -534,16 +534,19 @@ impl PyNativeCollection {
                     .read()
                     .map_err(|e| SutraError::Lock(e.to_string()))?;
                 let mut out = Vec::new();
-                for (i, doc) in guard.documents.iter().enumerate() {
+                for i in 0..guard.documents.len() {
                     if i < guard.tombstones.len() && guard.tombstones[i] {
                         continue;
                     }
+                    let Some(doc) = guard.get_document(i) else {
+                        continue;
+                    };
                     let vec = if include_vectors {
                         guard.get_vector(i).map(|v| v.into_owned())
                     } else {
                         None
                     };
-                    out.push((doc.clone(), vec));
+                    out.push((doc.into_owned(), vec));
                 }
                 Ok(out)
             })?;
@@ -875,7 +878,7 @@ impl PyNativeCollection {
             let n = guard.documents.len();
             let dim = guard.dimension;
             let buf = if !guard.vectors_evicted {
-                guard.vectors.data.clone()
+                guard.vectors.materialize_flat()
             } else {
                 let mut out = Vec::with_capacity(n * dim);
                 for i in 0..n {
@@ -905,15 +908,14 @@ impl PyNativeCollection {
                 .inner
                 .read()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
-            Ok(guard
-                .documents
-                .iter()
-                .enumerate()
-                .map(|(i, d)| {
-                    (
-                        d.clone(),
-                        guard.get_vector(i).map(|v| v.into_owned()).unwrap_or_default(),
-                    )
+            Ok((0..guard.documents.len())
+                .filter_map(|i| {
+                    guard.get_document(i).map(|d| {
+                        (
+                            d.into_owned(),
+                            guard.get_vector(i).map(|v| v.into_owned()).unwrap_or_default(),
+                        )
+                    })
                 })
                 .collect())
         })?;

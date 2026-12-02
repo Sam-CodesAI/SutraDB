@@ -4,14 +4,18 @@ pub mod wal;
 pub mod mmap;
 
 pub use header::{SutraHeader, HEADER_MAGIC_V2, HEADER_MAGIC_V3, HEADER_MAGIC_V4, HEADER_SIZE};
-pub use index_file::{index_sidecar_path, IndexStorage, PersistedIndexes, RestoredIndexes};
+pub use index_file::{
+    index_sidecar_path, DocDirectory, IndexStorage, PersistedDocDirectory, PersistedIndexes,
+    RestoredIndexes,
+};
 pub use wal::{WriteAheadLog, WalRecord};
 pub use mmap::MmapVectorStorage;
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use crc32fast::Hasher;
+use crate::distance::VectorStore;
 use crate::error::SutraError;
 
 /// Validates collection names against `^[a-zA-Z0-9_-]{1,128}$`.
@@ -88,6 +92,76 @@ impl BinaryStorage {
             file.write_all(documents_json)?;
             file.flush()?;
             file.sync_data()?;
+        }
+
+        std::fs::rename(&temp_path, path)?;
+        Ok(std::fs::metadata(path)?.len())
+    }
+
+    /// Streams FP32 vectors row-by-row from any `VectorStore` without allocating a contiguous copy.
+    pub fn write_f32_from_store<V: VectorStore + ?Sized, P: AsRef<Path>>(
+        path: P,
+        vectors: &V,
+        doc_count: u32,
+        dimension: u32,
+        metric: &str,
+        documents_json: &[u8],
+    ) -> Result<u64, SutraError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let count_usize = doc_count as usize;
+        let dim_usize = dimension as usize;
+        if vectors.vec_len() != count_usize {
+            return Err(SutraError::DimensionMismatch {
+                expected: count_usize,
+                got: vectors.vec_len(),
+            });
+        }
+
+        let mut hasher = Hasher::new();
+        for i in 0..count_usize {
+            let row = vectors.vec_slice(i);
+            if row.len() != dim_usize {
+                return Err(SutraError::DimensionMismatch {
+                    expected: dim_usize,
+                    got: row.len(),
+                });
+            }
+            let row_bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr() as *const u8, dim_usize * 4)
+            };
+            hasher.update(row_bytes);
+        }
+        hasher.update(documents_json);
+        let crc = hasher.finalize();
+
+        let header = SutraHeader::new(
+            doc_count,
+            dimension,
+            metric,
+            documents_json.len() as u64,
+            crc,
+            0, // Float32
+        );
+
+        let temp_path = path.with_extension("tmp");
+        {
+            let file = File::create(&temp_path)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            writer.write_all(&header.to_bytes())?;
+            for i in 0..count_usize {
+                let row = vectors.vec_slice(i);
+                let row_bytes = unsafe {
+                    std::slice::from_raw_parts(row.as_ptr() as *const u8, dim_usize * 4)
+                };
+                writer.write_all(row_bytes)?;
+            }
+            writer.write_all(documents_json)?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
         }
 
         std::fs::rename(&temp_path, path)?;

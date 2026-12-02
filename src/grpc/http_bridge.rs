@@ -498,7 +498,7 @@ fn sparse_to_json(sv: &Option<SparseVector>) -> Value {
 }
 
 fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Value {
-    let doc = &col.documents[idx];
+    let doc = col.get_document(idx).expect("Document index out of bounds");
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(doc.id.clone()));
     obj.insert("text".to_string(), Value::String(doc.text.clone()));
@@ -1127,10 +1127,13 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             };
             let col = col_arc.read().await;
             let mut vectors = Vec::new();
-            for (idx, doc) in col.documents.iter().enumerate() {
+            for idx in 0..col.documents.len() {
                 if idx < col.tombstones.len() && col.tombstones[idx] {
                     continue;
                 }
+                let Some(doc) = col.get_document(idx) else {
+                    continue;
+                };
                 let preview_vec: Vec<f32> = col
                     .get_vector(idx)
                     .map(|v| v.iter().take(128).copied().collect())

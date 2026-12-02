@@ -120,6 +120,40 @@ impl MmapVectorStorage {
         &self.header
     }
 
+    #[inline]
+    pub fn doc_count(&self) -> usize {
+        self.header.doc_count as usize
+    }
+
+    #[inline]
+    pub fn metadata_offset(&self) -> usize {
+        self.metadata_offset
+    }
+
+    #[inline]
+    pub fn payload_end(&self) -> usize {
+        self.payload_end
+    }
+
+    /// Returns a zero-copy byte slice from the mmap-ed `.sutra` metadata payload region.
+    #[inline]
+    pub fn try_get_metadata_slice(&self, file_offset: u64, byte_len: u32) -> Result<&[u8], SutraError> {
+        let start = usize::try_from(file_offset)
+            .map_err(|_| SutraError::InvalidHeader("Metadata slice offset overflows usize".into()))?;
+        let len = usize::try_from(byte_len)
+            .map_err(|_| SutraError::InvalidHeader("Metadata slice length overflows usize".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| SutraError::InvalidHeader("Metadata slice end overflows usize".into()))?;
+        if start < self.metadata_offset || end > self.payload_end {
+            return Err(SutraError::InvalidHeader(format!(
+                "Metadata slice [{}..{}] outside payload bounds [{}..{}]",
+                start, end, self.metadata_offset, self.payload_end
+            )));
+        }
+        Ok(&self.mmap[start..end])
+    }
+
     /// Returns a zero-copy slice of float32 for doc at index `doc_idx`.
     /// Returns an error if quant_mode != 0 or index out of range.
     #[inline]

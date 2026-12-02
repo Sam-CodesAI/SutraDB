@@ -3,7 +3,7 @@ use super::stemmer::stem;
 use super::stopwords::is_stopword;
 
 /// Configuration options for the text analyzer pipeline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalyzerConfig {
     pub lowercase: bool,
     pub stemmer: bool,

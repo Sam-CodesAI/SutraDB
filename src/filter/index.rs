@@ -45,11 +45,50 @@ pub struct SecondaryMetadataIndex {
     all_docs: RoaringBitmap,
     /// Total indexed document count
     doc_count: usize,
+    /// True when reconstructed from persisted forward Roaring bitmaps without reverse-lookup maps.
+    has_untracked_docs: bool,
 }
 
 impl SecondaryMetadataIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reconstructs a `SecondaryMetadataIndex` directly from persisted forward Roaring bitmaps.
+    pub fn from_persisted(
+        categorical: HashMap<String, HashMap<String, RoaringBitmap>>,
+        numerical: HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+        field_exists: HashMap<String, RoaringBitmap>,
+        all_docs: RoaringBitmap,
+        doc_count: usize,
+    ) -> Self {
+        Self {
+            categorical,
+            numerical,
+            field_exists,
+            doc_categorical_keys: HashMap::new(),
+            doc_numerical_keys: HashMap::new(),
+            doc_exists_keys: HashMap::new(),
+            all_docs,
+            doc_count,
+            has_untracked_docs: true,
+        }
+    }
+
+    pub fn categorical_map(&self) -> &HashMap<String, HashMap<String, RoaringBitmap>> {
+        &self.categorical
+    }
+
+    pub fn numerical_map(&self) -> &HashMap<String, BTreeMap<u64, RoaringBitmap>> {
+        &self.numerical
+    }
+
+    pub fn field_exists_map(&self) -> &HashMap<String, RoaringBitmap> {
+        &self.field_exists
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
     }
 
     /// Indexes a document's metadata at `doc_id`.
@@ -170,8 +209,13 @@ impl SecondaryMetadataIndex {
 
     /// Removes a document ID from all indexes in O(k) time where k is the document's indexed keys.
     pub fn remove_document(&mut self, doc_id: u32) {
-        self.all_docs.remove(doc_id);
-        if let Some(keys) = self.doc_categorical_keys.remove(&doc_id) {
+        let was_active = self.all_docs.remove(doc_id);
+        let cat_keys = self.doc_categorical_keys.remove(&doc_id);
+        let num_keys = self.doc_numerical_keys.remove(&doc_id);
+        let ex_keys = self.doc_exists_keys.remove(&doc_id);
+        let was_tracked = cat_keys.is_some() || num_keys.is_some() || ex_keys.is_some();
+
+        if let Some(keys) = cat_keys {
             for (field, val) in keys {
                 let mut remove_field = false;
                 if let Some(field_map) = self.categorical.get_mut(&field) {
@@ -190,7 +234,7 @@ impl SecondaryMetadataIndex {
                 }
             }
         }
-        if let Some(keys) = self.doc_numerical_keys.remove(&doc_id) {
+        if let Some(keys) = num_keys {
             for (field, sort_key) in keys {
                 let mut remove_field = false;
                 if let Some(field_btree) = self.numerical.get_mut(&field) {
@@ -209,7 +253,7 @@ impl SecondaryMetadataIndex {
                 }
             }
         }
-        if let Some(keys) = self.doc_exists_keys.remove(&doc_id) {
+        if let Some(keys) = ex_keys {
             for field in keys {
                 let mut remove_field = false;
                 if let Some(bitmap) = self.field_exists.get_mut(&field) {
@@ -220,6 +264,27 @@ impl SecondaryMetadataIndex {
                     self.field_exists.remove(&field);
                 }
             }
+        }
+
+        if self.has_untracked_docs && was_active && !was_tracked {
+            self.categorical.retain(|_, field_map| {
+                field_map.retain(|_, bm| {
+                    bm.remove(doc_id);
+                    !bm.is_empty()
+                });
+                !field_map.is_empty()
+            });
+            self.numerical.retain(|_, field_btree| {
+                field_btree.retain(|_, bm| {
+                    bm.remove(doc_id);
+                    !bm.is_empty()
+                });
+                !field_btree.is_empty()
+            });
+            self.field_exists.retain(|_, bm| {
+                bm.remove(doc_id);
+                !bm.is_empty()
+            });
         }
     }
 
@@ -233,6 +298,7 @@ impl SecondaryMetadataIndex {
         self.doc_exists_keys.clear();
         self.all_docs.clear();
         self.doc_count = 0;
+        self.has_untracked_docs = false;
     }
 
     /// Returns a bitmap of all currently active documents.
