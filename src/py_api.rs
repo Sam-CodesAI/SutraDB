@@ -1173,6 +1173,11 @@ fn analyze_text(text: &str, language: &str) -> Vec<String> {
 }
 
 #[pyfunction]
+fn workbench_html() -> &'static str {
+    include_str!("ui_assets/workbench.html")
+}
+
+#[pyfunction]
 #[pyo3(signature = (query, vectors, metric="cosine", is_normalized=false))]
 fn batch_vector_distances(
     query: Vec<f32>,
@@ -1243,5 +1248,6 @@ pub fn register_module(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stem_word, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_text, m)?)?;
     m.add_function(wrap_pyfunction!(batch_vector_distances, m)?)?;
+    m.add_function(wrap_pyfunction!(workbench_html, m)?)?;
     Ok(())
 }

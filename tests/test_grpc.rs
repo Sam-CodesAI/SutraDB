@@ -1960,6 +1960,92 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
         );
     }
 
+    // (e) Embedded Workbench UI (/ui, /dashboard) is publicly accessible HTML on standalone sutradb-server,
+    // while /ui/stats requires Read auth and enforces collection RBAC isolation.
+    let (ui_code, ui_head, ui_body) =
+        http_json_with_headers(bridge_addr, "GET", "/ui", None, &[]).await;
+    assert_eq!(ui_code, 200);
+    assert!(ui_head.contains("text/html; charset=utf-8"));
+    let ui_html = String::from_utf8_lossy(&ui_body);
+    assert!(ui_html.contains("SutraDB Console"));
+    assert!(ui_html.contains("sessionStorage"));
+    assert!(ui_html.contains("apiKeyInput"));
+    assert!(!ui_html.contains("${r.id}"));
+
+    let (dash_code, dash_head, dash_body) =
+        http_json_with_headers(bridge_addr, "GET", "/dashboard", None, &[]).await;
+    assert_eq!(dash_code, 200);
+    assert!(dash_head.contains("text/html; charset=utf-8"));
+    assert!(String::from_utf8_lossy(&dash_body).contains("SutraDB Console"));
+
+    // Unauthenticated /ui/stats rejected under RBAC
+    let (ui_unauth, _, _) =
+        http_json_with_headers(bridge_addr, "GET", "/ui/stats", None, &[]).await;
+    assert_eq!(ui_unauth, 401);
+
+    // Reader key only sees public_* (public_docs), never work_col or private_docs
+    let (ui_ro_code, _, ui_ro_body) = http_json_with_headers(
+        bridge_addr,
+        "GET",
+        "/ui/stats",
+        None,
+        &[("Authorization", "Bearer reader-key")],
+    )
+    .await;
+    assert_eq!(ui_ro_code, 200);
+    let ui_ro_json: serde_json::Value = serde_json::from_slice(&ui_ro_body).unwrap();
+    let ro_names: Vec<&str> = ui_ro_json["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(ro_names, vec!["public_docs"]);
+    assert_eq!(ui_ro_json["total_collections"].as_u64().unwrap(), 1);
+    assert_eq!(ui_ro_json["total_documents"].as_u64().unwrap(), 2);
+
+    // Writer key sees public_docs + work_col, never private_docs
+    let (ui_wr_code, _, ui_wr_body) = http_json_with_headers(
+        bridge_addr,
+        "GET",
+        "/ui/stats",
+        None,
+        &[("X-API-Key", "writer-key")],
+    )
+    .await;
+    assert_eq!(ui_wr_code, 200);
+    let ui_wr_json: serde_json::Value = serde_json::from_slice(&ui_wr_body).unwrap();
+    let wr_names: Vec<&str> = ui_wr_json["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert!(wr_names.contains(&"public_docs"));
+    assert!(wr_names.contains(&"work_col"));
+    assert!(!wr_names.contains(&"private_docs"));
+    assert_eq!(ui_wr_json["total_collections"].as_u64().unwrap(), 2);
+
+    // Admin secret sees all 3 collections including private_docs
+    let (ui_adm_code, _, ui_adm_body) = http_json_with_headers(
+        bridge_addr,
+        "GET",
+        "/ui/stats",
+        None,
+        &[("X-API-Key", "admin-secret")],
+    )
+    .await;
+    assert_eq!(ui_adm_code, 200);
+    let ui_adm_json: serde_json::Value = serde_json::from_slice(&ui_adm_body).unwrap();
+    let adm_names: Vec<&str> = ui_adm_json["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert!(adm_names.contains(&"private_docs"));
+    assert_eq!(ui_adm_json["total_collections"].as_u64().unwrap(), 3);
+
     let _ = tx.send(true);
     let _ = gh.await;
     let _ = bh.await;
