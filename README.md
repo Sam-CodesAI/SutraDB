@@ -1,11 +1,12 @@
 # सूत्र DB (SutraDB) v5.6.0: Zero-Copy Mmap HNSW, Standalone Rust Workbench & `sutra>` CLI
 
 [![PyPI](https://img.shields.io/pypi/v/sutradb-core.svg?style=flat&color=blue&logo=pypi)](https://pypi.org/project/sutradb-core/)
+[![npm](https://img.shields.io/npm/v/sutradb-core.svg?style=flat&color=cb3837&logo=npm)](https://www.npmjs.com/package/sutradb-core)
 [![Docker Pulls](https://img.shields.io/docker/pulls/samcodesai/sutradb.svg?style=flat&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
 [![Docker Image Version](https://img.shields.io/docker/v/samcodesai/sutradb/5.6.0?style=flat&logo=docker&logoColor=white&label=docker%20image&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
 [![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fsam--codesai%2Fsutradb-blue?logo=github)](https://github.com/Sam-CodesAI/SutraDB/pkgs/container/sutradb)
 [![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=purple)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v5.6.0)
-[![Tests](https://img.shields.io/badge/Tests-337%2F337%20Passing-brightgreen)](https://github.com/Sam-CodesAI/SutraDB)
+[![Tests](https://img.shields.io/badge/Tests-342%2F342%20Passing-brightgreen)](https://github.com/Sam-CodesAI/SutraDB)
 [![Rust](https://img.shields.io/badge/Engine-Rust%20SIMD%20%2B%20gRPC-orange?logo=rust)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.14-blue?logo=python)](https://python.org)
 [![Cluster](https://img.shields.io/badge/Distributed-Multi--Node%20Raft-purple)](https://github.com/Sam-CodesAI/SutraDB)
@@ -18,11 +19,13 @@
 
 > **सूत्र (Sūtra)**: *An aphorism or thread of knowledge designed to hold vast wisdom in the most concise, unbreakable form.*
 
-**SutraDB** is an **embedded Rust + Python hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel (or zero-Python standalone `sutradb-server` binary), it combines dense **HNSW**, **BM25** lexical search, **WAND sparse** retrieval, and **ColBERT** MaxSim reranking over zero-copy mmap vector slabs with runtime AVX-512, AVX2+FMA, and ARM NEON SIMD. A cost-based `RoaringBitmap` planner delivers **sub-millisecond metadata filtering** (`0.183 ms` P50 at 100K × 768d, 100% Recall@10), backed by `SUTRAIDX v2` instant cold start (`96.6 ms`), 32× 1-bit binary quantization, a `SWB1` binary WAL, native Rust `/ui`, and the interactive `sutra>` CLI shell.
+**SutraDB** is an **embedded Rust + Python + Node.js/TypeScript hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel, native `napi-rs` Node.js package (`npm install sutradb-core@5.6.0`), or zero-Python standalone `sutradb-server` binary, it combines dense **HNSW**, **BM25** lexical search, **WAND sparse** retrieval, and **ColBERT** MaxSim reranking over zero-copy mmap vector slabs with runtime AVX-512, AVX2+FMA, and ARM NEON SIMD. A cost-based `RoaringBitmap` planner delivers **sub-millisecond metadata filtering** (`0.183 ms` P50 at 100K × 768d, 100% Recall@10), backed by `SUTRAIDX v2` instant cold start (`96.6 ms`), 32× 1-bit binary quantization, a `SWB1` binary WAL, native Rust `/ui`, and the interactive `sutra>` CLI shell.
 
 ---
 
 ## Quickstart
+
+### Python (PyO3 ABI3 Wheel)
 
 Install prebuilt Linux, macOS, or Windows wheels (`pip install sutradb-core==5.6.0`) and run embedded hybrid search with **zero Docker** setup:
 
@@ -36,6 +39,26 @@ db = SutraDB(persist_directory="./sutra_data")
 col = db.get_or_create_collection("kb")
 col.add_texts(["Rust HNSW with Roaring filtering", "BM25 + ColBERT local RAG"], metadatas=[{"tier": "prod"}, {"tier": "prod"}])
 print(col.search("sub-millisecond metadata filtering", filter={"tier": "prod"}, top_k=2))
+```
+
+### Node.js / TypeScript (Native `napi-rs`)
+
+Install prebuilt binaries (`npm install sutradb-core@5.6.0` for Linux x64/arm64, macOS arm64/x64, and Windows x64) for zero-copy `Float32Array` Rust SIMD search or zero-native Edge HTTP access:
+
+```bash
+npm install sutradb-core@5.6.0
+```
+
+```ts
+import { SutraDB } from 'sutradb-core';
+const db = new SutraDB('./sutra_data');
+const col = db.createCollection('kb', 4, { metric: 'cosine' });
+col.insertBatch(new Float32Array([1, 0, 0, 0, 0, 1, 0, 0]), ['d1', 'd2'], ['Rust HNSW', 'Node N-API'], [{ tier: 'prod' }, { tier: 'dev' }]);
+col.buildHnsw({ m: 16, efConstruction: 100, efSearch: 64 });
+console.log(col.query({ vector: new Float32Array([1, 0, 0, 0]), filter: { tier: 'prod' }, topK: 2, useAnn: true }));
+
+import { SutraClient } from 'sutradb-core/client';
+const client = new SutraClient({ baseUrl: 'http://127.0.0.1:8765', apiKey: process.env.SUTRA_API_KEY });
 ```
 
 ### Interactive `sutra>` CLI Shell (Local Embedded or Remote Server)
@@ -693,7 +716,7 @@ kubectl rollout status statefulset/sutradb -n sutradb
 
 ## 🧪 Test Suite
 
-Run both native Rust and Python test suites (`337/337` passing):
+Run native Rust, Python, and Node.js test suites (`342/342` passing):
 
 ```bash
 # 1. Rust engine, cluster & gRPC integration tests (100 tests)
@@ -701,6 +724,9 @@ cargo test --release
 
 # 2. Python test suite (237 tests)
 pytest -v
+
+# 3. Node.js N-API & SutraClient test suite (5 tests)
+(cd bindings/node && node --test test/sutradb.test.mjs)
 ```
 
 ---
