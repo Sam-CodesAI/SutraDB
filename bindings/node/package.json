@@ -26,9 +26,11 @@
     "client.js",
     "client.mjs",
     "client.d.ts",
-    "README.md",
-    "*.node"
+    "README.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "napi": {
     "name": "sutradb-node",
     "triples": {

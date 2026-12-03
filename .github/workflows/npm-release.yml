@@ -58,7 +58,7 @@ jobs:
           - host: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             setup: |
-              sudo apt-get update && sudo apt-get install -y protobuf-compiler
+              sudo apt-get update && sudo apt-get install -y protobuf-compiler gcc-aarch64-linux-gnu
           - host: macos-latest
             target: aarch64-apple-darwin
             setup: |
@@ -92,13 +92,11 @@ jobs:
 
       - name: Build native addon (${{ matrix.settings.target }})
         working-directory: bindings/node
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
         run: |
-          if [ "${{ matrix.settings.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            npx napi build --platform --release --target ${{ matrix.settings.target }} --use-napi-cross --js native.js --dts native.d.ts
-          else
-            npx napi build --platform --release --target ${{ matrix.settings.target }} --js native.js --dts native.d.ts
-          fi
-        shell: bash
+          npx napi build --platform --release --target ${{ matrix.settings.target }} --js native.js --dts native.d.ts
 
       - name: Upload built .node artifact
         uses: actions/upload-artifact@v4
@@ -124,20 +122,23 @@ jobs:
         with:
           path: bindings/node/artifacts
 
-      - name: Prepare npm packages
+      - name: Stage npm platform packages
         working-directory: bindings/node
         run: |
           npm install
+          npx napi create-npm-dir -t .
           npx napi artifacts -d artifacts
-          npx napi prepublish -t npm --skip-gh-release
 
-      - name: Publish @samcodesai/sutradb (if NPM_TOKEN configured)
+      - name: Publish @samcodesai/sutradb & platform packages (if NPM_TOKEN configured)
         working-directory: bindings/node
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret is not set; skipping npm publish."
+            echo "NPM_TOKEN secret is not set; verifying dry-run package assembly and skipping npm publish."
+            npx napi prepublish -t npm --dry-run --skip-gh-release
+            npm pack --dry-run
             exit 0
           fi
+          npx napi prepublish -t npm --skip-gh-release
           npm publish --access public
