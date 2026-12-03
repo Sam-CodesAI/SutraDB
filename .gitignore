@@ -40,3 +40,10 @@ target/
 .coverage
 htmlcov/
 .venv/
+
+# Node.js / napi-rs build artifacts
+node_modules/
+bindings/node/node_modules/
+*.node
+npm/
+
