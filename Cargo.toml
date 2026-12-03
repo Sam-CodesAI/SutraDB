@@ -5,10 +5,38 @@ edition = "2021"
 authors = ["Samarth Nimangre <samarthknimangre@gmail.com>"]
 description = "Embedded Rust + Python hybrid vector database (HNSW, BM25, WAND sparse, ColBERT) with AVX2/NEON SIMD, 32x BQ quantization, and sub-ms Roaring filtering."
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/Sam-CodesAI/SutraDB"
 homepage = "https://pypi.org/project/sutradb-core/"
 keywords = ["vector-database", "hnsw", "bm25", "simd", "hybrid-search"]
 categories = ["database-implementations", "algorithms", "science"]
+exclude = [
+    ".agents/",
+    ".dockerignore",
+    ".github/",
+    ".pytest_cache/",
+    ".venv/",
+    "Dockerfile",
+    "benches/",
+    "bindings/",
+    "docker-compose.yml",
+    "docker-entrypoint.sh",
+    "examples/",
+    "k8s/",
+    "playground/",
+    "pyproject.toml",
+    "sutra-healthcheck.py",
+    "sutra_data/",
+    "sutradb/",
+    "tests/**/*.py",
+    "tests/__pycache__/",
+    "tests/e2e/",
+    "uv.lock",
+    "*.sutra*",
+]
+
+[package.metadata.docs.rs]
+no-default-features = true
 
 [lib]
 name = "_sutradb"
