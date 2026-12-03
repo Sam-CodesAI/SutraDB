@@ -1,0 +1,81 @@
+{
+  "name": "@samcodesai/sutradb",
+  "version": "5.6.0",
+  "description": "Embedded Rust + Node.js hybrid vector database (HNSW, BM25, WAND sparse, ColBERT) with zero-copy Float32Array SIMD, 32x BQ, and sub-ms Roaring filtering, plus zero-dependency SutraClient.",
+  "main": "index.js",
+  "module": "index.mjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    },
+    "./client": {
+      "types": "./client.d.ts",
+      "import": "./client.mjs",
+      "require": "./client.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "native.js",
+    "native.d.ts",
+    "client.js",
+    "client.mjs",
+    "client.d.ts",
+    "README.md",
+    "*.node"
+  ],
+  "napi": {
+    "name": "sutradb-node",
+    "triples": {
+      "defaults": false,
+      "additional": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "napi build --platform --release --js native.js --dts native.d.ts",
+    "build:debug": "napi build --platform --js native.js --dts native.d.ts",
+    "artifacts": "napi artifacts",
+    "test": "node --test test/sutradb.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "vector-database",
+    "hybrid-search",
+    "hnsw",
+    "bm25",
+    "rag",
+    "colbert",
+    "embeddings",
+    "rust",
+    "napi-rs",
+    "simd",
+    "embedded-database"
+  ],
+  "author": "Samarth Nimangre <samarthknimangre@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sam-CodesAI/SutraDB.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://github.com/Sam-CodesAI/SutraDB/tree/main/bindings/node#readme",
+  "bugs": {
+    "url": "https://github.com/Sam-CodesAI/SutraDB/issues"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.4"
+  }
+}
