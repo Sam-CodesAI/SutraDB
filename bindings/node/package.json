@@ -1,6 +1,6 @@
 {
   "name": "sutradb-core",
-  "version": "5.6.0",
+  "version": "5.6.1",
   "description": "Embedded Rust + Node.js hybrid vector database (HNSW, BM25, WAND sparse, ColBERT) with zero-copy Float32Array SIMD, 32x BQ, and sub-ms Roaring filtering, plus zero-dependency SutraClient.",
   "main": "index.js",
   "module": "index.mjs",

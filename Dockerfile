@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# SutraDB v5.6.0 Industrial Hardened Production Dockerfile
+# SutraDB v5.6.1 Industrial Hardened Production Dockerfile
 # Multi-stage build: Rust builder compiles the gRPC binary + Python wheel,
 # then copies only artifacts into the production runner.
 # ─────────────────────────────────────────────────────────────────────────────
