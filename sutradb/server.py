@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,6 +32,14 @@ from sutradb.ui import get_dashboard_html
 MAX_PAYLOAD_SIZE = 10 * 1024 * 1024
 QUERY_DURATION_BUCKETS = (0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5)
 _ROLE_RANK = {"read": 1, "write": 2, "admin": 3}
+
+
+_WORKBENCH_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
+    "form-action 'self'; object-src 'none'"
+)
 
 
 def _escape_prom_label(value: str) -> str:
@@ -163,8 +171,12 @@ class _PrometheusMetrics:
         with self._lock:
             self.errors_total += 1
 
-    def render(self, active_db: SutraDB) -> str:
-        names = sorted(active_db.list_collections())
+    def render(self, active_db: SutraDB, policy: Optional[_RbacPolicy] = None) -> str:
+        names = [
+            n
+            for n in sorted(active_db.list_collections())
+            if policy is None or policy.allows_collection(n)
+        ]
         snapshots = []
         for name in names:
             try:
@@ -186,7 +198,11 @@ class _PrometheusMetrics:
             ingest_total = self.ingest_documents_total
             errors_total = self.errors_total
             hist_items = sorted(
-                ((k, list(v["buckets"]), int(v["count"]), float(v["sum"])) for k, v in self.histograms.items()),
+                (
+                    (k, list(v["buckets"]), int(v["count"]), float(v["sum"]))
+                    for k, v in self.histograms.items()
+                    if policy is None or policy.allows_collection(k[0])
+                ),
                 key=lambda item: item[0],
             )
 
@@ -421,61 +437,64 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
     else:
         @app.middleware("http")
         async def enforce_auth_and_metrics(request: Request, call_next):
-            path = request.url.path.rstrip("/") or "/"
+            parts = [unquote(seg) for seg in request.url.path.strip("/").split("/") if seg]
+            path = "/" + "/".join(parts) if parts else "/"
             method = request.method.upper()
             request.state.auth_policy = None
 
             policies: List[_RbacPolicy] = app.state.auth_policies
-            if policies and method != "OPTIONS" and path not in ("/", "/health", "/ui", "/dashboard", "/docs", "/openapi.json"):
+            if policies and method != "OPTIONS":
                 policy = _authenticate_policy(policies, request.headers)
-                if policy is None:
-                    app.state.metrics.record_error()
-                    return JSONResponse(status_code=401, content={"detail": "Missing or invalid API key"})
-
-                parts = [seg for seg in path.strip("/").split("/") if seg]
-                required_role = "read"
-                target_collection: Optional[str] = None
-                if parts == ["collections"] and method == "POST":
-                    required_role = "admin"
-                    try:
-                        body_bytes = await request.body()
-                        if body_bytes:
-                            parsed_body = json.loads(body_bytes)
-                            if isinstance(parsed_body, dict) and isinstance(parsed_body.get("name"), str):
-                                target_collection = parsed_body["name"]
-                    except Exception:
-                        pass
-                elif len(parts) >= 2 and parts[0] == "collections":
-                    target_collection = parts[1]
-                    tail = parts[2:]
-                    if len(parts) == 2 and method == "DELETE":
-                        required_role = "admin"
-                    elif tail in (["save"], ["compact"], ["hnsw"], ["sq8"], ["bq"], ["pq"], ["pq", "train"]):
-                        required_role = "admin"
-                    elif (
-                        tail in (["insert"], ["documents"], ["upsert"]) and method in ("POST", "DELETE")
-                    ) or (
-                        len(tail) == 2 and tail[0] == "documents" and method == "DELETE"
-                    ) or (
-                        len(tail) == 3 and tail[0] == "documents" and tail[2] == "metadata" and method == "PATCH"
-                    ):
-                        required_role = "write"
-                    else:
-                        required_role = "read"
-
-                if policy.rank < _ROLE_RANK[required_role]:
-                    app.state.metrics.record_error()
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": f"Insufficient role: requires {required_role}, got {policy.role}"},
-                    )
-                if target_collection is not None and not policy.allows_collection(target_collection):
-                    app.state.metrics.record_error()
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": f"API key is not authorized for collection '{target_collection}'"},
-                    )
                 request.state.auth_policy = policy
+                if path not in ("/", "/health", "/ui", "/dashboard", "/docs", "/openapi.json"):
+                    if policy is None:
+                        app.state.metrics.record_error()
+                        return JSONResponse(status_code=401, content={"detail": "Missing or invalid API key"})
+
+                    required_role = "read"
+                    target_collection: Optional[str] = None
+                    if parts == ["collections"] and method == "POST":
+                        required_role = "admin"
+                        try:
+                            body_bytes = await request.body()
+                            if body_bytes:
+                                parsed_body = json.loads(body_bytes)
+                                if isinstance(parsed_body, dict) and isinstance(parsed_body.get("name"), str):
+                                    target_collection = parsed_body["name"]
+                        except Exception:
+                            pass
+                    elif len(parts) >= 2 and parts[0] == "collections":
+                        target_collection = parts[1]
+                        tail = parts[2:]
+                        if len(parts) == 2 and method == "DELETE":
+                            required_role = "admin"
+                        elif tail in (["save"], ["compact"], ["hnsw"], ["sq8"], ["bq"], ["pq"], ["pq", "train"]):
+                            required_role = "admin"
+                        elif (
+                            tail in (["insert"], ["documents"], ["upsert"]) and method in ("POST", "DELETE")
+                        ) or (
+                            len(tail) == 2 and tail[0] == "documents" and method == "DELETE"
+                        ) or (
+                            len(tail) == 3 and tail[0] == "documents" and tail[2] == "metadata" and method in ("PATCH", "POST", "PUT")
+                        ):
+                            required_role = "write"
+                        elif method in ("POST", "PUT", "PATCH", "DELETE") and tail not in (["query"], ["batch_query"]):
+                            required_role = "write"
+                        else:
+                            required_role = "read"
+
+                    if policy.rank < _ROLE_RANK[required_role]:
+                        app.state.metrics.record_error()
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": f"Insufficient role: requires {required_role}, got {policy.role}"},
+                        )
+                    if target_collection is not None and not policy.allows_collection(target_collection):
+                        app.state.metrics.record_error()
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": f"API key is not authorized for collection '{target_collection}'"},
+                        )
 
             response = await call_next(request)
             if response.status_code >= 400:
@@ -486,17 +505,23 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
     @app.middleware("http")
     async def enforce_payload_limit(request: Request, call_next):
         content_length = request.headers.get("content-length")
-        if content_length:
+        if content_length is not None:
             try:
-                if int(content_length) > MAX_PAYLOAD_SIZE:
-                    return JSONResponse(
-                        status_code=413,
-                        content={"error": "Payload exceeds maximum allowed size of 10MB"}
-                    )
+                parsed_len = int(content_length)
             except ValueError:
                 return JSONResponse(
                     status_code=400,
                     content={"error": "Invalid Content-Length header"}
+                )
+            if parsed_len < 0:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "Invalid Content-Length header"}
+                )
+            if parsed_len > MAX_PAYLOAD_SIZE:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": "Payload exceeds maximum allowed size of 10MB"}
                 )
 
         received_bytes = 0
@@ -525,12 +550,21 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
 
     @app.get("/", tags=["Health"])
     @app.get("/health", tags=["Health"])
-    def health_check():
+    def health_check(request: Request):
         active_db: SutraDB = app.state.db
+        policies: List[_RbacPolicy] = getattr(app.state, "auth_policies", [])
+        policy: Optional[_RbacPolicy] = getattr(request.state, "auth_policy", None)
+        if policies:
+            if policy is None:
+                visible_cols: List[str] = []
+            else:
+                visible_cols = [c for c in active_db.list_collections() if policy.allows_collection(c)]
+        else:
+            visible_cols = active_db.list_collections()
         return {
             "status": "healthy",
             "version": __version__,
-            "collections": active_db.list_collections()
+            "collections": visible_cols,
         }
 
     @app.get("/ui", response_class=HTMLResponse, tags=["Dashboard"])
@@ -592,10 +626,11 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         }
 
     @app.get("/metrics", tags=["Observability"])
-    def prometheus_metrics():
+    def prometheus_metrics(request: Request):
         active_db: SutraDB = app.state.db
+        policy: Optional[_RbacPolicy] = getattr(request.state, "auth_policy", None)
         return Response(
-            content=app.state.metrics.render(active_db),
+            content=app.state.metrics.render(active_db, policy=policy),
             media_type="text/plain; version=0.0.4",
         )
 
@@ -858,6 +893,17 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        norm_path = request.url.path.rstrip("/") or "/"
+        if norm_path in ("/ui", "/dashboard"):
+            response.headers.setdefault("Content-Security-Policy", _WORKBENCH_CSP)
+        return response
+
     return app
 
 
@@ -873,15 +919,45 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
 
     db: Optional[SutraDB] = None  # Injected on server startup
 
+    def _send_security_headers(self, csp: Optional[str] = None) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
+
+    def _authorize(self, required_role: str, target_collection: Optional[str] = None) -> bool:
+        policies = _load_rbac_policies()
+        if not policies:
+            return True
+        policy = _authenticate_policy(policies, self.headers)
+        if policy is None:
+            self._send_json(401, {"error": "Missing or invalid API key"})
+            return False
+        if policy.rank < _ROLE_RANK[required_role]:
+            self._send_json(403, {"error": f"Insufficient role: requires {required_role}, got {policy.role}"})
+            return False
+        if target_collection is not None and not policy.allows_collection(target_collection):
+            self._send_json(403, {"error": f"API key is not authorized for collection '{target_collection}'"})
+            return False
+        return True
+
+    def _decoded_segments(self) -> Tuple[str, List[str]]:
+        parsed = urlparse(self.path)
+        raw_segs = [unquote(seg) for seg in parsed.path.strip("/").split("/") if seg]
+        decoded_path = "/" + "/".join(raw_segs) if raw_segs else "/"
+        return decoded_path, raw_segs
+
     def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
-        """Sends a JSON response with CORS headers."""
+        """Sends a JSON response with CORS and security headers."""
         data = json.dumps(payload, separators=(',', ':')).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers()
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
         self.end_headers()
         self.wfile.write(data)
 
@@ -890,51 +966,64 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
         content_length_header = self.headers.get("Content-Length", "0")
         try:
             content_length = int(content_length_header)
-        except ValueError:
-            self._send_json(400, {"error": "Invalid Content-Length header"})
-            return None
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if content_length < 0:
+            raise ValueError("Negative Content-Length header")
         if content_length == 0:
             return None
         if content_length > MAX_PAYLOAD_SIZE:
-            self._send_json(413, {"error": "Payload exceeds maximum allowed size of 10MB"})
-            return None
+            raise OverflowError("Payload exceeds maximum allowed size of 10MB")
         body = self.rfile.read(content_length)
         return json.loads(body.decode("utf-8"))
 
     def do_OPTIONS(self) -> None:
         """Handles CORS pre-flight requests."""
         self.send_response(204)
+        self._send_security_headers()
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
         self.end_headers()
 
     def do_GET(self) -> None:
         """Routes GET requests."""
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
+        path, segs = self._decoded_segments()
 
         if path in ("/ui", "/dashboard"):
-            html = get_dashboard_html(__version__)
+            html_bytes = get_dashboard_html(__version__).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html.encode("utf-8"))))
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self._send_security_headers(csp=_WORKBENCH_CSP)
             self.end_headers()
-            self.wfile.write(html.encode("utf-8"))
+            self.wfile.write(html_bytes)
             return
 
-        if path == "" or path == "/health":
+        if path == "/" or path == "/health":
+            policies = _load_rbac_policies()
+            if policies:
+                policy = _authenticate_policy(policies, self.headers)
+                cols = [c for c in self.db.list_collections() if policy and policy.allows_collection(c)] if self.db else []
+            else:
+                cols = self.db.list_collections() if self.db else []
             self._send_json(200, {
                 "status": "healthy",
                 "version": __version__,
-                "collections": self.db.list_collections() if self.db else []
+                "collections": cols
             })
             return
 
         if path == "/collections":
+            if not self._authorize("read"):
+                return
+            policies = _load_rbac_policies()
+            policy = _authenticate_policy(policies, self.headers) if policies else None
             cols = []
             if self.db:
                 for name in self.db.list_collections():
+                    if policy is not None and not policy.allows_collection(name):
+                        continue
                     try:
                         col = self.db.get_collection(name)
                         cols.append(col.stats())
@@ -943,10 +1032,11 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"collections": cols})
             return
 
-        parts = path.split("/")
         # /collections/<name>/stats
-        if len(parts) == 4 and parts[1] == "collections" and parts[3] == "stats":
-            col_name = parts[2]
+        if len(segs) == 3 and segs[0] == "collections" and segs[2] == "stats":
+            col_name = segs[1]
+            if not self._authorize("read", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 self._send_json(200, col.stats())
@@ -955,8 +1045,10 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # /collections/<name>/documents (list)
-        if len(parts) == 4 and parts[1] == "collections" and parts[3] == "documents":
-            col_name = parts[2]
+        if len(segs) == 3 and segs[0] == "collections" and segs[2] == "documents":
+            col_name = segs[1]
+            if not self._authorize("read", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 docs = col.get_all()
@@ -971,9 +1063,11 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # /collections/<name>/documents/<id>
-        if len(parts) == 5 and parts[1] == "collections" and parts[3] == "documents":
-            col_name = parts[2]
-            doc_id = parts[4]
+        if len(segs) == 4 and segs[0] == "collections" and segs[2] == "documents":
+            col_name = segs[1]
+            doc_id = segs[3]
+            if not self._authorize("read", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 doc = col.get(doc_id)
@@ -989,15 +1083,14 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Routes POST requests."""
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-        parts = path.split("/")
+        path, segs = self._decoded_segments()
 
         try:
             body = self._read_json()
-            if body is None and int(self.headers.get("Content-Length", 0)) > MAX_PAYLOAD_SIZE:
-                return
-            body = body or {}
+            body = body if body is not None else {}
+        except OverflowError as e:
+            self._send_json(413, {"error": str(e)})
+            return
         except Exception as e:
             self._send_json(400, {"error": f"Invalid JSON body: {str(e)}"})
             return
@@ -1005,6 +1098,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
         # POST /collections -> Create collection
         if path == "/collections":
             name = body.get("name")
+            if not self._authorize("admin", name if isinstance(name, str) else None):
+                return
             dimension = body.get("dimension")
             metric = body.get("metric", "cosine")
             enable_wal = bool(body.get("enable_wal", False))
@@ -1019,8 +1114,10 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # POST /collections/<name>/documents or POST /collections/<name>/insert
-        if len(parts) == 4 and parts[1] == "collections" and parts[3] in ("insert", "documents"):
-            col_name = parts[2]
+        if len(segs) == 3 and segs[0] == "collections" and segs[2] in ("insert", "documents"):
+            col_name = segs[1]
+            if not self._authorize("write", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 docs = body.get("documents", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
@@ -1036,14 +1133,19 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # POST /collections/<name>/query
-        if len(parts) == 4 and parts[1] == "collections" and parts[3] == "query":
-            col_name = parts[2]
+        if len(segs) == 3 and segs[0] == "collections" and segs[2] == "query":
+            col_name = segs[1]
+            if not self._authorize("read", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 vector = body.get("vector")
                 text = body.get("text")
                 filter_spec = body.get("filter")
                 top_k = int(body.get("top_k", 10))
+                if top_k < 1 or top_k > 10000:
+                    self._send_json(400, {"error": "top_k must be between 1 and 10000"})
+                    return
                 hybrid = bool(body.get("hybrid", True))
                 alpha = body.get("alpha")
                 rrf_constant = int(body.get("rrf_constant", 60))
@@ -1074,8 +1176,10 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # POST /collections/<name>/save
-        if len(parts) == 4 and parts[1] == "collections" and parts[3] == "save":
-            col_name = parts[2]
+        if len(segs) == 3 and segs[0] == "collections" and segs[2] == "save":
+            col_name = segs[1]
+            if not self._authorize("admin", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 bytes_written = col.save()
@@ -1090,13 +1194,13 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         """Routes DELETE requests."""
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-        parts = path.split("/")
+        _, segs = self._decoded_segments()
 
         # DELETE /collections/<name>
-        if len(parts) == 3 and parts[1] == "collections":
-            col_name = parts[2]
+        if len(segs) == 2 and segs[0] == "collections":
+            col_name = segs[1]
+            if not self._authorize("admin", col_name):
+                return
             dropped = self.db.drop_collection(col_name)
             if dropped:
                 self._send_json(200, {"message": f"Collection '{col_name}' dropped successfully"})
@@ -1105,9 +1209,11 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # DELETE /collections/<name>/documents/<id>
-        if len(parts) == 5 and parts[1] == "collections" and parts[3] == "documents":
-            col_name = parts[2]
-            doc_id = parts[4]
+        if len(segs) == 4 and segs[0] == "collections" and segs[2] == "documents":
+            col_name = segs[1]
+            doc_id = segs[3]
+            if not self._authorize("write", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
                 deleted = col.delete(doc_id)
@@ -1120,11 +1226,20 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # DELETE /collections/<name>/documents (batch)
-        if len(parts) == 4 and parts[1] == "collections" and parts[3] == "documents":
-            col_name = parts[2]
+        if len(segs) == 3 and segs[0] == "collections" and segs[2] == "documents":
+            col_name = segs[1]
+            if not self._authorize("write", col_name):
+                return
             try:
                 col = self.db.get_collection(col_name)
-                body = self._read_json() or {}
+                try:
+                    body = self._read_json() or {}
+                except OverflowError as e:
+                    self._send_json(413, {"error": str(e)})
+                    return
+                except Exception as e:
+                    self._send_json(400, {"error": f"Invalid JSON body: {str(e)}"})
+                    return
                 ids = body.get("ids", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
                 if not ids:
                     self._send_json(400, {"error": "Missing 'ids' list for batch deletion"})

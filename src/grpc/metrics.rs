@@ -78,6 +78,17 @@ impl MetricsRegistry {
     }
 
     pub fn render_prometheus(&self, snapshots: &[CollectionMetricSnapshot]) -> String {
+        self.render_prometheus_filtered(snapshots, |_| true)
+    }
+
+    pub fn render_prometheus_filtered<F>(
+        &self,
+        snapshots: &[CollectionMetricSnapshot],
+        allow_collection: F,
+    ) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut out = String::with_capacity(2048);
 
         let _ = writeln!(out, "# HELP sutradb_collections_total Total number of collections");
@@ -186,6 +197,9 @@ impl MetricsRegistry {
                 guard.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
             for ((col, mode), hist) in entries {
+                if !allow_collection(col) {
+                    continue;
+                }
                 let safe_col = escape_label(col);
                 for (idx, &bound) in QUERY_DURATION_BUCKETS.iter().enumerate() {
                     let _ = writeln!(

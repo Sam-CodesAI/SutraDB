@@ -456,6 +456,12 @@ impl Collection {
 
         let mut native_docs = Vec::with_capacity(rows);
         for i in 0..rows {
+            if ids[i].trim().is_empty() {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!("Document id at batch index {} cannot be empty", i),
+                ));
+            }
             let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
                 Some(Some(val)) => {
                     if !val.is_object() && !val.is_null() {

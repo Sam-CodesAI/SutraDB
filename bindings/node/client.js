@@ -31,13 +31,32 @@ function normalizeDocument(doc) {
   return out;
 }
 
+function requirePathSegment(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SutraClientError(`${label} must be a non-empty string`);
+  }
+  return encodeURIComponent(value);
+}
+
 class SutraClient {
   constructor(optionsOrUrl = "http://localhost:8765") {
     const opts =
       typeof optionsOrUrl === "string"
         ? { baseUrl: optionsOrUrl }
         : optionsOrUrl || {};
-    this.baseUrl = (opts.baseUrl || "http://localhost:8765").replace(/\/+$/, "");
+    const rawBaseUrl = (opts.baseUrl || "http://localhost:8765").replace(/\/+$/, "");
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawBaseUrl);
+    } catch {
+      throw new SutraClientError(`Invalid SutraDB baseUrl: ${rawBaseUrl}`);
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new SutraClientError(
+        `Unsupported baseUrl protocol '${parsedUrl.protocol}'; expected http: or https:`
+      );
+    }
+    this.baseUrl = rawBaseUrl;
     this.apiKey = opts.apiKey;
     this.timeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : 30000;
     this.defaultHeaders = Object.assign({}, opts.headers || {});
@@ -129,20 +148,20 @@ class SutraClient {
   }
 
   async dropCollection(name) {
-    return this._request("DELETE", `/collections/${encodeURIComponent(name)}`);
+    return this._request("DELETE", `/collections/${requirePathSegment(name, "collection")}`);
   }
 
   async stats(collection) {
     return this._request(
       "GET",
-      `/collections/${encodeURIComponent(collection)}/stats`
+      `/collections/${requirePathSegment(collection, "collection")}/stats`
     );
   }
 
   async insert(collection, documents) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/insert`,
+      `/collections/${requirePathSegment(collection, "collection")}/insert`,
       { documents: documents.map(normalizeDocument) }
     );
   }
@@ -150,7 +169,7 @@ class SutraClient {
   async upsert(collection, documents) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/upsert`,
+      `/collections/${requirePathSegment(collection, "collection")}/upsert`,
       { documents: documents.map(normalizeDocument) }
     );
   }
@@ -159,8 +178,9 @@ class SutraClient {
     try {
       return await this._request(
         "GET",
-        `/collections/${encodeURIComponent(collection)}/documents/${encodeURIComponent(
-          docId
+        `/collections/${requirePathSegment(collection, "collection")}/documents/${requirePathSegment(
+          docId,
+          "docId"
         )}`
       );
     } catch (err) {
@@ -181,15 +201,16 @@ class SutraClient {
     const suffix = qs ? `?${qs}` : "";
     return this._request(
       "GET",
-      `/collections/${encodeURIComponent(collection)}/documents${suffix}`
+      `/collections/${requirePathSegment(collection, "collection")}/documents${suffix}`
     );
   }
 
   async updateMetadata(collection, docId, metadata) {
     return this._request(
       "PATCH",
-      `/collections/${encodeURIComponent(collection)}/documents/${encodeURIComponent(
-        docId
+      `/collections/${requirePathSegment(collection, "collection")}/documents/${requirePathSegment(
+        docId,
+        "docId"
       )}/metadata`,
       { metadata }
     );
@@ -199,7 +220,7 @@ class SutraClient {
     const idList = Array.isArray(ids) ? ids : [ids];
     return this._request(
       "DELETE",
-      `/collections/${encodeURIComponent(collection)}/documents`,
+      `/collections/${requirePathSegment(collection, "collection")}/documents`,
       { ids: idList }
     );
   }
@@ -241,7 +262,7 @@ class SutraClient {
 
     const data = await this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/query`,
+      `/collections/${requirePathSegment(collection, "collection")}/query`,
       payload
     );
     const raw = (data && data.results) || [];
@@ -261,7 +282,7 @@ class SutraClient {
   async buildHnsw(collection, options = {}) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/hnsw`,
+      `/collections/${requirePathSegment(collection, "collection")}/hnsw`,
       {
         m: options.m ?? 16,
         ef_construction: options.efConstruction ?? 200,
@@ -273,7 +294,7 @@ class SutraClient {
   async enableBq(collection) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/bq`,
+      `/collections/${requirePathSegment(collection, "collection")}/bq`,
       {}
     );
   }
@@ -281,7 +302,7 @@ class SutraClient {
   async enableSq8(collection) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/sq8`,
+      `/collections/${requirePathSegment(collection, "collection")}/sq8`,
       {}
     );
   }
@@ -289,7 +310,7 @@ class SutraClient {
   async trainPq(collection, options = {}) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/pq/train`,
+      `/collections/${requirePathSegment(collection, "collection")}/pq/train`,
       {
         m: options.m ?? null,
         max_samples: options.maxSamples ?? null,
@@ -300,7 +321,7 @@ class SutraClient {
   async enablePq(collection) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/pq`,
+      `/collections/${requirePathSegment(collection, "collection")}/pq`,
       {}
     );
   }
@@ -308,7 +329,7 @@ class SutraClient {
   async compact(collection) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/compact`,
+      `/collections/${requirePathSegment(collection, "collection")}/compact`,
       {}
     );
   }
@@ -316,7 +337,7 @@ class SutraClient {
   async save(collection) {
     return this._request(
       "POST",
-      `/collections/${encodeURIComponent(collection)}/save`,
+      `/collections/${requirePathSegment(collection, "collection")}/save`,
       {}
     );
   }

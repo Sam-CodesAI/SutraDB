@@ -168,6 +168,26 @@ impl<'a> ByteReader<'a> {
             .map_err(|_| SutraError::InvalidHeader("u32 length overflows usize".into()))
     }
 
+    fn read_bounded_count(
+        &mut self,
+        min_bytes_per_item: usize,
+        label: &str,
+    ) -> Result<usize, SutraError> {
+        let count = self.read_usize_checked()?;
+        let min_bytes = count.checked_mul(min_bytes_per_item).ok_or_else(|| {
+            SutraError::InvalidHeader(format!("{} count overflows remaining payload bytes", label))
+        })?;
+        if min_bytes > self.remaining() {
+            return Err(SutraError::InvalidHeader(format!(
+                "{} count ({}) exceeds remaining payload bytes ({})",
+                label,
+                count,
+                self.remaining()
+            )));
+        }
+        Ok(count)
+    }
+
     fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>, SutraError> {
         let byte_len = count
             .checked_mul(4)
@@ -280,7 +300,7 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
     let entry_point = if has_ep != 0 { Some(ep_val) } else { None };
     let max_level = r.read_usize_checked()?;
 
-    let node_levels_len = r.read_usize_checked()?;
+    let node_levels_len = r.read_bounded_count(4, "HNSW node_levels")?;
     let mut node_levels = Vec::with_capacity(node_levels_len);
     for _ in 0..node_levels_len {
         let v = r.read_i32()?;
@@ -293,10 +313,10 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
         node_levels.push(if v < 0 { None } else { Some(v as usize) });
     }
 
-    let num_layers = r.read_usize_checked()?;
+    let num_layers = r.read_bounded_count(4, "HNSW layers")?;
     let mut layers = Vec::with_capacity(num_layers);
     for _ in 0..num_layers {
-        let num_nodes = r.read_usize_checked()?;
+        let num_nodes = r.read_bounded_count(4, "HNSW layer nodes")?;
         let mut layer = Vec::with_capacity(num_nodes);
         for _ in 0..num_nodes {
             let deg = r.read_usize_checked()?;
@@ -393,12 +413,21 @@ fn decode_ivf(payload: &[u8]) -> Result<IVFIndex, SutraError> {
 
     let num_centroids = r.read_usize_checked()?;
     let centroid_dim = r.read_usize_checked()?;
+    let min_cent_bytes = num_centroids
+        .checked_mul(centroid_dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| SutraError::InvalidHeader("IVF centroids byte size overflow".into()))?;
+    if min_cent_bytes > r.remaining() {
+        return Err(SutraError::InvalidHeader(
+            "IVF centroids exceed remaining payload bytes".into(),
+        ));
+    }
     let mut centroids = Vec::with_capacity(num_centroids);
     for _ in 0..num_centroids {
         centroids.push(r.read_f32_vec(centroid_dim)?);
     }
 
-    let num_lists = r.read_usize_checked()?;
+    let num_lists = r.read_bounded_count(8, "IVF inverted_lists")?;
     let mut inverted_lists = HashMap::with_capacity(num_lists);
     for _ in 0..num_lists {
         let list_id = r.read_usize_checked()?;
@@ -507,7 +536,7 @@ fn decode_pq(payload: &[u8]) -> Result<(PQArena, PQCodebook), SutraError> {
     let m = r.read_usize_checked()?;
     let k = r.read_usize_checked()?;
     let sub_dim = r.read_usize_checked()?;
-    let num_subs = r.read_usize_checked()?;
+    let num_subs = r.read_bounded_count(4, "PQ centroids")?;
     let mut centroids = Vec::with_capacity(num_subs);
     for _ in 0..num_subs {
         let len = r.read_usize_checked()?;
@@ -583,11 +612,20 @@ fn decode_colbert_centroids(payload: &[u8]) -> Result<(usize, ColbertCentroids),
     let token_dim = r.read_usize_checked()?;
     let num_centroids = r.read_usize_checked()?;
     let centroid_dim = r.read_usize_checked()?;
+    let min_cent_bytes = num_centroids
+        .checked_mul(centroid_dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| SutraError::InvalidHeader("ColBERT centroids byte size overflow".into()))?;
+    if min_cent_bytes > r.remaining() {
+        return Err(SutraError::InvalidHeader(
+            "ColBERT centroids exceed remaining payload bytes".into(),
+        ));
+    }
     let mut centroids = Vec::with_capacity(num_centroids);
     for _ in 0..num_centroids {
         centroids.push(r.read_f32_vec(centroid_dim)?);
     }
-    let num_postings = r.read_usize_checked()?;
+    let num_postings = r.read_bounded_count(8, "ColBERT postings")?;
     let mut postings = HashMap::with_capacity(num_postings);
     for _ in 0..num_postings {
         let c_idx = r.read_usize_checked()?;
@@ -681,11 +719,11 @@ fn decode_metadata_index(payload: &[u8]) -> Result<SecondaryMetadataIndex, Sutra
     let doc_count = r.read_usize_checked()?;
     let all_docs = read_roaring(&mut r)?;
 
-    let cat_fields = r.read_usize_checked()?;
+    let cat_fields = r.read_bounded_count(8, "Metadata categorical fields")?;
     let mut categorical = HashMap::with_capacity(cat_fields);
     for _ in 0..cat_fields {
         let field = r.read_string()?;
-        let val_count = r.read_usize_checked()?;
+        let val_count = r.read_bounded_count(8, "Metadata categorical values")?;
         let mut val_map = HashMap::with_capacity(val_count);
         for _ in 0..val_count {
             let val = r.read_string()?;
@@ -695,11 +733,11 @@ fn decode_metadata_index(payload: &[u8]) -> Result<SecondaryMetadataIndex, Sutra
         categorical.insert(field, val_map);
     }
 
-    let num_fields = r.read_usize_checked()?;
+    let num_fields = r.read_bounded_count(8, "Metadata numerical fields")?;
     let mut numerical = HashMap::with_capacity(num_fields);
     for _ in 0..num_fields {
         let field = r.read_string()?;
-        let key_count = r.read_usize_checked()?;
+        let key_count = r.read_bounded_count(12, "Metadata numerical keys")?;
         let mut btree = BTreeMap::new();
         for _ in 0..key_count {
             let sort_key = r.read_u64()?;
@@ -709,7 +747,7 @@ fn decode_metadata_index(payload: &[u8]) -> Result<SecondaryMetadataIndex, Sutra
         numerical.insert(field, btree);
     }
 
-    let exists_fields = r.read_usize_checked()?;
+    let exists_fields = r.read_bounded_count(8, "Metadata exists fields")?;
     let mut field_exists = HashMap::with_capacity(exists_fields);
     for _ in 0..exists_fields {
         let field = r.read_string()?;
@@ -840,7 +878,7 @@ fn decode_bm25(payload: &[u8]) -> Result<BM25Index, SutraError> {
 
     let tombstones = read_roaring(&mut r)?;
 
-    let term_count = r.read_usize_checked()?;
+    let term_count = r.read_bounded_count(12, "BM25 terms")?;
     let mut inverted_index = HashMap::with_capacity(term_count);
     let mut doc_frequencies = HashMap::with_capacity(term_count);
     for _ in 0..term_count {
@@ -949,7 +987,7 @@ fn decode_doc_directory(payload: &[u8]) -> Result<DocDirectory, SutraError> {
         ids.push(r.read_string()?);
     }
 
-    let ns_count = r.read_usize_checked()?;
+    let ns_count = r.read_bounded_count(8, "Doc directory namespaces")?;
     let mut namespaces = HashMap::with_capacity(ns_count);
     for _ in 0..ns_count {
         let idx = r.read_usize_checked()?;
@@ -1216,5 +1254,41 @@ impl IndexStorage {
         }
 
         Ok(Some(restored))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_huge_element_counts_fail_without_oom_or_panic() {
+        let mut hnsw_bad = Vec::new();
+        for _ in 0..4 {
+            hnsw_bad.extend_from_slice(&16u32.to_le_bytes());
+        }
+        hnsw_bad.extend_from_slice(&0.5f64.to_le_bytes());
+        hnsw_bad.extend_from_slice(&42u64.to_le_bytes());
+        hnsw_bad.push(0u8);
+        hnsw_bad.extend_from_slice(&0u32.to_le_bytes());
+        hnsw_bad.extend_from_slice(&0u32.to_le_bytes());
+        hnsw_bad.extend_from_slice(&u32::MAX.to_le_bytes()); // node_levels_len = 4B on tiny slice
+        assert!(decode_hnsw(&hnsw_bad).is_err());
+
+        let mut ivf_bad = Vec::new();
+        for _ in 0..3 {
+            ivf_bad.extend_from_slice(&4u32.to_le_bytes());
+        }
+        ivf_bad.extend_from_slice(&1u64.to_le_bytes());
+        ivf_bad.push(0u8);
+        ivf_bad.push(1u8);
+        ivf_bad.extend_from_slice(&0u32.to_le_bytes());
+        ivf_bad.extend_from_slice(&u32::MAX.to_le_bytes()); // num_centroids
+        ivf_bad.extend_from_slice(&128u32.to_le_bytes());
+        assert!(decode_ivf(&ivf_bad).is_err());
+
+        let mut dir_bad = Vec::new();
+        dir_bad.extend_from_slice(&u32::MAX.to_le_bytes()); // doc_count
+        assert!(decode_doc_directory(&dir_bad).is_err());
     }
 }

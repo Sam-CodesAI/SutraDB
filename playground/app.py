@@ -398,12 +398,19 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
 
     db: SutraDB = None  # type: ignore
     collection: "Collection" = None  # type: ignore
+    MAX_PAYLOAD_SIZE = 10 * 1024 * 1024
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers()
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -411,7 +418,14 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_json(self) -> Optional[Dict[str, Any]]:
-        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if content_length < 0:
+            raise ValueError("Negative Content-Length header")
+        if content_length > self.MAX_PAYLOAD_SIZE:
+            raise OverflowError("Payload exceeds maximum allowed size of 10MB")
         if content_length == 0:
             return None
         body = self.rfile.read(content_length)
@@ -439,12 +453,14 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ct)
         self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers()
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
+        self._send_security_headers()
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -477,7 +493,7 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         # Other static files — resolve and confine to STATIC_DIR
         safe_path = path.lstrip("/")
         resolved = (STATIC_DIR / safe_path).resolve()
-        if not str(resolved).startswith(str(STATIC_DIR.resolve())):
+        if not resolved.is_relative_to(STATIC_DIR.resolve()):
             self.send_error(403, "Forbidden: path traversal detected")
             return
         self._serve_static(resolved)
@@ -489,14 +505,24 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         if path == "/api/search":
             try:
                 body = self._read_json() or {}
+            except OverflowError as e:
+                self._send_json(413, {"error": str(e)})
+                return
             except Exception as e:
                 self._send_json(400, {"error": f"Invalid JSON: {e}"})
                 return
 
-            text = body.get("text", "").strip()
-            mode = body.get("mode", "hybrid")
-            category = body.get("category", "")
-            top_k = int(body.get("top_k", 10))
+            text = str(body.get("text", "")).strip()
+            mode = str(body.get("mode", "hybrid"))
+            category = str(body.get("category", ""))
+            try:
+                top_k = int(body.get("top_k", 10))
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "top_k must be an integer"})
+                return
+            if top_k < 1 or top_k > 10000:
+                self._send_json(400, {"error": "top_k must be between 1 and 10000"})
+                return
 
             if not text:
                 self._send_json(400, {"error": "Search text is required"})

@@ -165,8 +165,7 @@ def _parse_search_command(rest: str) -> Dict[str, Any]:
 
     while rem:
         rem = rem.lstrip()
-        upper = rem.upper()
-        if upper.startswith("WHERE"):
+        if re.match(r"^WHERE(?:\s|(?=\{))", rem, flags=re.IGNORECASE):
             after_kw = rem[5:].lstrip()
             if not after_kw:
                 raise ValueError("Expected JSON filter object after WHERE")
@@ -176,7 +175,7 @@ def _parse_search_command(rest: str) -> Dict[str, Any]:
                 raise ValueError("WHERE clause must be a JSON object")
             where_filter = parsed_obj
             rem = after_kw[end_idx:].strip()
-        elif upper.startswith("TOP"):
+        elif re.match(r"^TOP(?:\s|$)", rem, flags=re.IGNORECASE):
             after_kw = rem[3:].lstrip()
             m = re.match(r"^(\d+)(.*)$", after_kw, flags=re.DOTALL)
             if not m:
@@ -290,8 +289,11 @@ class _LocalBackend:
     def show_collections(self) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for name in self.db.list_collections():
-            col = self.db.get_collection(name)
-            rows.append(col.stats())
+            try:
+                col = self.db.get_collection(name)
+                rows.append(col.stats())
+            except Exception as exc:
+                rows.append({"name": name, "error": str(exc)})
         return rows
 
     def use_collection(self, name: str) -> Dict[str, Any]:
@@ -685,9 +687,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     shell = SutraShell(backend)
     try:
         if args.collection:
-            res = shell.execute_one(f"USE {args.collection}")
-            if not args.execute and res.text:
-                print(res.text)
+            try:
+                res = shell.execute_one(f"USE {args.collection}")
+                if not args.execute and res.text:
+                    print(res.text)
+            except Exception as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
 
         if args.execute is not None:
             try:

@@ -47,3 +47,18 @@ bindings/node/node_modules/
 *.node
 npm/
 
+# Secrets, environment files & local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+*credentials*
+!.github/
+sutradb_data/
+*.sutra*
+*.wal
+

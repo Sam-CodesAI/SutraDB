@@ -389,9 +389,20 @@ impl SutraGrpcService {
     }
 
     pub async fn render_prometheus_metrics(&self) -> String {
+        self.render_prometheus_metrics_for_policy(None).await
+    }
+
+    pub async fn render_prometheus_metrics_for_policy(
+        &self,
+        policy: Option<&crate::grpc::auth::ApiKeyPolicy>,
+    ) -> String {
         let pairs: Vec<(String, CollectionHandle)> = {
             let map = self.collections.read().await;
-            let mut list: Vec<_> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut list: Vec<_> = map
+                .iter()
+                .filter(|(k, _)| policy.is_none_or(|p| p.allows_collection(k)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             list.sort_by(|a, b| a.0.cmp(&b.0));
             list
         };
@@ -427,7 +438,10 @@ impl SutraGrpcService {
             }
         }
 
-        self.metrics.render_prometheus(&snapshots)
+        self.metrics
+            .render_prometheus_filtered(&snapshots, |col| {
+                policy.is_none_or(|p| p.allows_collection(col))
+            })
     }
 
     pub async fn add_collection(&self, name: String, collection: NativeCollection) {
@@ -859,14 +873,24 @@ impl SutraService for SutraGrpcService {
             }
 
             let metadata = match d.metadata_json {
-                Some(ref json_str) if !json_str.trim().is_empty() => serde_json::from_str(json_str)
-                    .map_err(|e| {
-                        Status::invalid_argument(format!(
-                            "Invalid metadata_json for document '{}': {}",
-                            d.id, e
-                        ))
-                    })
-                    .inspect_err(|_| self.metrics.record_error())?,
+                Some(ref json_str) if !json_str.trim().is_empty() => {
+                    let parsed: serde_json::Value = serde_json::from_str(json_str)
+                        .map_err(|e| {
+                            Status::invalid_argument(format!(
+                                "Invalid metadata_json for document '{}': {}",
+                                d.id, e
+                            ))
+                        })
+                        .inspect_err(|_| self.metrics.record_error())?;
+                    if !parsed.is_object() {
+                        self.metrics.record_error();
+                        return Err(Status::invalid_argument(format!(
+                            "metadata_json for document '{}' must be a JSON object",
+                            d.id
+                        )));
+                    }
+                    parsed
+                }
                 _ => serde_json::Value::Object(serde_json::Map::new()),
             };
 
@@ -989,6 +1013,14 @@ impl SutraService for SutraGrpcService {
                 responses: Vec::new(),
             }));
         }
+        const MAX_BATCH_QUERIES: usize = 1000;
+        if req.queries.len() > MAX_BATCH_QUERIES {
+            self.metrics.record_error();
+            return Err(Status::invalid_argument(format!(
+                "batch_query supports at most {} queries per request",
+                MAX_BATCH_QUERIES
+            )));
+        }
 
         let mut prepared = Vec::with_capacity(req.queries.len());
         for mut query_req in req.queries {
@@ -1065,6 +1097,14 @@ impl SutraService for SutraGrpcService {
         let metric = Metric::from_str(&req.metric)
             .map_err(sutra_err_to_status)
             .inspect_err(|_| self.metrics.record_error())?;
+        if req.query_vector.iter().any(|v| !v.is_finite())
+            || req.target_vectors.iter().any(|v| !v.is_finite())
+        {
+            self.metrics.record_error();
+            return Err(Status::invalid_argument(
+                "query_vector and target_vectors must contain only finite floats",
+            ));
+        }
         let query_vec = req.query_vector;
         let target_vecs = req.target_vectors;
         let scores = tokio::task::spawn_blocking(move || -> Result<Vec<f32>, SutraError> {
@@ -1202,7 +1242,23 @@ impl SutraGrpcService {
             ));
         }
 
+        if req.top_k > 10_000 {
+            self.metrics.record_error();
+            return Err(Status::invalid_argument(
+                "top_k must be between 1 and 10000",
+            ));
+        }
         let top_k = if req.top_k > 0 { req.top_k as usize } else { 10 };
+        if !req.dense_weight.is_finite()
+            || !req.bm25_weight.is_finite()
+            || !req.sparse_weight.is_finite()
+            || !req.colbert_weight.is_finite()
+        {
+            self.metrics.record_error();
+            return Err(Status::invalid_argument(
+                "Fusion weights must be finite numbers",
+            ));
+        }
         let d_w = if req.dense_weight > 0.0 { req.dense_weight } else { 1.0 };
         let b_w = if req.bm25_weight > 0.0 { req.bm25_weight } else { 1.0 };
         let s_w = if req.sparse_weight > 0.0 { req.sparse_weight } else { 1.0 };

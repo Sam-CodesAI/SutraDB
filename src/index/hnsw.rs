@@ -11,6 +11,9 @@ use crate::error::SutraError;
 
 #[inline(always)]
 fn prefetch_vector_slice(slice: &[f32]) {
+    if slice.is_empty() {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};

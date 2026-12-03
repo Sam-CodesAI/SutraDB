@@ -327,7 +327,9 @@ impl DocumentStore {
             Self::Lazy(l) => {
                 if idx < l.ids.len() {
                     if !l.overlay.contains_key(&idx) {
-                        let (off, len) = l.payload_offsets[idx];
+                        let &(off, len) = l.payload_offsets.get(idx).ok_or_else(|| {
+                            SutraError::InvalidHeader(format!("Lazy doc offset out of bounds: {}", idx))
+                        })?;
                         let slice = l.mmap.try_get_metadata_slice(off, len)?;
                         let doc = parse_persisted_doc_slice(slice)?;
                         l.overlay.insert(idx, doc);
@@ -377,7 +379,9 @@ impl DocumentStore {
                     if let Some(ov) = l.overlay.remove(&idx) {
                         out.push(ov);
                     } else {
-                        let (off, len) = l.payload_offsets[idx];
+                        let &(off, len) = l.payload_offsets.get(idx).ok_or_else(|| {
+                            SutraError::InvalidHeader(format!("Lazy doc offset out of bounds: {}", idx))
+                        })?;
                         let slice = l.mmap.try_get_metadata_slice(off, len)?;
                         out.push(parse_persisted_doc_slice(slice)?);
                     }
@@ -2072,9 +2076,24 @@ impl NativeCollection {
             .map_err(|_| SutraError::InvalidHeader("Dimension exceeds u32::MAX".into()))?;
 
         let meta_base_offset = if self.use_sq8 {
-            HEADER_SIZE + doc_count_usize * 8 + doc_count_usize * self.dimension
+            let params_bytes = doc_count_usize
+                .checked_mul(8)
+                .ok_or_else(|| SutraError::InvalidHeader("SQ8 params byte size overflow".into()))?;
+            let vec_bytes = doc_count_usize
+                .checked_mul(self.dimension)
+                .ok_or_else(|| SutraError::InvalidHeader("SQ8 vectors byte size overflow".into()))?;
+            HEADER_SIZE
+                .checked_add(params_bytes)
+                .and_then(|v| v.checked_add(vec_bytes))
+                .ok_or_else(|| SutraError::InvalidHeader("Metadata base offset overflow".into()))?
         } else {
-            HEADER_SIZE + doc_count_usize * self.dimension * 4
+            let vec_bytes = doc_count_usize
+                .checked_mul(self.dimension)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| SutraError::InvalidHeader("Vector block byte size overflow".into()))?;
+            HEADER_SIZE
+                .checked_add(vec_bytes)
+                .ok_or_else(|| SutraError::InvalidHeader("Metadata base offset overflow".into()))?
         };
 
         let mut meta_bytes = Vec::with_capacity(doc_count_usize * 128 + 2);
@@ -2091,7 +2110,9 @@ impl NativeCollection {
             let obj_rel_start = meta_bytes.len();
             match &self.documents {
                 DocumentStore::Lazy(l) if i < l.ids.len() && !l.overlay.contains_key(&i) => {
-                    let (old_off, old_len) = l.payload_offsets[i];
+                    let &(old_off, old_len) = l.payload_offsets.get(i).ok_or_else(|| {
+                        SutraError::InvalidHeader(format!("Lazy doc offset out of bounds: {}", i))
+                    })?;
                     let raw_slice = l.mmap.try_get_metadata_slice(old_off, old_len)?;
                     meta_bytes.extend_from_slice(raw_slice);
                     dir_ids.push(l.ids[i].clone());
@@ -2153,27 +2174,25 @@ impl NativeCollection {
                 self.metric.as_str(),
                 &meta_bytes,
             )?;
-            if let Ok(new_mmap_raw) = MmapVectorStorage::open_lazy(&p) {
-                let new_mmap = Arc::new(new_mmap_raw);
-                self.mmap_storage = Some(Arc::clone(&new_mmap));
-                if had_mmap_vectors {
-                    self.vectors = VectorArena::from_mmap(Arc::clone(&new_mmap));
-                }
-                if was_lazy_docs {
-                    let ns_map: HashMap<usize, String> = dir_namespaces
-                        .iter()
-                        .map(|(idx, ns)| (*idx as usize, ns.clone()))
-                        .collect();
-                    self.documents = DocumentStore::Lazy(Box::new(LazyDocState {
-                        mmap: new_mmap,
-                        ids: dir_ids.clone(),
-                        namespaces: ns_map,
-                        payload_offsets: payload_offsets.clone(),
-                        multimodal_docs: multimodal_docs.clone(),
-                        overlay: HashMap::new(),
-                        appended: Vec::new(),
-                    }));
-                }
+            let new_mmap = Arc::new(MmapVectorStorage::open_lazy(&p)?);
+            self.mmap_storage = Some(Arc::clone(&new_mmap));
+            if had_mmap_vectors {
+                self.vectors = VectorArena::from_mmap(Arc::clone(&new_mmap));
+            }
+            if was_lazy_docs {
+                let ns_map: HashMap<usize, String> = dir_namespaces
+                    .iter()
+                    .map(|(idx, ns)| (*idx as usize, ns.clone()))
+                    .collect();
+                self.documents = DocumentStore::Lazy(Box::new(LazyDocState {
+                    mmap: new_mmap,
+                    ids: dir_ids.clone(),
+                    namespaces: ns_map,
+                    payload_offsets: payload_offsets.clone(),
+                    multimodal_docs: multimodal_docs.clone(),
+                    overlay: HashMap::new(),
+                    appended: Vec::new(),
+                }));
             }
             written
         };

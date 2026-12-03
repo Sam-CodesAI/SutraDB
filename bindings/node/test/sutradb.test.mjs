@@ -411,3 +411,22 @@ test("remote SutraClient against live sutradb-server with Bearer auth", async (t
   await client.dropCollection("node_remote");
   assert.equal(await client.get("node_remote", "r1"), null);
 });
+
+test("Security validation: SutraClient rejects unsafe URLs/segments and insertBatch rejects blank IDs", async () => {
+  assert.throws(
+    () => new SutraClient({ baseUrl: "javascript:alert(1)" }),
+    /Unsupported baseUrl protocol/
+  );
+  assert.throws(() => new SutraClient("not a url"), /Invalid SutraDB baseUrl/);
+
+  const client = new SutraClient("http://127.0.0.1:8765");
+  await assert.rejects(() => client.stats(""), /non-empty string/);
+  await assert.rejects(() => client.get("valid", "   "), /non-empty string/);
+
+  const db = new SutraDB(null);
+  const col = db.createCollection("node_sec", 3);
+  assert.throws(
+    () => col.insertBatch(new Float32Array([1, 0, 0]), ["   "], ["blank id"]),
+    /cannot be empty/
+  );
+});

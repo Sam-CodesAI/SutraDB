@@ -2050,3 +2050,166 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
     let _ = gh.await;
     let _ = bh.await;
 }
+
+#[tokio::test]
+async fn test_security_hardening_http_headers_rbac_dos_and_grpc_bounds() {
+    use _sutradb::grpc::AuthConfig;
+
+    let tmp = tempdir().unwrap();
+    let rbac_json = r#"{
+        "reader-key": {"role": "read", "collections": ["public_*"]}
+    }"#;
+    let auth = AuthConfig::from_parts(Some("admin-secret"), Some(rbac_json)).unwrap();
+    let (grpc_addr, bridge_addr, tx, gh, bh) =
+        spawn_test_server_with_auth(Some(tmp.path().to_path_buf()), auth).await;
+
+    let mut client = SutraServiceClient::connect(format!("http://{}", grpc_addr))
+        .await
+        .unwrap();
+
+    for cname in ["public_col", "secret_col"] {
+        client
+            .create_collection(grpc_req_with_bearer(
+                CreateCollectionRequest {
+                    collection_name: cname.into(),
+                    dimension: 3,
+                    metric: "cosine".into(),
+                    data_dir: None,
+                },
+                Some("admin-secret"),
+            ))
+            .await
+            .unwrap();
+    }
+
+    // 1. Security headers + CSP on /ui, and /health hides collection list when unauthenticated
+    let (ui_code, ui_head, _) = http_json_with_headers(bridge_addr, "GET", "/ui", None, &[]).await;
+    assert_eq!(ui_code, 200);
+    let ui_lower = ui_head.to_ascii_lowercase();
+    assert!(ui_lower.contains("x-content-type-options: nosniff"));
+    assert!(ui_lower.contains("x-frame-options: deny"));
+    assert!(ui_lower.contains("referrer-policy: no-referrer"));
+    assert!(ui_lower.contains("content-security-policy:"));
+
+    let (h_code, _, h_body) = http_json_with_headers(bridge_addr, "GET", "/health", None, &[]).await;
+    assert_eq!(h_code, 200);
+    let h_json: serde_json::Value = serde_json::from_slice(&h_body).unwrap();
+    assert_eq!(h_json["collections"].as_array().unwrap().len(), 0);
+
+    // 2. Reader-scoped /metrics must not leak secret_col
+    let (m_code, _, m_body) = http_json_with_headers(
+        bridge_addr,
+        "GET",
+        "/metrics",
+        None,
+        &[("Authorization", "Bearer reader-key")],
+    )
+    .await;
+    assert_eq!(m_code, 200);
+    let m_txt = String::from_utf8_lossy(&m_body);
+    assert!(m_txt.contains("public_col"));
+    assert!(!m_txt.contains("secret_col"));
+
+    // 3. Percent-encoded admin path segment cannot bypass RBAC
+    let (pct_code, _, _) = http_json_with_headers(
+        bridge_addr,
+        "POST",
+        "/collections/public_col/%63ompact",
+        Some(serde_json::json!({})),
+        &[("Authorization", "Bearer reader-key")],
+    )
+    .await;
+    assert_eq!(pct_code, 403);
+
+    // 4. Chunked trailer flood (>64KB across many valid-length trailer headers) rejected cleanly with 431
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        let line_val = "a".repeat(1000);
+        let mut trailers = String::new();
+        for idx in 0..70 {
+            trailers.push_str(&format!("X-Flood-{}: {}\r\n", idx, line_val));
+        }
+        let raw_req = format!(
+            "POST /collections/public_col/query HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer reader-key\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{}\r\n",
+            trailers
+        );
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp_buf = Vec::new();
+        let mut tmp_buf = [0u8; 4096];
+        while let Ok(n) = s.read(&mut tmp_buf).await {
+            if n == 0 {
+                break;
+            }
+            resp_buf.extend_from_slice(&tmp_buf[..n]);
+            if resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.starts_with("HTTP/1.1 431"), "Got: {}", resp_str);
+    }
+
+    // 5. gRPC bounds: batch_distances NaN rejection, non-object metadata_json rejection, top_k > 10000
+    let nan_dist_err = client
+        .batch_distances(grpc_req_with_bearer(
+            BatchDistanceRequest {
+                query_vector: vec![1.0, f32::NAN, 0.0],
+                target_vectors: vec![1.0, 0.0, 0.0],
+                dimension: 3,
+                metric: "cosine".into(),
+            },
+            Some("reader-key"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(nan_dist_err.code(), Code::InvalidArgument);
+
+    let bad_meta_err = client
+        .insert(grpc_req_with_bearer(
+            InsertRequest {
+                collection_name: "public_col".into(),
+                documents: vec![Document {
+                    id: "bad_m".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                    text: None,
+                    sparse_vector: None,
+                    metadata_json: Some("[1, 2, 3]".into()),
+                    namespace: None,
+                    colbert_tokens: None,
+                }],
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(bad_meta_err.code(), Code::InvalidArgument);
+
+    let bad_topk_err = client
+        .query(grpc_req_with_bearer(
+            QueryRequest {
+                collection_name: "public_col".into(),
+                vector: vec![1.0, 0.0, 0.0],
+                text: None,
+                sparse_vector: None,
+                namespace: None,
+                filter_json: None,
+                top_k: 50_000,
+                hybrid: false,
+                dense_weight: 1.0,
+                bm25_weight: 0.0,
+                sparse_weight: 0.0,
+                use_ann: false,
+                colbert_tokens: None,
+                colbert_weight: 1.0,
+            },
+            Some("reader-key"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(bad_topk_err.code(), Code::InvalidArgument);
+
+    let _ = tx.send(true);
+    let _ = gh.await;
+    let _ = bh.await;
+}

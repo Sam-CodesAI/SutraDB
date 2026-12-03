@@ -208,3 +208,17 @@ def test_cli_remote_server_mode_with_auth(tmp_path, capsys, monkeypatch):
         for c in db.collections.values():
             if c.wal is not None:
                 c.wal.close()
+
+
+def test_cli_word_boundary_parser_and_startup_error_handling(tmp_path, capsys):
+    from sutradb.cli import parse_command, main
+
+    with pytest.raises(ValueError, match="Unexpected token"):
+        parse_command('SEARCH "hello world" TOPIC 5')
+
+    with pytest.raises(ValueError, match="Unexpected token"):
+        parse_command('SEARCH "hello world" WHEREISH {"a": 1}')
+
+    rc = main(["--path", str(tmp_path / "cli_missing"), "--collection", "nonexistent_col", "-e", "SHOW COLLECTIONS"])
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err

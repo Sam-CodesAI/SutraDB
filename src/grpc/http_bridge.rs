@@ -21,7 +21,10 @@ use crate::sparse::SparseVector;
 
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BATCH_QUERIES: usize = 1000;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKBENCH_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 const WORKBENCH_HTML_TEMPLATE: &str = include_str!("../ui_assets/workbench.html");
 
 struct HttpRequest {
@@ -38,6 +41,7 @@ struct HttpResponse {
     content_type: &'static str,
     body: Vec<u8>,
     force_close: bool,
+    csp: Option<&'static str>,
 }
 
 impl HttpResponse {
@@ -49,6 +53,7 @@ impl HttpResponse {
             content_type: "application/json",
             body,
             force_close: false,
+            csp: None,
         }
     }
 
@@ -59,6 +64,7 @@ impl HttpResponse {
             content_type,
             body: text.into_bytes(),
             force_close: false,
+            csp: None,
         }
     }
 
@@ -69,7 +75,13 @@ impl HttpResponse {
             content_type: "text/plain; charset=utf-8",
             body: Vec::new(),
             force_close: false,
+            csp: None,
         }
+    }
+
+    fn with_csp(mut self, csp: &'static str) -> Self {
+        self.csp = Some(csp);
+        self
     }
 
     fn error(status_code: u16, msg: impl Into<String>) -> Self {
@@ -176,13 +188,14 @@ async fn handle_connection(mut stream: TcpStream, service: SutraGrpcService) {
                     conn_hdr.contains("close")
                 };
 
+                let req_origin = req.headers.get("origin").cloned();
                 let resp = route_request(&service, req).await;
                 if resp.status_code >= 400 {
                     service.metrics().record_error();
                 }
                 let close_after = wants_close || resp.force_close;
 
-                if write_http_response(&mut stream, &resp, !close_after)
+                if write_http_response(&mut stream, &resp, !close_after, req_origin.as_deref())
                     .await
                     .is_err()
                 {
@@ -194,7 +207,7 @@ async fn handle_connection(mut stream: TcpStream, service: SutraGrpcService) {
             }
             Ok(None) => break,
             Err(early_resp) => {
-                let _ = write_http_response(&mut stream, &early_resp, false).await;
+                let _ = write_http_response(&mut stream, &early_resp, false, None).await;
                 break;
             }
         }
@@ -371,11 +384,20 @@ async fn read_chunked_body(
                 .with_force_close()
         })?;
         if chunk_size == 0 {
-            // Drain trailing headers until empty line
+            // Drain trailing headers until empty line with strict cumulative cap
+            let mut trailer_bytes: usize = 0;
             loop {
                 let trailer = read_line_from_buf(stream, buf).await?;
                 if trailer.is_empty() {
                     break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(HttpResponse::error(
+                        431,
+                        "Chunked trailers exceed maximum allowed size",
+                    )
+                    .with_force_close());
                 }
             }
             break;
@@ -398,25 +420,74 @@ async fn read_chunked_body(
     Ok(decoded)
 }
 
+fn resolve_cors_origin_with(raw_origins: Option<&str>, req_origin: Option<&str>) -> (Option<String>, bool) {
+    let trimmed = raw_origins.unwrap_or("*").trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return (Some("*".to_string()), false);
+    }
+    let Some(origin) = req_origin else {
+        return (None, true);
+    };
+    if origin.contains('\r') || origin.contains('\n') {
+        return (None, true);
+    }
+    let allowed = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|pat| pat == "*" || pat == origin);
+    if allowed {
+        (Some(origin.to_string()), true)
+    } else {
+        (None, true)
+    }
+}
+
+fn resolve_cors_origin(req_origin: Option<&str>) -> (Option<String>, bool) {
+    let raw = std::env::var("SUTRA_CORS_ORIGINS").ok();
+    resolve_cors_origin_with(raw.as_deref(), req_origin)
+}
+
 async fn write_http_response(
     stream: &mut TcpStream,
     resp: &HttpResponse,
     keep_alive: bool,
+    req_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let conn_val = if keep_alive { "keep-alive" } else { "close" };
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
         resp.status_code,
         resp.reason,
         resp.content_type,
         resp.body.len(),
         conn_val
     );
-    stream.write_all(head.as_bytes()).await?;
-    if !resp.body.is_empty() {
-        stream.write_all(&resp.body).await?;
+    if let Some(csp) = resp.csp {
+        head.push_str("Content-Security-Policy: ");
+        head.push_str(csp);
+        head.push_str("\r\n");
     }
-    stream.flush().await
+    let (cors_origin, add_vary) = resolve_cors_origin(req_origin);
+    if let Some(origin) = cors_origin {
+        head.push_str("Access-Control-Allow-Origin: ");
+        head.push_str(&origin);
+        head.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n");
+    }
+    if add_vary {
+        head.push_str("Vary: Origin\r\n");
+    }
+    head.push_str("\r\n");
+
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        if !resp.body.is_empty() {
+            stream.write_all(&resp.body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout"))?
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -498,8 +569,8 @@ fn sparse_to_json(sv: &Option<SparseVector>) -> Value {
     }
 }
 
-fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Value {
-    let doc = col.get_document(idx).expect("Document index out of bounds");
+fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Option<Value> {
+    let doc = col.get_document(idx)?;
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(doc.id.clone()));
     obj.insert("text".to_string(), Value::String(doc.text.clone()));
@@ -530,7 +601,7 @@ fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Valu
                 .unwrap_or(Value::Null),
         );
     }
-    Value::Object(obj)
+    Some(Value::Object(obj))
 }
 
 fn parse_f32_vec(val: &Value, field_name: &str) -> Result<Vec<f32>, String> {
@@ -884,9 +955,26 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
     match (req.method.as_str(), seg_refs.as_slice()) {
         // GET / or GET /health
         ("GET", []) | ("GET", ["health"]) => {
-            let map = service.collections().read().await;
-            let mut names: Vec<String> = map.keys().cloned().collect();
-            names.sort();
+            let names: Vec<String> = if service.auth().is_enabled() {
+                match service.auth().authorize_http(&req.headers, Role::Read, None) {
+                    Ok(policy) => {
+                        let map = service.collections().read().await;
+                        let mut allowed: Vec<String> = map
+                            .keys()
+                            .filter(|k| policy.as_ref().is_none_or(|p| p.allows_collection(k)))
+                            .cloned()
+                            .collect();
+                        allowed.sort();
+                        allowed
+                    }
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                let map = service.collections().read().await;
+                let mut list: Vec<String> = map.keys().cloned().collect();
+                list.sort();
+                list
+            };
             HttpResponse::json(
                 200,
                 &serde_json::json!({
@@ -901,7 +989,7 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
         // GET /ui or GET /dashboard (public HTML console; API calls pass Bearer/X-API-Key)
         ("GET", ["ui"]) | ("GET", ["dashboard"]) => {
             let html = WORKBENCH_HTML_TEMPLATE.replace("__VERSION__", env!("CARGO_PKG_VERSION"));
-            HttpResponse::text(200, "text/html; charset=utf-8", html)
+            HttpResponse::text(200, "text/html; charset=utf-8", html).with_csp(WORKBENCH_CSP)
         }
 
         // GET /ui/stats (RBAC-filtered collection summary for Workbench console)
@@ -941,10 +1029,13 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // GET /metrics
         ("GET", ["metrics"]) => {
-            if let Err(err) = service.auth().authorize_http(&req.headers, Role::Read, None) {
-                return HttpResponse::from_auth_err(err);
-            }
-            let text = service.render_prometheus_metrics().await;
+            let policy = match service.auth().authorize_http(&req.headers, Role::Read, None) {
+                Ok(p) => p,
+                Err(err) => return HttpResponse::from_auth_err(err),
+            };
+            let text = service
+                .render_prometheus_metrics_for_policy(policy.as_ref())
+                .await;
             HttpResponse::text(200, "text/plain; version=0.0.4", text)
         }
 
@@ -1108,7 +1199,7 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             let end = start.saturating_add(limit).min(total);
             let docs: Vec<Value> = active_indices[start..end]
                 .iter()
-                .map(|&idx| doc_to_json(&col, idx, false))
+                .filter_map(|&idx| doc_to_json(&col, idx, false))
                 .collect();
 
             HttpResponse::json(
@@ -1137,7 +1228,10 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             let col = col_arc.read().await;
             match col.id_to_index.get(*doc_id).copied() {
                 Some(idx) if idx >= col.tombstones.len() || !col.tombstones[idx] => {
-                    HttpResponse::json(200, &doc_to_json(&col, idx, true))
+                    match doc_to_json(&col, idx, true) {
+                        Some(val) => HttpResponse::json(200, &val),
+                        None => HttpResponse::error(500, "Document payload unavailable"),
+                    }
                 }
                 _ => HttpResponse::error(
                     404,
@@ -1537,6 +1631,12 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             if queries.is_empty() {
                 return HttpResponse::json(200, &serde_json::json!({ "responses": [] }));
             }
+            if queries.len() > MAX_BATCH_QUERIES {
+                return HttpResponse::error(
+                    400,
+                    format!("batch_query supports at most {} queries per request", MAX_BATCH_QUERIES),
+                );
+            }
 
             let total = queries.len();
             let mut join_set = JoinSet::new();
@@ -1837,5 +1937,39 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             }
             HttpResponse::error(404, "Endpoint not found")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_cors_origin_with;
+
+    #[test]
+    fn cors_allowlist_and_crlf_defense() {
+        assert_eq!(
+            resolve_cors_origin_with(None, Some("https://any.example.com")),
+            (Some("*".to_string()), false)
+        );
+        assert_eq!(
+            resolve_cors_origin_with(
+                Some("https://app.sutradb.dev, https://console.sutradb.dev"),
+                Some("https://app.sutradb.dev")
+            ),
+            (Some("https://app.sutradb.dev".to_string()), true)
+        );
+        assert_eq!(
+            resolve_cors_origin_with(
+                Some("https://app.sutradb.dev"),
+                Some("https://evil.example.com")
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_cors_origin_with(
+                Some("https://app.sutradb.dev"),
+                Some("https://app.sutradb.dev\r\nX-Injected: 1")
+            ),
+            (None, true)
+        );
     }
 }
