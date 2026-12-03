@@ -115,7 +115,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - uses: actions/download-artifact@v4
@@ -128,17 +128,62 @@ jobs:
           npm install
           npx napi create-npm-dir -t .
           npx napi artifacts -d artifacts
+          npx napi version
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const optDeps = {};
+            for (const dir of fs.readdirSync("npm").sort()) {
+              const subPkg = JSON.parse(fs.readFileSync(`npm/${dir}/package.json`, "utf8"));
+              optDeps[subPkg.name] = subPkg.version;
+            }
+            pkg.optionalDependencies = optDeps;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
 
-      - name: Publish @samcodesai/sutradb & platform packages (if NPM_TOKEN configured)
+      - name: Publish sutradb-core & platform packages (if NPM_TOKEN configured)
         working-directory: bindings/node
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "NPM_TOKEN secret is not set; verifying dry-run package assembly and skipping npm publish."
-            npx napi prepublish -t npm --dry-run --skip-gh-release
             npm pack --dry-run
             exit 0
           fi
-          npx napi prepublish -t npm --skip-gh-release
-          npm publish --access public
+
+          staged=0
+          publish_or_stage() {
+            local dir="$1"
+            local log
+            log=$(mktemp)
+            set +e
+            (cd "$dir" && npm publish --access public) 2>&1 | tee "$log"
+            local rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              rm -f "$log"
+              return 0
+            fi
+            if grep -qE "E_STAGE_REQUIRED|npm stage publish" "$log"; then
+              echo "::notice::Registry requested staged publishing for $dir; running npm stage publish."
+              (cd "$dir" && npm stage publish --access public)
+              staged=1
+              rm -f "$log"
+              return 0
+            fi
+            rm -f "$log"
+            return "$rc"
+          }
+
+          for d in npm/*; do
+            if ls "$d"/*.node >/dev/null 2>&1; then
+              publish_or_stage "$d"
+            fi
+          done
+          publish_or_stage "."
+
+          if [ "$staged" -eq 1 ]; then
+            echo "### Staged npm Packages (Approve via 2FA)" >> "$GITHUB_STEP_SUMMARY"
+            npm stage list | tee -a "$GITHUB_STEP_SUMMARY" || true
+          fi

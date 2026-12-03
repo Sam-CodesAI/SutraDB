@@ -17,7 +17,7 @@ function makeMissingNativeClass(name) {
       const reason = nativeLoadError ? nativeLoadError.message : "unknown error";
       throw new Error(
         `Native SutraDB addon is unavailable for '${name}': ${reason}. ` +
-          `Use SutraClient from "@samcodesai/sutradb/client" in Edge/Serverless runtimes, ` +
+          `Use SutraClient from "sutradb-core/client" in Edge/Serverless runtimes, ` +
           `or build the native binding with "npm run build".`
       );
     }

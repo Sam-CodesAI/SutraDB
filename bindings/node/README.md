@@ -1,4 +1,4 @@
-# `@samcodesai/sutradb` — Node.js & TypeScript Bindings
+# `sutradb-core` — Node.js & TypeScript Bindings
 
 Native `napi-rs` bindings for **SutraDB** (embedded Rust SIMD vector + BM25 + WAND sparse + ColBERT hybrid search) with zero-copy `Float32Array` vector ingest/query, instant `.sutra.idx` cold restarts, and a zero-dependency `SutraClient` for remote `sutradb-server` / Edge runtimes.
 
@@ -7,7 +7,7 @@ Native `napi-rs` bindings for **SutraDB** (embedded Rust SIMD vector + BM25 + WA
 ## Install
 
 ```bash
-npm install @samcodesai/sutradb
+npm install sutradb-core
 ```
 
 ---
@@ -15,7 +15,7 @@ npm install @samcodesai/sutradb
 ## Embedded Zero-Copy `Float32Array` Quickstart
 
 ```ts
-import { SutraDB, detectSimd } from "@samcodesai/sutradb";
+import { SutraDB, detectSimd } from "sutradb-core";
 
 console.log("Host SIMD:", detectSimd());
 
@@ -53,10 +53,10 @@ console.log(hits);
 
 ## Remote `SutraClient` (Edge / Serverless Compatible)
 
-Uses standard Web `fetch` (Node 18+, Cloudflare Workers, Vercel Edge, Deno) with zero native addon dependencies when imported from `@samcodesai/sutradb/client`:
+Uses standard Web `fetch` (Node 18+, Cloudflare Workers, Vercel Edge, Deno) with zero native addon dependencies when imported from `sutradb-core/client`:
 
 ```ts
-import { SutraClient } from "@samcodesai/sutradb/client";
+import { SutraClient } from "sutradb-core/client";
 
 const client = new SutraClient({
   baseUrl: "http://127.0.0.1:8765",
