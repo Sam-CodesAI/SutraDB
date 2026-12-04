@@ -1247,6 +1247,9 @@ impl NativeCollection {
 
         let mut sealed_tombstones_dirty = false;
 
+        let mut batch_hnsw_new_ids: Vec<u32> = Vec::new();
+        let track_hnsw = self.hnsw.is_some();
+
         for (i, doc) in documents.into_iter().enumerate() {
             let vec_slice = &flat_vectors[i * dim..(i + 1) * dim];
             let pq_slice = pq_flat.as_ref().map(|c| &c[i * pq_m..(i + 1) * pq_m]);
@@ -1295,11 +1298,11 @@ impl NativeCollection {
                 if existing_idx < self.tombstones.len() {
                     self.tombstones[existing_idx] = false;
                 }
-                if self.hnsw.is_some() {
+                if track_hnsw {
                     if let Some(ref mut hnsw) = self.hnsw {
                         hnsw.delete_node_id(existing_idx as u32);
                     }
-                    self.hnsw_insert_idx(existing_idx, vec_slice)?;
+                    batch_hnsw_new_ids.push(existing_idx as u32);
                     if self.ivf.is_some() {
                         self.dirty_index = true;
                     }
@@ -1336,8 +1339,8 @@ impl NativeCollection {
             self.vectors.push_slice(vec_slice);
             self.documents.push(doc);
             self.tombstones.push(false);
-            if self.hnsw.is_some() {
-                self.hnsw_insert_idx(idx, vec_slice)?;
+            if track_hnsw {
+                batch_hnsw_new_ids.push(idx as u32);
                 if self.ivf.is_some() {
                     self.dirty_index = true;
                 }
@@ -1346,14 +1349,59 @@ impl NativeCollection {
             }
         }
 
+        let will_auto_flush = log_to_wal
+            && self.storage_path.is_some()
+            && self.memtable_active_count() >= self.memtable_max_docs;
+
+        if !batch_hnsw_new_ids.is_empty() && !will_auto_flush {
+            if batch_hnsw_new_ids.len() >= 64 {
+                let metric = self.metric;
+                let quant = self
+                    .hnsw
+                    .as_ref()
+                    .map(|h| h.quantization)
+                    .unwrap_or(HnswQuantization::Fp32);
+                match quant {
+                    HnswQuantization::Fp32 => {
+                        let is_cos = metric == Metric::Cosine;
+                        if let Some(ref mut hnsw) = self.hnsw {
+                            hnsw.build_batch(&batch_hnsw_new_ids, &self.vectors, metric, is_cos)?;
+                        }
+                    }
+                    HnswQuantization::Sq8 => {
+                        let src = Sq8HnswSource {
+                            arena: &self.sq8_vectors,
+                            metric,
+                        };
+                        if let Some(ref mut hnsw) = self.hnsw {
+                            hnsw.build_batch_source(&batch_hnsw_new_ids, &src)?;
+                        }
+                    }
+                    HnswQuantization::Bq => {
+                        let src = BqHnswSource {
+                            arena: &self.bq_vectors,
+                            centroid: self.bq_centroid.as_deref(),
+                            metric,
+                        };
+                        if let Some(ref mut hnsw) = self.hnsw {
+                            hnsw.build_batch_source(&batch_hnsw_new_ids, &src)?;
+                        }
+                    }
+                }
+            } else {
+                for id in batch_hnsw_new_ids {
+                    let idx = id as usize;
+                    let vec_owned = self.vectors[idx].to_vec();
+                    self.hnsw_insert_idx(idx, &vec_owned)?;
+                }
+            }
+        }
+
         if sealed_tombstones_dirty {
             self.sync_manifest_disk()?;
         }
 
-        if log_to_wal
-            && self.storage_path.is_some()
-            && self.memtable_active_count() >= self.memtable_max_docs
-        {
+        if will_auto_flush {
             self.flush_memtable_to_segment()?;
         }
 
@@ -1891,6 +1939,68 @@ impl NativeCollection {
         use_ann: bool,
         rerank_k: Option<usize>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        self.query_with_rerank_and_idf(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+            use_ann,
+            rerank_k,
+            None,
+            None,
+        )
+    }
+
+    /// Collects active `doc_count`, `total_length`, and query term document frequencies
+    /// across both the active memtable and all sealed LSM segments for Phase-1 global BM25.
+    pub fn collect_bm25_term_stats(&self, query: &str) -> (u64, u64, HashMap<String, u64>) {
+        let (mut total_docs, mut total_len, mut total_dfs) = self.bm25.collect_term_stats(query);
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                let (d, l, dfs) = seg.bm25.collect_term_stats(query);
+                total_docs = total_docs.saturating_add(d);
+                total_len = total_len.saturating_add(l);
+                for (t, df) in dfs {
+                    *total_dfs.entry(t).or_insert(0) += df;
+                }
+            }
+        }
+        (total_docs, total_len, total_dfs)
+    }
+
+    /// Executes search with optional cluster-wide BM25 IDF and avg_doc_length overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_rerank_and_idf(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
         if let Some(q_vec) = vector {
             if q_vec.len() != self.dimension {
                 return Err(SutraError::DimensionMismatch {
@@ -1955,6 +2065,8 @@ impl NativeCollection {
                 colbert_weight,
                 use_ann,
                 rerank_k,
+                idf_overrides,
+                avg_dl_override,
             );
         }
 
@@ -2413,7 +2525,13 @@ impl NativeCollection {
         // Fast-path return for pure BM25 lexical query without allocating O(N) score buffers
         if let Some(q_text) = text.filter(|t| !t.trim().is_empty()) {
             if (!hybrid || num_modalities < 2) && !has_vector && !has_colbert && !has_sparse {
-                let valid = self.bm25.search_top_k(q_text, top_k, Some(&mask));
+                let valid = self.bm25.search_top_k_with_idf(
+                    q_text,
+                    top_k,
+                    Some(&mask),
+                    idf_overrides,
+                    avg_dl_override,
+                );
                 return valid
                     .into_iter()
                     .map(|(idx, score)| {
@@ -2425,7 +2543,8 @@ impl NativeCollection {
 
         // 3. Score BM25
         let bm25_scores = if let Some(q_text) = text.filter(|t| !t.trim().is_empty()) {
-            self.bm25.score_query(q_text, Some(&mask))
+            self.bm25
+                .score_query_with_idf(q_text, Some(&mask), idf_overrides, avg_dl_override)
         } else {
             vec![0.0f32; n]
         };
@@ -2585,6 +2704,132 @@ impl NativeCollection {
         Err(SutraError::InvalidQuery("Query must specify a vector, text, sparse vector, or combination".into()))
     }
 
+    /// Evaluates each requested modality separately (without shard-local RRF) using optional
+    /// global BM25 IDF overrides so a coordinator can fuse per-modality rankings globally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_raw_modalities_with_idf(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Result<SegmentQueryOutput, SutraError> {
+        if top_k == 0 {
+            return Ok(SegmentQueryOutput {
+                direct_hits: Vec::new(),
+                dense_candidates: Vec::new(),
+                bm25_candidates: Vec::new(),
+                sparse_candidates: Vec::new(),
+                colbert_candidates: Vec::new(),
+            });
+        }
+        if let Some(q_vec) = vector {
+            if q_vec.len() != self.dimension {
+                return Err(SutraError::DimensionMismatch {
+                    expected: self.dimension,
+                    got: q_vec.len(),
+                });
+            }
+        }
+
+        let is_cosine = self.metric == Metric::Cosine;
+        if !self.has_sealed_segments() {
+            return self.memtable_query_output(
+                vector,
+                text,
+                sparse_vector,
+                colbert_tokens,
+                namespace,
+                filter,
+                top_k,
+                hybrid,
+                use_ann,
+                rerank_k,
+                idf_overrides,
+                avg_dl_override,
+                true,
+            );
+        }
+
+        let sealed_snapshot: Vec<Arc<SealedSegment>> = self
+            .sealed
+            .read()
+            .map_err(|_| SutraError::InvalidQuery("Sealed segments lock poisoned".into()))?
+            .clone();
+        let normalized_q: Option<Vec<f32>> = vector.map(|q| {
+            if is_cosine {
+                normalize_copy(q)
+            } else {
+                q.to_vec()
+            }
+        });
+        let params = SegmentQueryParams {
+            normalized_q: normalized_q.as_deref(),
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            rerank_k,
+            hybrid,
+            use_ann,
+            idf_overrides,
+            avg_dl_override,
+            return_raw_modalities: true,
+        };
+        let (sealed_results, mem_res) = rayon::join(
+            || {
+                sealed_snapshot
+                    .par_iter()
+                    .map(|seg| seg.query_segment(&params))
+                    .collect::<Result<Vec<SegmentQueryOutput>, SutraError>>()
+            },
+            || {
+                self.memtable_query_output(
+                    vector,
+                    text,
+                    sparse_vector,
+                    colbert_tokens,
+                    namespace,
+                    filter,
+                    top_k,
+                    hybrid,
+                    use_ann,
+                    rerank_k,
+                    idf_overrides,
+                    avg_dl_override,
+                    true,
+                )
+            },
+        );
+        let mut all = sealed_results?;
+        all.push(mem_res?);
+        let mut merged = SegmentQueryOutput {
+            direct_hits: Vec::new(),
+            dense_candidates: Vec::new(),
+            bm25_candidates: Vec::new(),
+            sparse_candidates: Vec::new(),
+            colbert_candidates: Vec::new(),
+        };
+        for out in all {
+            merged.direct_hits.extend(out.direct_hits);
+            merged.dense_candidates.extend(out.dense_candidates);
+            merged.bm25_candidates.extend(out.bm25_candidates);
+            merged.sparse_candidates.extend(out.sparse_candidates);
+            merged.colbert_candidates.extend(out.colbert_candidates);
+        }
+        Ok(merged)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn memtable_query_output(
         &self,
@@ -2598,6 +2843,9 @@ impl NativeCollection {
         hybrid: bool,
         use_ann: bool,
         rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+        return_raw_modalities: bool,
     ) -> Result<SegmentQueryOutput, SutraError> {
         let n = self.documents.len();
         if n == 0 || top_k == 0 {
@@ -2635,14 +2883,30 @@ impl NativeCollection {
                 1.0,
                 use_ann,
                 rerank_k,
+                idf_overrides,
+                avg_dl_override,
             )?;
-            return Ok(SegmentQueryOutput {
-                direct_hits,
+            let mut out = SegmentQueryOutput {
+                direct_hits: direct_hits.clone(),
                 dense_candidates: Vec::new(),
                 bm25_candidates: Vec::new(),
                 sparse_candidates: Vec::new(),
                 colbert_candidates: Vec::new(),
-            });
+            };
+            if return_raw_modalities {
+                let cands: Vec<(NativeSearchResult, f32)> =
+                    direct_hits.into_iter().map(|r| { let s = r.score; (r, s) }).collect();
+                if has_vector && !has_text && !has_sparse && !has_colbert {
+                    out.dense_candidates = cands;
+                } else if has_text && !has_vector && !has_sparse && !has_colbert {
+                    out.bm25_candidates = cands;
+                } else if has_sparse && !has_vector && !has_text && !has_colbert {
+                    out.sparse_candidates = cands;
+                } else if has_colbert && !has_vector && !has_text && !has_sparse {
+                    out.colbert_candidates = cands;
+                }
+            }
+            return Ok(out);
         }
 
         let cand_k = (top_k * 4).max(64).min(n);
@@ -2665,6 +2929,8 @@ impl NativeCollection {
                 0.0,
                 use_ann,
                 rerank_k,
+                None,
+                None,
             )? {
                 let sc = r.dense_score.unwrap_or(r.score);
                 dense_candidates.push((r, sc));
@@ -2689,6 +2955,8 @@ impl NativeCollection {
                 0.0,
                 false,
                 None,
+                idf_overrides,
+                avg_dl_override,
             )? {
                 let sc = r.bm25_score.unwrap_or(r.score);
                 bm25_candidates.push((r, sc));
@@ -2713,6 +2981,8 @@ impl NativeCollection {
                 0.0,
                 false,
                 None,
+                None,
+                None,
             )? {
                 let sc = r.sparse_score.unwrap_or(r.score);
                 sparse_candidates.push((r, sc));
@@ -2736,6 +3006,8 @@ impl NativeCollection {
                 0.0,
                 1.0,
                 false,
+                None,
+                None,
                 None,
             )? {
                 let sc = r.colbert_score.unwrap_or(r.score);
@@ -2770,6 +3042,8 @@ impl NativeCollection {
         colbert_weight: f32,
         use_ann: bool,
         rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
         let n = self.documents.len();
         if n == 0 || top_k == 0 {
@@ -2872,7 +3146,7 @@ impl NativeCollection {
         if has_text && !has_vector && !has_sparse && !has_colbert {
             return self
                 .bm25
-                .search_top_k(text.unwrap(), top_k, Some(&mask))
+                .search_top_k_with_idf(text.unwrap(), top_k, Some(&mask), idf_overrides, avg_dl_override)
                 .into_iter()
                 .map(|(idx, sc)| self.build_search_result(idx, sc, None, Some(sc), None, None))
                 .collect();
@@ -2916,6 +3190,8 @@ impl NativeCollection {
         colbert_weight: f32,
         use_ann: bool,
         rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
         let sealed_snapshot: Vec<Arc<SealedSegment>> = self
             .sealed
@@ -2932,6 +3208,19 @@ impl NativeCollection {
             }
         });
 
+        let computed_idf: Option<(HashMap<String, f32>, f32)> = if idf_overrides.is_none() {
+            text.filter(|t| !t.trim().is_empty()).map(|q_text| {
+                let (docs, len, dfs) = self.collect_bm25_term_stats(q_text);
+                let idf = BM25Index::compute_global_idf(docs, &dfs);
+                let avg = (len as f32) / (docs.max(1) as f32);
+                (idf, avg)
+            })
+        } else {
+            None
+        };
+        let eff_idf = idf_overrides.or_else(|| computed_idf.as_ref().map(|(m, _)| m));
+        let eff_avg_dl = avg_dl_override.or_else(|| computed_idf.as_ref().map(|(_, a)| *a));
+
         let params = SegmentQueryParams {
             normalized_q: normalized_q.as_deref(),
             text,
@@ -2943,6 +3232,9 @@ impl NativeCollection {
             rerank_k,
             hybrid,
             use_ann,
+            idf_overrides: eff_idf,
+            avg_dl_override: eff_avg_dl,
+            return_raw_modalities: false,
         };
 
         let (sealed_results, mem_res) = rayon::join(
@@ -2964,6 +3256,9 @@ impl NativeCollection {
                     hybrid,
                     use_ann,
                     rerank_k,
+                    eff_idf,
+                    eff_avg_dl,
+                    false,
                 )
             },
         );
@@ -2998,137 +3293,16 @@ impl NativeCollection {
             return Ok(merged);
         }
 
-        struct MergedCand {
-            doc: NativeSearchResult,
-            dense: Option<f32>,
-            bm25: Option<f32>,
-            sparse: Option<f32>,
-            colbert: Option<f32>,
-        }
-        let mut by_id: HashMap<String, MergedCand> = HashMap::new();
-        let mut dense_list: Vec<(String, f32)> = Vec::new();
-        let mut bm25_list: Vec<(String, f32)> = Vec::new();
-        let mut sparse_list: Vec<(String, f32)> = Vec::new();
-        let mut colbert_list: Vec<(String, f32)> = Vec::new();
-
-        for out in all_outputs {
-            for (r, sc) in out.dense_candidates {
-                let id = r.id.clone();
-                let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
-                    doc: r,
-                    dense: None,
-                    bm25: None,
-                    sparse: None,
-                    colbert: None,
-                });
-                entry.dense = Some(sc);
-                dense_list.push((id, sc));
-            }
-            for (r, sc) in out.bm25_candidates {
-                let id = r.id.clone();
-                let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
-                    doc: r,
-                    dense: None,
-                    bm25: None,
-                    sparse: None,
-                    colbert: None,
-                });
-                entry.bm25 = Some(sc);
-                bm25_list.push((id, sc));
-            }
-            for (r, sc) in out.sparse_candidates {
-                let id = r.id.clone();
-                let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
-                    doc: r,
-                    dense: None,
-                    bm25: None,
-                    sparse: None,
-                    colbert: None,
-                });
-                entry.sparse = Some(sc);
-                sparse_list.push((id, sc));
-            }
-            for (r, sc) in out.colbert_candidates {
-                let id = r.id.clone();
-                let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
-                    doc: r,
-                    dense: None,
-                    bm25: None,
-                    sparse: None,
-                    colbert: None,
-                });
-                entry.colbert = Some(sc);
-                colbert_list.push((id, sc));
-            }
-        }
-
-        let k_const = rrf_constant.max(1) as f32;
-        let mut total_scores: HashMap<String, f32> = HashMap::with_capacity(by_id.len());
-
-        if let Some(a) = alpha {
-            let normalize_minmax = |list: &[(String, f32)]| -> HashMap<String, f32> {
-                if list.is_empty() {
-                    return HashMap::new();
-                }
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                for &(_, s) in list {
-                    lo = lo.min(s);
-                    hi = hi.max(s);
-                }
-                let span = (hi - lo).max(1e-9);
-                list.iter()
-                    .map(|(id, s)| (id.clone(), (s - lo) / span))
-                    .collect()
-            };
-            let dn = normalize_minmax(&dense_list);
-            let bn = normalize_minmax(&bm25_list);
-            for id in by_id.keys() {
-                let ds = dn.get(id).copied().unwrap_or(0.0);
-                let bs = bn.get(id).copied().unwrap_or(0.0);
-                total_scores.insert(id.clone(), a * ds + (1.0 - a) * bs);
-            }
-        } else {
-            let mut apply_rrf_ranks = |mut list: Vec<(String, f32)>, weight: f32| {
-                if weight <= 0.0 || list.is_empty() {
-                    return;
-                }
-                list.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                for (rank, (id, _)) in list.into_iter().enumerate() {
-                    *total_scores.entry(id).or_insert(0.0) += weight / (k_const + (rank as f32) + 1.0);
-                }
-            };
-            apply_rrf_ranks(dense_list, dense_weight);
-            apply_rrf_ranks(bm25_list, bm25_weight);
-            apply_rrf_ranks(sparse_list, sparse_weight);
-            apply_rrf_ranks(colbert_list, colbert_weight);
-        }
-
-        let mut ranked: Vec<(String, f32)> = total_scores.into_iter().collect();
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        ranked.truncate(top_k);
-
-        let mut out = Vec::with_capacity(ranked.len());
-        for (id, fused_score) in ranked {
-            if let Some(mc) = by_id.remove(&id) {
-                let mut res = mc.doc;
-                res.score = fused_score;
-                res.dense_score = mc.dense;
-                res.bm25_score = mc.bm25;
-                res.sparse_score = mc.sparse;
-                res.colbert_score = mc.colbert;
-                out.push(res);
-            }
-        }
-        Ok(out)
+        Ok(merge_segment_query_outputs(
+            all_outputs,
+            top_k,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+        ))
     }
 
     pub fn query_colbert(
@@ -4626,4 +4800,185 @@ impl NativeCollection {
         }
         stats
     }
+}
+
+/// Fuses per-modality top-K lists (`dense`, `bm25`, `sparse`, `colbert`) across multiple shards
+/// or LSM segments in a single global pass using Reciprocal Rank Fusion (or linear score fusion).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_segment_query_outputs(
+    all_outputs: Vec<SegmentQueryOutput>,
+    top_k: usize,
+    alpha: Option<f32>,
+    rrf_constant: usize,
+    dense_weight: f32,
+    bm25_weight: f32,
+    sparse_weight: f32,
+    colbert_weight: f32,
+) -> Vec<NativeSearchResult> {
+    if top_k == 0 {
+        return Vec::new();
+    }
+    struct MergedCand {
+        doc: NativeSearchResult,
+        dense: Option<f32>,
+        bm25: Option<f32>,
+        sparse: Option<f32>,
+        colbert: Option<f32>,
+    }
+    let mut by_id: HashMap<String, MergedCand> = HashMap::new();
+    let mut dense_map: HashMap<String, f32> = HashMap::new();
+    let mut bm25_map: HashMap<String, f32> = HashMap::new();
+    let mut sparse_map: HashMap<String, f32> = HashMap::new();
+    let mut colbert_map: HashMap<String, f32> = HashMap::new();
+
+    for out in all_outputs {
+        for (r, sc) in out.dense_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = dense_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.dense = Some(sc);
+            }
+        }
+        for (r, sc) in out.bm25_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = bm25_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.bm25 = Some(sc);
+            }
+        }
+        for (r, sc) in out.sparse_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = sparse_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.sparse = Some(sc);
+            }
+        }
+        for (r, sc) in out.colbert_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = colbert_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.colbert = Some(sc);
+            }
+        }
+    }
+
+    let mut dense_list: Vec<(String, f32)> = dense_map.into_iter().collect();
+    let mut bm25_list: Vec<(String, f32)> = bm25_map.into_iter().filter(|&(_, s)| s > 0.0).collect();
+    let mut sparse_list: Vec<(String, f32)> = sparse_map.into_iter().filter(|&(_, s)| s > 0.0).collect();
+    let mut colbert_list: Vec<(String, f32)> = colbert_map.into_iter().filter(|&(_, s)| s > 0.0).collect();
+
+    let m_bound = (top_k * 4).min(200).max(top_k);
+    let sort_desc = |list: &mut Vec<(String, f32)>| {
+        list.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        list.truncate(m_bound);
+    };
+    sort_desc(&mut dense_list);
+    sort_desc(&mut bm25_list);
+    sort_desc(&mut sparse_list);
+    sort_desc(&mut colbert_list);
+
+    let k_const = rrf_constant.max(1) as f32;
+    let mut total_scores: HashMap<String, f32> = HashMap::with_capacity(by_id.len());
+
+    if let Some(a) = alpha {
+        let normalize_minmax = |list: &[(String, f32)]| -> HashMap<String, f32> {
+            if list.is_empty() {
+                return HashMap::new();
+            }
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for &(_, s) in list {
+                lo = lo.min(s);
+                hi = hi.max(s);
+            }
+            let span = (hi - lo).max(1e-9);
+            list.iter()
+                .map(|(id, s)| (id.clone(), (s - lo) / span))
+                .collect()
+        };
+        let dn = normalize_minmax(&dense_list);
+        let bn = normalize_minmax(&bm25_list);
+        for id in by_id.keys() {
+            let ds = dn.get(id).copied().unwrap_or(0.0);
+            let bs = bn.get(id).copied().unwrap_or(0.0);
+            total_scores.insert(id.clone(), a * ds + (1.0 - a) * bs);
+        }
+    } else {
+        let mut apply_rrf_ranks = |list: Vec<(String, f32)>, weight: f32| {
+            if weight <= 0.0 || list.is_empty() {
+                return;
+            }
+            let all_non_pos = list.iter().all(|&(_, s)| s <= 0.0);
+            let mut rank = 0usize;
+            for (id, sc) in list {
+                if sc > 0.0 || all_non_pos {
+                    rank += 1;
+                    *total_scores.entry(id).or_insert(0.0) +=
+                        weight / (k_const + (rank as f32));
+                }
+            }
+        };
+        apply_rrf_ranks(dense_list, dense_weight);
+        apply_rrf_ranks(bm25_list, bm25_weight);
+        apply_rrf_ranks(sparse_list, sparse_weight);
+        apply_rrf_ranks(colbert_list, colbert_weight);
+    }
+
+    let mut ranked: Vec<(String, f32)> = total_scores.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.truncate(top_k);
+
+    let mut out = Vec::with_capacity(ranked.len());
+    for (id, fused_score) in ranked {
+        if let Some(mc) = by_id.remove(&id) {
+            let mut res = mc.doc;
+            res.score = fused_score;
+            res.dense_score = mc.dense;
+            res.bm25_score = mc.bm25;
+            res.sparse_score = mc.sparse;
+            res.colbert_score = mc.colbert;
+            out.push(res);
+        }
+    }
+    out
 }

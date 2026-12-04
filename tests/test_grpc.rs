@@ -305,6 +305,7 @@ async fn test_grpc_server_full_lifecycle() {
             use_ann: false,
             colbert_tokens: None,
             colbert_weight: 1.0,
+            ..Default::default()
         })
         .await
         .expect("Dense query failed")
@@ -330,6 +331,7 @@ async fn test_grpc_server_full_lifecycle() {
             use_ann: false,
             colbert_tokens: None,
             colbert_weight: 1.0,
+            ..Default::default()
         })
         .await
         .expect("Filtered query failed")
@@ -360,6 +362,7 @@ async fn test_grpc_server_full_lifecycle() {
             use_ann: false,
             colbert_tokens: None,
             colbert_weight: 1.0,
+            ..Default::default()
         })
         .await
         .expect("Hybrid query failed")
@@ -1003,6 +1006,7 @@ async fn test_grpc_malformed_inputs_and_concurrent_batch_query() {
             use_ann: false,
             colbert_tokens: None,
             colbert_weight: 1.0,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -1060,6 +1064,7 @@ async fn test_grpc_malformed_inputs_and_concurrent_batch_query() {
         use_ann: false,
         colbert_tokens: None,
         colbert_weight: 1.0,
+        ..Default::default()
     };
 
     let batch_res = client
@@ -1319,6 +1324,7 @@ async fn test_http_bridge_endpoints_keepalive_chunked_and_grpc_parity() {
             use_ann: false,
             colbert_tokens: None,
             colbert_weight: 1.0,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1779,6 +1785,7 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
                 use_ann: true,
                 colbert_tokens: None,
                 colbert_weight: 1.0,
+                ..Default::default()
             },
             Some("reader-key"),
         ))
@@ -2202,6 +2209,7 @@ async fn test_security_hardening_http_headers_rbac_dos_and_grpc_bounds() {
                 use_ann: false,
                 colbert_tokens: None,
                 colbert_weight: 1.0,
+                ..Default::default()
             },
             Some("reader-key"),
         ))

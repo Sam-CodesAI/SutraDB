@@ -793,7 +793,12 @@ class Collection:
             candidate = target_path.with_suffix(".sutra")
             if candidate.exists():
                 target_path = candidate
-        if not target_path.exists():
+        lsm_manifest = (
+            target_path.with_suffix(".lsm") / "MANIFEST.json"
+            if target_path.suffix == ".sutra"
+            else target_path / "MANIFEST.json"
+        )
+        if not target_path.exists() and not lsm_manifest.exists():
             raise FileNotFoundError(f"Cannot find database file at {target_path}")
 
         count = self._native.load(str(target_path))
@@ -801,6 +806,14 @@ class Collection:
         self.dimension = int(st["dimension"])
         self.metric = Metric(st["metric"])
         return count
+
+    def flush(self) -> bool:
+        """Flushes the active memtable into an immutable mmap-backed LSM segment."""
+        return bool(self._native.flush())
+
+    def set_memtable_max_docs(self, max_docs: int) -> None:
+        """Sets the memtable auto-flush threshold in documents."""
+        self._native.set_memtable_max_docs(int(max_docs))
 
     def stats(self) -> Dict[str, Any]:
         """Returns collection operational and memory statistics."""

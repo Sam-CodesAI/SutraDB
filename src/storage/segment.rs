@@ -104,6 +104,9 @@ pub struct SegmentQueryParams<'a> {
     pub rerank_k: Option<usize>,
     pub hybrid: bool,
     pub use_ann: bool,
+    pub idf_overrides: Option<&'a HashMap<String, f32>>,
+    pub avg_dl_override: Option<f32>,
+    pub return_raw_modalities: bool,
 }
 
 /// Per-segment query output supporting exact single-modality merge and global hybrid fusion.
@@ -1430,6 +1433,16 @@ impl SealedSegment {
                 .into_iter()
                 .map(|(idx, sc)| self.build_search_result(idx, sc, Some(sc), None, None, None))
                 .collect::<Result<Vec<_>, _>>()?;
+            if params.return_raw_modalities {
+                let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
+                return Ok(SegmentQueryOutput {
+                    direct_hits: hits,
+                    dense_candidates: cands,
+                    bm25_candidates: Vec::new(),
+                    sparse_candidates: Vec::new(),
+                    colbert_candidates: Vec::new(),
+                });
+            }
             return Ok(SegmentQueryOutput {
                 direct_hits: hits,
                 dense_candidates: Vec::new(),
@@ -1443,10 +1456,26 @@ impl SealedSegment {
             if (!params.hybrid || num_modalities < 2) && !has_vector && !has_colbert && !has_sparse {
                 let hits = self
                     .bm25
-                    .search_top_k(q_text, params.top_k, Some(&mask))
+                    .search_top_k_with_idf(
+                        q_text,
+                        params.top_k,
+                        Some(&mask),
+                        params.idf_overrides,
+                        params.avg_dl_override,
+                    )
                     .into_iter()
                     .map(|(idx, sc)| self.build_search_result(idx, sc, None, Some(sc), None, None))
                     .collect::<Result<Vec<_>, _>>()?;
+                if params.return_raw_modalities {
+                    let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
+                    return Ok(SegmentQueryOutput {
+                        direct_hits: hits,
+                        dense_candidates: Vec::new(),
+                        bm25_candidates: cands,
+                        sparse_candidates: Vec::new(),
+                        colbert_candidates: Vec::new(),
+                    });
+                }
                 return Ok(SegmentQueryOutput {
                     direct_hits: hits,
                     dense_candidates: Vec::new(),
@@ -1464,6 +1493,16 @@ impl SealedSegment {
                 .into_iter()
                 .map(|(id, sc)| self.build_search_result(id as usize, sc, None, None, Some(sc), None))
                 .collect::<Result<Vec<_>, _>>()?;
+            if params.return_raw_modalities {
+                let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
+                return Ok(SegmentQueryOutput {
+                    direct_hits: hits,
+                    dense_candidates: Vec::new(),
+                    bm25_candidates: Vec::new(),
+                    sparse_candidates: cands,
+                    colbert_candidates: Vec::new(),
+                });
+            }
             return Ok(SegmentQueryOutput {
                 direct_hits: hits,
                 dense_candidates: Vec::new(),
@@ -1480,6 +1519,16 @@ impl SealedSegment {
                 .into_iter()
                 .map(|(id, sc)| self.build_search_result(id as usize, sc, None, None, None, Some(sc)))
                 .collect::<Result<Vec<_>, _>>()?;
+            if params.return_raw_modalities {
+                let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
+                return Ok(SegmentQueryOutput {
+                    direct_hits: hits,
+                    dense_candidates: Vec::new(),
+                    bm25_candidates: Vec::new(),
+                    sparse_candidates: Vec::new(),
+                    colbert_candidates: cands,
+                });
+            }
             return Ok(SegmentQueryOutput {
                 direct_hits: hits,
                 dense_candidates: Vec::new(),
@@ -1512,7 +1561,13 @@ impl SealedSegment {
 
         let mut bm25_candidates = Vec::new();
         if let Some(q_text) = params.text.filter(|t| !t.trim().is_empty()) {
-            for (idx, sc) in self.bm25.search_top_k(q_text, cand_k, Some(&mask)) {
+            for (idx, sc) in self.bm25.search_top_k_with_idf(
+                q_text,
+                cand_k,
+                Some(&mask),
+                params.idf_overrides,
+                params.avg_dl_override,
+            ) {
                 let res = self.build_search_result(idx, sc, None, Some(sc), None, None)?;
                 bm25_candidates.push((res, sc));
             }

@@ -871,6 +871,29 @@ impl PyNativeCollection {
         .map_err(Into::into)
     }
 
+    fn flush(&self, py: Python) -> PyResult<bool> {
+        py.allow_threads(|| -> Result<bool, SutraError> {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| SutraError::Lock(e.to_string()))?;
+            Ok(guard.flush_memtable_to_segment()?.is_some())
+        })
+        .map_err(Into::into)
+    }
+
+    fn set_memtable_max_docs(&self, py: Python, max_docs: usize) -> PyResult<()> {
+        py.allow_threads(|| -> Result<(), SutraError> {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| SutraError::Lock(e.to_string()))?;
+            guard.set_memtable_max_docs(max_docs);
+            Ok(())
+        })
+        .map_err(Into::into)
+    }
+
     // --- Inspection & compatibility shim helpers for Python Collection ---
 
     fn vectors_numpy(&self, py: Python) -> PyResult<PyObject> {

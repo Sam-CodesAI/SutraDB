@@ -65,7 +65,7 @@ roaring = "0.12.0"
 regex = "1.13.2"
 tonic = "0.12"
 prost = "0.13"
-tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "signal", "time"] }
 clap = { version = "4.5", features = ["derive"] }
 
 [build-dependencies]

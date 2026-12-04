@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tonic::{Request, Response, Status};
 
-use crate::collection::{NativeCollection, NativeDocument};
+use crate::collection::{NativeCollection, NativeDocument, NativeSearchResult};
 use crate::distance::Metric;
 use crate::error::SutraError;
 use crate::grpc::auth::{AuthConfig, Role};
@@ -1030,6 +1030,33 @@ impl SutraService for SutraGrpcService {
         self.execute_query_unchecked(req).await
     }
 
+    async fn term_stats(
+        &self,
+        request: Request<TermStatsRequest>,
+    ) -> Result<Response<TermStatsResponse>, Status> {
+        let meta = request.metadata().clone();
+        let req = request.into_inner();
+        if let Err(st) = self
+            .auth
+            .authorize_grpc_metadata(&meta, Role::Read, Some(&req.collection_name))
+        {
+            self.metrics.record_error();
+            return Err(st);
+        }
+        let col_arc = self
+            .get_collection_arc(&req.collection_name)
+            .await
+            .map_err(|e| *e)
+            .inspect_err(|_| self.metrics.record_error())?;
+        let col = col_arc.read().await;
+        let (doc_count, total_length, term_dfs) = col.collect_bm25_term_stats(&req.query_text);
+        Ok(Response::new(TermStatsResponse {
+            doc_count,
+            total_length,
+            term_dfs,
+        }))
+    }
+
     async fn batch_query(
         &self,
         request: Request<BatchQueryRequest>,
@@ -1311,11 +1338,83 @@ impl SutraGrpcService {
         let c_w = if req.colbert_weight > 0.0 { req.colbert_weight } else { 1.0 };
         let hybrid = req.hybrid;
         let use_ann = req.use_ann;
+        let return_raw = req.return_raw_modalities;
+        let idf_overrides = if req.idf_overrides.is_empty() {
+            None
+        } else {
+            Some(req.idf_overrides)
+        };
+        let avg_dl_override = req.avg_doc_length;
+
+        let to_proto = |r: NativeSearchResult| SearchResult {
+            id: r.id,
+            score: r.score,
+            text: if r.text.is_empty() { None } else { Some(r.text) },
+            metadata_json: serde_json::to_string(&r.metadata).ok(),
+            dense_score: r.dense_score,
+            bm25_score: r.bm25_score,
+            sparse_score: r.sparse_score,
+            colbert_score: r.colbert_score,
+            namespace: r.namespace,
+        };
 
         let col = col_arc.read_owned().await;
         let mode = classify_query_mode(&col, has_vec, has_txt, has_sp, has_cb, hybrid, use_ann);
+        if return_raw {
+            let raw = tokio::task::spawn_blocking(move || {
+                col.query_raw_modalities_with_idf(
+                    vector_owned.as_deref(),
+                    text_owned.as_deref(),
+                    sparse_vec.as_ref(),
+                    colbert_tokens.as_deref(),
+                    namespace_owned.as_deref(),
+                    filter_val.as_ref(),
+                    top_k,
+                    hybrid,
+                    use_ann,
+                    None,
+                    idf_overrides.as_ref(),
+                    avg_dl_override,
+                )
+            })
+            .await
+            .map_err(|e| Status::internal(format!("query task panicked: {}", e)))
+            .inspect_err(|_| self.metrics.record_error())?
+            .map_err(sutra_err_to_status)
+            .inspect_err(|_| self.metrics.record_error())?;
+
+            let elapsed = start.elapsed();
+            self.metrics
+                .record_query(&col_name, mode, elapsed.as_secs_f64());
+
+            return Ok(Response::new(QueryResponse {
+                results: raw.direct_hits.into_iter().map(to_proto).collect(),
+                latency_micros: elapsed.as_micros() as u64,
+                dense_candidates: raw
+                    .dense_candidates
+                    .into_iter()
+                    .map(|(r, _)| to_proto(r))
+                    .collect(),
+                bm25_candidates: raw
+                    .bm25_candidates
+                    .into_iter()
+                    .map(|(r, _)| to_proto(r))
+                    .collect(),
+                sparse_candidates: raw
+                    .sparse_candidates
+                    .into_iter()
+                    .map(|(r, _)| to_proto(r))
+                    .collect(),
+                colbert_candidates: raw
+                    .colbert_candidates
+                    .into_iter()
+                    .map(|(r, _)| to_proto(r))
+                    .collect(),
+            }));
+        }
+
         let search_results = tokio::task::spawn_blocking(move || {
-            col.query(
+            col.query_with_rerank_and_idf(
                 vector_owned.as_deref(),
                 text_owned.as_deref(),
                 sparse_vec.as_ref(),
@@ -1331,6 +1430,9 @@ impl SutraGrpcService {
                 s_w,
                 c_w,
                 use_ann,
+                None,
+                idf_overrides.as_ref(),
+                avg_dl_override,
             )
         })
         .await
@@ -1339,20 +1441,7 @@ impl SutraGrpcService {
         .map_err(sutra_err_to_status)
         .inspect_err(|_| self.metrics.record_error())?;
 
-        let results = search_results
-            .into_iter()
-            .map(|r| SearchResult {
-                id: r.id,
-                score: r.score,
-                text: if r.text.is_empty() { None } else { Some(r.text) },
-                metadata_json: serde_json::to_string(&r.metadata).ok(),
-                dense_score: r.dense_score,
-                bm25_score: r.bm25_score,
-                sparse_score: r.sparse_score,
-                colbert_score: r.colbert_score,
-                namespace: r.namespace,
-            })
-            .collect();
+        let results = search_results.into_iter().map(to_proto).collect();
 
         let elapsed = start.elapsed();
         self.metrics
@@ -1361,6 +1450,10 @@ impl SutraGrpcService {
         Ok(Response::new(QueryResponse {
             results,
             latency_micros: elapsed.as_micros() as u64,
+            dense_candidates: Vec::new(),
+            bm25_candidates: Vec::new(),
+            sparse_candidates: Vec::new(),
+            colbert_candidates: Vec::new(),
         }))
     }
 }

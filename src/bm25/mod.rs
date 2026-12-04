@@ -300,6 +300,37 @@ impl BM25Index {
         }
     }
 
+    /// Computes global Robertson-Spärck Jones IDF from cluster-wide `total_docs` and term `df`s.
+    pub fn compute_global_idf(
+        total_docs: u64,
+        term_dfs: &HashMap<String, u64>,
+    ) -> HashMap<String, f32> {
+        let n = total_docs as f32;
+        term_dfs
+            .iter()
+            .map(|(term, &df)| {
+                let n_q = df as f32;
+                let idf = if total_docs == 0 || df == 0 {
+                    0.0
+                } else {
+                    (1.0 + (n - n_q + 0.5) / (n_q + 0.5)).ln().max(0.0)
+                };
+                (term.clone(), idf)
+            })
+            .collect()
+    }
+
+    /// Extracts `(active_doc_count, total_length, query_term_dfs)` for Phase-1 distributed BM25.
+    pub fn collect_term_stats(&self, query: &str) -> (u64, u64, HashMap<String, u64>) {
+        let terms = self.analyzer.analyze(query);
+        let mut dfs = HashMap::with_capacity(terms.len());
+        for term in terms {
+            let df = *self.doc_frequencies.get(&term).unwrap_or(&0) as u64;
+            dfs.entry(term).or_insert(df);
+        }
+        (self.doc_count as u64, self.total_length, dfs)
+    }
+
     /// Computes Robertson-Spärck Jones IDF inline in O(1) without RwLock acquisition.
     #[inline]
     pub fn get_idf(&self, term: &str) -> f32 {
@@ -312,8 +343,14 @@ impl BM25Index {
         }
     }
 
-    /// Internal fast sparse accumulator using pre-sized FxHash + single-term no-hash fast path.
-    fn accumulate_sparse_scores(&self, query: &str, mask: Option<&[bool]>) -> Vec<(u32, f32)> {
+    /// Internal fast sparse accumulator using pre-sized FxHash + optional global IDF/avgdl overrides.
+    fn accumulate_sparse_scores_with_idf(
+        &self,
+        query: &str,
+        mask: Option<&[bool]>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Vec<(u32, f32)> {
         let slot_count = self.doc_lengths.len();
         if self.doc_count == 0 || slot_count == 0 {
             return Vec::new();
@@ -324,7 +361,7 @@ impl BM25Index {
             return Vec::new();
         }
 
-        let avg_dl = self.avg_doc_length().max(1.0);
+        let avg_dl = avg_dl_override.unwrap_or_else(|| self.avg_doc_length()).max(1.0);
         let mut seen_terms: HashSet<&str, FxBuildHasher> =
             HashSet::with_capacity_and_hasher(query_terms.len(), FxBuildHasher);
         type TermPostings<'a> = (f32, &'a [(u32, u32, u32)]);
@@ -335,7 +372,10 @@ impl BM25Index {
             if !seen_terms.insert(term.as_str()) {
                 continue;
             }
-            let idf = self.get_idf(term);
+            let idf = match idf_overrides {
+                Some(map) => *map.get(term).unwrap_or(&0.0),
+                None => self.get_idf(term),
+            };
             if idf <= 0.0 {
                 continue;
             }
@@ -408,6 +448,10 @@ impl BM25Index {
         scores.into_iter().collect()
     }
 
+    fn accumulate_sparse_scores(&self, query: &str, mask: Option<&[bool]>) -> Vec<(u32, f32)> {
+        self.accumulate_sparse_scores_with_idf(query, mask, None, None)
+    }
+
     /// Accumulates BM25 scores strictly over matching postings (`O(|postings|)` RAM and time),
     /// returning `(doc_idx, score)` pairs without allocating an O(N) vector across the corpus.
     pub fn score_query_sparse(&self, query: &str, mask: Option<&[bool]>) -> HashMap<u32, f32> {
@@ -421,10 +465,23 @@ impl BM25Index {
 
     /// Evaluates sparse BM25 scores and returns top-K `(doc_idx, score)` sorted descending.
     pub fn search_top_k(&self, query: &str, top_k: usize, mask: Option<&[bool]>) -> Vec<(usize, f32)> {
+        self.search_top_k_with_idf(query, top_k, mask, None, None)
+    }
+
+    /// Evaluates sparse BM25 scores with optional cluster-wide global IDF and avg_doc_length overrides.
+    pub fn search_top_k_with_idf(
+        &self,
+        query: &str,
+        top_k: usize,
+        mask: Option<&[bool]>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Vec<(usize, f32)> {
         if top_k == 0 {
             return Vec::new();
         }
-        let pairs = self.accumulate_sparse_scores(query, mask);
+        let pairs =
+            self.accumulate_sparse_scores_with_idf(query, mask, idf_overrides, avg_dl_override);
         let mut hits: Vec<(usize, f32)> = pairs
             .into_iter()
             .filter(|&(_, sc)| sc > 0.0)
@@ -448,9 +505,22 @@ impl BM25Index {
 
     /// Dense compatibility projection for inspection callers expecting a vector aligned to `doc_lengths.len()`.
     pub fn score_query(&self, query: &str, mask: Option<&[bool]>) -> Vec<f32> {
+        self.score_query_with_idf(query, mask, None, None)
+    }
+
+    /// Dense projection with optional global IDF and avg_doc_length overrides.
+    pub fn score_query_with_idf(
+        &self,
+        query: &str,
+        mask: Option<&[bool]>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Vec<f32> {
         let slot_count = self.doc_lengths.len();
         let mut scores = vec![0.0f32; slot_count];
-        for (doc_idx, sc) in self.accumulate_sparse_scores(query, mask) {
+        for (doc_idx, sc) in
+            self.accumulate_sparse_scores_with_idf(query, mask, idf_overrides, avg_dl_override)
+        {
             if (doc_idx as usize) < slot_count {
                 scores[doc_idx as usize] = sc;
             }

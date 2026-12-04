@@ -1,5 +1,9 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::collection::{NativeCollection, NativeDocument};
@@ -73,21 +77,47 @@ pub struct AppendEntriesReply {
     pub match_index: u64,
 }
 
-/// The core Raft state machine handling terms, elections, logs, and commits.
+/// Compacted snapshot state of a single collection stored inside durable Raft metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RaftSnapshotCollection {
+    pub name: String,
+    pub dimension: usize,
+    pub metric: String,
+    pub documents: Vec<NativeDocument>,
+    pub vectors: Vec<Vec<f32>>,
+}
+
+/// On-disk atomic state of a persistent `RaftNode` (`raft_state.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedRaftState {
+    pub current_term: u64,
+    pub voted_for: Option<String>,
+    pub commit_index: u64,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub snapshot_collections: Vec<RaftSnapshotCollection>,
+    pub log: Vec<LogEntry>,
+}
+
+/// The core Raft state machine handling terms, elections, logs, snapshots, and commits.
 pub struct RaftNode {
     pub node_id: String,
     pub peers: Vec<String>,
-    
+    pub data_dir: Option<PathBuf>,
+
     // Persistent state
     pub current_term: u64,
     pub voted_for: Option<String>,
     pub log: Vec<LogEntry>,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
 
     // Volatile state
     pub commit_index: u64,
     pub last_applied: u64,
     pub role: RaftRole,
     pub leader_id: Option<String>,
+    pub last_heartbeat: Instant,
 
     // Leader-specific volatile state
     pub next_index: HashMap<String, u64>,
@@ -102,17 +132,160 @@ impl RaftNode {
         Self {
             node_id: node_id.to_string(),
             peers,
+            data_dir: None,
             current_term: 0,
             voted_for: None,
             log: Vec::new(),
+            snapshot_index: 0,
+            snapshot_term: 0,
             commit_index: 0,
             last_applied: 0,
             role: RaftRole::Follower,
             leader_id: None,
+            last_heartbeat: Instant::now(),
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             collections: HashMap::new(),
         }
+    }
+
+    /// Opens a durable `RaftNode` backed by `<data_dir>/raft_state.json` (atomic temp + `sync_data`
+    /// + rename), restoring persisted term, vote, snapshot, log, and committed state machine collections.
+    pub fn open_persistent<P: AsRef<Path>>(
+        node_id: &str,
+        peers: Vec<String>,
+        data_dir: P,
+    ) -> Result<Self, SutraError> {
+        let dir = data_dir.as_ref().to_path_buf();
+        if !dir.exists() {
+            std::fs::create_dir_all(&dir)?;
+        }
+        let state_path = dir.join("raft_state.json");
+        let mut node = Self::new(node_id, peers);
+        node.data_dir = Some(dir);
+
+        if state_path.is_file() {
+            let bytes = std::fs::read(&state_path)?;
+            let state: PersistedRaftState = serde_json::from_slice(&bytes)
+                .map_err(|e| SutraError::Serialization(format!("Corrupt raft_state.json: {}", e)))?;
+            node.current_term = state.current_term;
+            node.voted_for = state.voted_for;
+            node.snapshot_index = state.snapshot_index;
+            node.snapshot_term = state.snapshot_term;
+            node.log = state.log;
+            node.commit_index = state.commit_index.min(node.last_log_index());
+
+            for snap in state.snapshot_collections {
+                let metric = snap.metric.parse::<Metric>().unwrap_or(Metric::Cosine);
+                let mut col = NativeCollection::new(snap.name.clone(), snap.dimension, metric, None, false)?;
+                if !snap.documents.is_empty() {
+                    col.insert(snap.documents, snap.vectors)?;
+                }
+                node.collections.insert(snap.name, col);
+            }
+            node.last_applied = node.snapshot_index;
+            node.apply_committed();
+        } else {
+            node.persist_state()?;
+        }
+
+        Ok(node)
+    }
+
+    fn export_snapshot_collections(&self) -> Vec<RaftSnapshotCollection> {
+        let mut names: Vec<&String> = self.collections.keys().collect();
+        names.sort();
+        let mut snaps = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(col) = self.collections.get(name) {
+                let mut documents = Vec::with_capacity(col.count());
+                let mut vectors = Vec::with_capacity(col.count());
+                for idx in 0..col.documents.len() {
+                    if idx < col.tombstones.len() && col.tombstones[idx] {
+                        continue;
+                    }
+                    if let (Some(doc), Some(vec)) = (col.documents.get(idx), col.get_vector(idx)) {
+                        documents.push(doc.into_owned());
+                        vectors.push(vec.to_vec());
+                    }
+                }
+                snaps.push(RaftSnapshotCollection {
+                    name: col.name.clone(),
+                    dimension: col.dimension,
+                    metric: col.metric.as_str().to_string(),
+                    documents,
+                    vectors,
+                });
+            }
+        }
+        snaps
+    }
+
+    /// Atomically persists current term, vote, log, and compacted snapshot state to `raft_state.json`.
+    pub fn persist_state(&self) -> Result<(), SutraError> {
+        let Some(ref dir) = self.data_dir else {
+            return Ok(());
+        };
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let persisted = PersistedRaftState {
+            current_term: self.current_term,
+            voted_for: self.voted_for.clone(),
+            commit_index: self.commit_index,
+            snapshot_index: self.snapshot_index,
+            snapshot_term: self.snapshot_term,
+            snapshot_collections: if self.snapshot_index > 0 {
+                self.export_snapshot_collections()
+            } else {
+                Vec::new()
+            },
+            log: self.log.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| SutraError::Serialization(e.to_string()))?;
+        let tmp_path = dir.join("raft_state.tmp");
+        let final_path = dir.join("raft_state.json");
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.flush()?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn entry_at(&self, index: u64) -> Option<&LogEntry> {
+        index
+            .checked_sub(self.snapshot_index + 1)
+            .and_then(|off| self.log.get(off as usize))
+    }
+
+    #[inline]
+    fn term_at(&self, index: u64) -> u64 {
+        if index == 0 {
+            0
+        } else if index == self.snapshot_index {
+            self.snapshot_term
+        } else {
+            self.entry_at(index).map(|e| e.term).unwrap_or(0)
+        }
+    }
+
+    /// Compacts committed log entries up to `through_index` into a durable snapshot and truncates `log`.
+    pub fn compact_snapshot(&mut self, through_index: u64) -> Result<(), SutraError> {
+        let target = through_index.min(self.last_applied);
+        if target <= self.snapshot_index {
+            return Ok(());
+        }
+        let target_term = self.term_at(target);
+        let retain_start = (target - self.snapshot_index) as usize;
+        self.log.drain(0..retain_start.min(self.log.len()));
+        self.snapshot_index = target;
+        self.snapshot_term = target_term;
+        self.persist_state()
     }
 
     /// Quorum size: floor(N / 2) + 1
@@ -121,11 +294,11 @@ impl RaftNode {
     }
 
     pub fn last_log_index(&self) -> u64 {
-        self.log.last().map(|e| e.index).unwrap_or(0)
+        self.log.last().map(|e| e.index).unwrap_or(self.snapshot_index)
     }
 
     pub fn last_log_term(&self) -> u64 {
-        self.log.last().map(|e| e.term).unwrap_or(0)
+        self.log.last().map(|e| e.term).unwrap_or(self.snapshot_term)
     }
 
     /// Transitions to Candidate and initiates an election term.
@@ -134,6 +307,8 @@ impl RaftNode {
         self.role = RaftRole::Candidate;
         self.voted_for = Some(self.node_id.clone());
         self.leader_id = None;
+        self.last_heartbeat = Instant::now();
+        let _ = self.persist_state();
 
         RequestVoteArgs {
             term: self.current_term,
@@ -147,6 +322,7 @@ impl RaftNode {
     pub fn become_leader(&mut self) {
         self.role = RaftRole::Leader;
         self.leader_id = Some(self.node_id.clone());
+        self.last_heartbeat = Instant::now();
         let last_idx = self.last_log_index();
         for peer in &self.peers {
             self.next_index.insert(peer.clone(), last_idx + 1);
@@ -160,6 +336,8 @@ impl RaftNode {
         self.role = RaftRole::Follower;
         self.voted_for = None;
         self.leader_id = leader_id;
+        self.last_heartbeat = Instant::now();
+        let _ = self.persist_state();
     }
 
     /// Handles incoming RequestVote RPC.
@@ -193,6 +371,8 @@ impl RaftNode {
 
         if can_vote && log_ok {
             self.voted_for = Some(args.candidate_id.clone());
+            self.last_heartbeat = Instant::now();
+            let _ = self.persist_state();
             RequestVoteReply {
                 term: self.current_term,
                 vote_granted: true,
@@ -217,6 +397,7 @@ impl RaftNode {
         }
 
         // 2. Update term and recognize leader
+        self.last_heartbeat = Instant::now();
         if args.term > self.current_term {
             // Higher term: step down and reset vote
             self.become_follower(args.term, Some(args.leader_id.clone()));
@@ -232,15 +413,16 @@ impl RaftNode {
 
         // 3. Log matching property: reply false if log doesn't contain an entry at prev_log_index matching prev_log_term
         if args.prev_log_index > 0 {
-            if self.log.len() < args.prev_log_index as usize {
+            if args.prev_log_index < self.snapshot_index
+                || args.prev_log_index > self.last_log_index()
+            {
                 return AppendEntriesReply {
                     term: self.current_term,
                     success: false,
                     match_index: self.last_log_index(),
                 };
             }
-            let entry = &self.log[(args.prev_log_index - 1) as usize];
-            if entry.term != args.prev_log_term {
+            if self.term_at(args.prev_log_index) != args.prev_log_term {
                 return AppendEntriesReply {
                     term: self.current_term,
                     success: false,
@@ -250,15 +432,21 @@ impl RaftNode {
         }
 
         // 4. Overwrite conflicting entries and append new entries
+        let mut mutated = false;
         for entry in &args.entries {
-            let idx = entry.index as usize;
-            if idx <= self.log.len() {
-                if self.log[idx - 1].term != entry.term {
-                    self.log.truncate(idx - 1);
+            if entry.index <= self.snapshot_index {
+                continue;
+            }
+            if let Some(existing) = self.entry_at(entry.index) {
+                if existing.term != entry.term {
+                    let keep_len = (entry.index - 1 - self.snapshot_index) as usize;
+                    self.log.truncate(keep_len);
                     self.log.push(entry.clone());
+                    mutated = true;
                 }
             } else {
                 self.log.push(entry.clone());
+                mutated = true;
             }
         }
 
@@ -266,6 +454,10 @@ impl RaftNode {
         if args.leader_commit > self.commit_index {
             self.commit_index = args.leader_commit.min(self.last_log_index());
             self.apply_committed();
+            mutated = true;
+        }
+        if mutated {
+            let _ = self.persist_state();
         }
 
         AppendEntriesReply {
@@ -294,16 +486,13 @@ impl RaftNode {
 
         let mut peer_msgs = Vec::new();
         for peer in &self.peers {
-            let next_idx = *self.next_index.get(peer).unwrap_or(&1);
+            let next_idx = (*self.next_index.get(peer).unwrap_or(&1)).max(self.snapshot_index + 1);
             let prev_idx = next_idx - 1;
-            let prev_term = if prev_idx > 0 && prev_idx <= self.log.len() as u64 {
-                self.log[(prev_idx - 1) as usize].term
-            } else {
-                0
-            };
+            let prev_term = self.term_at(prev_idx);
 
-            let entries = if next_idx <= self.log.len() as u64 {
-                self.log[(next_idx - 1) as usize..].to_vec()
+            let entries = if next_idx <= self.last_log_index() {
+                let start = (next_idx - 1 - self.snapshot_index) as usize;
+                self.log[start..].to_vec()
             } else {
                 Vec::new()
             };
@@ -323,6 +512,7 @@ impl RaftNode {
             self.commit_index = new_index;
             self.apply_committed();
         }
+        self.persist_state()?;
 
         Ok((new_index, peer_msgs))
     }
@@ -349,17 +539,18 @@ impl RaftNode {
 
             let quorum_match = matches[matches.len() - self.quorum_size()];
             if quorum_match > self.commit_index {
-                let entry_term = self.log[(quorum_match - 1) as usize].term;
+                let entry_term = self.term_at(quorum_match);
                 if entry_term == self.current_term {
                     self.commit_index = quorum_match;
                     self.apply_committed();
+                    let _ = self.persist_state();
                     return true;
                 }
             }
         } else {
             // Decrement next_index and retry
             let next = self.next_index.entry(peer.to_string()).or_insert(1);
-            if *next > 1 {
+            if *next > self.snapshot_index + 1 {
                 *next -= 1;
             }
         }
@@ -372,9 +563,11 @@ impl RaftNode {
         let mut applied_count = 0;
         while self.last_applied < self.commit_index {
             self.last_applied += 1;
-            let cmd = self.log[(self.last_applied - 1) as usize].command.clone();
-            self.apply_command(&cmd);
-            applied_count += 1;
+            if let Some(entry) = self.entry_at(self.last_applied) {
+                let cmd = entry.command.clone();
+                self.apply_command(&cmd);
+                applied_count += 1;
+            }
         }
         applied_count
     }
@@ -500,6 +693,51 @@ impl MemoryRaftCluster {
 
         Ok(index)
     }
+}
+
+/// Spawns an asynchronous Tokio background driver for leader heartbeats and follower election timeouts.
+pub fn spawn_raft_loop<F, Fut>(
+    node: Arc<tokio::sync::Mutex<RaftNode>>,
+    heartbeat_interval: Duration,
+    election_timeout: Duration,
+    mut rpc_tick: F,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut(Arc<tokio::sync::Mutex<RaftNode>>, RaftRole) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(heartbeat_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let action_role = {
+                        let guard = node.lock().await;
+                        match guard.role {
+                            RaftRole::Leader => Some(RaftRole::Leader),
+                            role @ (RaftRole::Follower | RaftRole::Candidate) => {
+                                if guard.last_heartbeat.elapsed() >= election_timeout {
+                                    Some(role)
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if let Some(role) = action_role {
+                        rpc_tick(Arc::clone(&node), role).await;
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
