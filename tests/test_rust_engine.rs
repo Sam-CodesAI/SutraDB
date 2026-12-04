@@ -3505,3 +3505,398 @@ fn test_legacy_sutra_without_v2_sidecar_and_v1_sidecar_compat() {
     assert!(!v1_loader.documents.is_lazy());
     assert!(v1_loader.vectors.has_mmap_backing());
 }
+
+// ============================================================================
+// Phase 6A Multi-Segment LSM Storage Engine Tests
+// ============================================================================
+
+#[test]
+fn test_lsm_multi_segment_flush_cross_segment_queries_and_upsert_delete_no_ghosts() {
+    use _sutradb::index::hnsw::HNSWConfig;
+    use _sutradb::storage::{lsm_dir_for_storage, manifest_path_for, CollectionManifest};
+
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("lsm_multi.sutra");
+    let dim = 16;
+
+    let mut col = NativeCollection::new(
+        "lsm_multi".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        true,
+    )
+    .unwrap();
+    col.set_memtable_max_docs(500);
+    col.build_hnsw(Some(HNSWConfig {
+        m: 8,
+        m0: 16,
+        ef_construction: 32,
+        ef_search: 32,
+        ..HNSWConfig::default()
+    }))
+    .unwrap();
+
+    // Insert 1,550 docs -> 3 flushed immutable sealed segments (500 each) + 50 live memtable docs
+    let total = 1550;
+    let mut docs = Vec::with_capacity(total);
+    let mut vecs = Vec::with_capacity(total);
+    for i in 0..total {
+        let mut v = vec![0.05f32; dim];
+        v[i % dim] = 1.0;
+        let bucket = i % 100; // 1% selectivity per bucket across all 4 tiers (3 sealed + memtable)
+        docs.push(NativeDocument {
+            id: format!("lsm_{:04}", i),
+            namespace: None,
+            text: format!("segment doc {} rare_marker_{}", i, bucket),
+            metadata: json!({
+                "bucket": bucket,
+                "seg_hint": i / 500,
+                "generation": 1
+            }),
+            sparse_vector: None,
+            colbert_tokens: None,
+        });
+        vecs.push(v);
+    }
+
+    let after_ins = col.insert(docs, vecs.clone()).unwrap();
+    assert_eq!(after_ins, 1550);
+    assert_eq!(col.sealed_segment_count(), 3);
+    assert_eq!(col.count(), 1550);
+
+    // 1. Cross-segment unfiltered HNSW query
+    let mut qv = vec![0.05f32; dim];
+    qv[7] = 1.0;
+    let hnsw_hits = col
+        .query(
+            Some(&qv),
+            None,
+            None,
+            None,
+            None,
+            None,
+            10,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(hnsw_hits.len(), 10);
+
+    // 2. Cross-segment 1%-filtered Roaring query hits sealed segments + memtable cleanly
+    let filtered = col
+        .query(
+            Some(&qv),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 7})),
+            32,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(filtered.len(), 16); // indices 7, 107, ..., 1507 (last one is in memtable!)
+    assert!(filtered.iter().any(|r| r.id == "lsm_1507"));
+    assert!(filtered.iter().any(|r| r.id == "lsm_0007"));
+
+    // 3. Cross-segment hybrid RRF query (vector + BM25 + filter)
+    let hybrid_hits = col
+        .query(
+            Some(&qv),
+            Some("rare_marker_7"),
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 7})),
+            10,
+            true,
+            None,
+            60,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(hybrid_hits.len(), 10);
+
+    // 4. Delete across sealed Segment 1 and Segment 2 + Upsert in Segment 1 -> 0 ghost results
+    assert_eq!(
+        col.delete(&["lsm_0007".into(), "lsm_0507".into(), "lsm_1507".into()])
+            .unwrap(),
+        3
+    );
+    let mut up_vec = vec![0.05f32; dim];
+    up_vec[7] = 1.0;
+    col.upsert(
+        vec![NativeDocument {
+            id: "lsm_0107".into(),
+            namespace: None,
+            text: "updated version in memtable rare_marker_7".into(),
+            metadata: json!({"bucket": 7, "generation": 2}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        }],
+        vec![up_vec],
+    )
+    .unwrap();
+
+    let after_mut = col
+        .query(
+            Some(&qv),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 7})),
+            32,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    let ids: Vec<&str> = after_mut.iter().map(|r| r.id.as_str()).collect();
+    assert!(!ids.contains(&"lsm_0007"));
+    assert!(!ids.contains(&"lsm_0507"));
+    assert!(!ids.contains(&"lsm_1507"));
+    let u = after_mut.iter().find(|r| r.id == "lsm_0107").unwrap();
+    assert_eq!(u.metadata["generation"], 2);
+    assert_eq!(after_mut.iter().filter(|r| r.id == "lsm_0107").count(), 1);
+
+    let lsm_dir = lsm_dir_for_storage(&col_path);
+    let manifest = CollectionManifest::load(manifest_path_for(&lsm_dir)).unwrap().unwrap();
+    assert_eq!(manifest.format_version, 6);
+    assert_eq!(manifest.segments.len(), 3);
+}
+
+#[test]
+fn test_lsm_non_blocking_background_compaction_reclaims_tombstones_cleanly() {
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("lsm_compact.sutra");
+    let dim = 8;
+
+    let col_arc = std::sync::Arc::new(std::sync::RwLock::new({
+        let mut c = NativeCollection::new(
+            "lsm_compact".into(),
+            dim,
+            Metric::Cosine,
+            Some(col_path.clone()),
+            true,
+        )
+        .unwrap();
+        c.set_memtable_max_docs(200);
+        c
+    }));
+
+    // Insert 400 docs -> 2 sealed segments of 200 docs each
+    {
+        let mut guard = col_arc.write().unwrap();
+        let docs: Vec<NativeDocument> = (0..400)
+            .map(|i| NativeDocument {
+                id: format!("c_{:04}", i),
+                namespace: None,
+                text: format!("compactable doc {}", i),
+                metadata: json!({"keep": i >= 120}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..400)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[i % dim] = 1.0;
+                v
+            })
+            .collect();
+        guard.insert(docs, vecs).unwrap();
+        assert_eq!(guard.sealed_segment_count(), 2);
+
+        // Delete 100 docs from Segment 1 (50% tombstone ratio >= 0.20)
+        let del_ids: Vec<String> = (0..100).map(|i| format!("c_{:04}", i)).collect();
+        assert_eq!(guard.delete(&del_ids).unwrap(), 100);
+        assert_eq!(guard.count(), 300);
+    }
+
+    // Spawn non-blocking background compaction and concurrently query + write to memtable
+    let handle = NativeCollection::spawn_background_compaction(std::sync::Arc::clone(&col_arc), Some(0.20));
+
+    // Concurrent read must succeed without blocking during heavy segment compaction
+    {
+        let rguard = col_arc.read().unwrap();
+        let hits = rguard
+            .query(
+                Some(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                5,
+                false,
+                None,
+                60,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 5);
+    }
+
+    let compacted_segs = handle.join().unwrap().unwrap();
+    assert_eq!(compacted_segs, 1);
+
+    {
+        let guard = col_arc.read().unwrap();
+        assert_eq!(guard.count(), 300);
+        // Tombstones reclaimed cleanly on compacted segment
+        assert_eq!(guard.stats()["tombstones"].as_u64().unwrap(), 0);
+        assert!(guard.get_document_by_id("c_0050").is_none());
+        assert!(guard.get_document_by_id("c_0150").is_some());
+    }
+
+    // Superseded seg_000001 directory was removed after MANIFEST.json swap
+    let segs_dir = _sutradb::storage::segments_dir_for(&_sutradb::storage::lsm_dir_for_storage(&col_path));
+    assert!(!segs_dir.join("seg_000001").exists());
+}
+
+#[test]
+fn test_lsm_legacy_v56_auto_migration_and_wal_lsn_crash_recovery() {
+    use _sutradb::storage::{lsm_dir_for_storage, manifest_path_for, CollectionManifest};
+
+    let tmp = tempdir().unwrap();
+    let legacy_path = tmp.path().join("legacy_auto.sutra");
+    let dim = 4;
+
+    // 1. Create a legacy v5.6 single-file .sutra + .sutra.idx snapshot
+    {
+        let mut legacy = NativeCollection::new(
+            "legacy_auto".into(),
+            dim,
+            Metric::Cosine,
+            Some(legacy_path.clone()),
+            false,
+        )
+        .unwrap();
+        let docs: Vec<NativeDocument> = (0..10)
+            .map(|i| NativeDocument {
+                id: format!("leg_{}", i),
+                namespace: None,
+                text: format!("legacy entry {}", i),
+                metadata: json!({"origin": "v5.6"}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs = vec![vec![1.0, 0.0, 0.0, 0.0]; 10];
+        legacy.insert(docs, vecs).unwrap();
+        legacy.build_hnsw(None).unwrap();
+        legacy.save::<PathBuf>(None).unwrap();
+    }
+
+    // 2. Open and auto-import into Segment 0 (seg_000000) without copying/rebuilding
+    let lsm_dir = lsm_dir_for_storage(&legacy_path);
+    assert!(!manifest_path_for(&lsm_dir).exists());
+
+    {
+        let mut col = NativeCollection::new(
+            "legacy_auto".into(),
+            dim,
+            Metric::Cosine,
+            Some(legacy_path.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(col.load::<PathBuf>(None).unwrap(), 10);
+        let imported_meta = col.migrate_legacy_snapshot_to_segment().unwrap().unwrap();
+        assert_eq!(imported_meta.segment_id, 0);
+        assert_eq!(imported_meta.doc_count, 10);
+        assert_eq!(col.sealed_segment_count(), 1);
+
+        // Now flush a new memtable batch to seg_000001 + leave un-flushed LSN entries in WAL (crash sim!)
+        col.set_memtable_max_docs(5);
+        for batch in 0..2 {
+            let docs: Vec<NativeDocument> = (0..5)
+                .map(|j| NativeDocument {
+                    id: format!("new_{}_{}", batch, j),
+                    namespace: None,
+                    text: format!("new entry {} {}", batch, j),
+                    metadata: json!({"batch": batch}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                })
+                .collect();
+            let vecs = vec![vec![0.0, 1.0, 0.0, 0.0]; 5];
+            col.insert(docs, vecs).unwrap();
+        }
+        // Memtable auto-flushed twice (batches 0 and 1); now insert 2 un-flushed docs + 1 delete in WAL only
+        col.insert(
+            vec![
+                NativeDocument {
+                    id: "crash_u1".into(),
+                    namespace: None,
+                    text: "unflushed crash survivors".into(),
+                    metadata: json!({"wal": true}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "crash_u2".into(),
+                    namespace: None,
+                    text: "unflushed second".into(),
+                    metadata: json!({"wal": true}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![vec![0.0, 0.0, 1.0, 0.0], vec![0.0, 0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        col.delete(&["leg_0".into()]).unwrap();
+    }
+
+    // 3. Simulate cold restart after crash: load() restores sealed segments from MANIFEST.json
+    // and replays ONLY WAL entries with lsn > manifest.flushed_lsn!
+    {
+        let mut recovered = NativeCollection::new(
+            "legacy_auto".into(),
+            dim,
+            Metric::Cosine,
+            Some(legacy_path),
+            true,
+        )
+        .unwrap();
+        assert_eq!(recovered.load::<PathBuf>(None).unwrap(), 21); // 10 (seg_0) - 1 (leg_0 deleted) + 10 (seg_1, seg_2) + 2 (WAL)
+        assert_eq!(recovered.sealed_segment_count(), 3);
+        assert!(recovered.get_document_by_id("leg_0").is_none());
+        assert!(recovered.get_document_by_id("leg_9").is_some());
+        assert!(recovered.get_document_by_id("new_1_4").is_some());
+        assert!(recovered.get_document_by_id("crash_u1").is_some());
+        assert!(recovered.get_document_by_id("crash_u2").is_some());
+
+        let m = CollectionManifest::load(manifest_path_for(&lsm_dir)).unwrap().unwrap();
+        assert!(m.flushed_lsn >= 2);
+    }
+}

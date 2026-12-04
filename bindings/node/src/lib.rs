@@ -579,16 +579,10 @@ impl Collection {
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let Some(&idx) = guard.id_to_index.get(&doc_id) else {
+        let Some(doc) = guard.get_document_by_id(&doc_id) else {
             return Ok(None);
         };
-        if idx < guard.tombstones.len() && guard.tombstones[idx] {
-            return Ok(None);
-        }
-        let Some(doc) = guard.get_document(idx) else {
-            return Ok(None);
-        };
-        let vec = guard.get_vector(idx);
+        let vec = guard.get_vector_by_id(&doc_id);
         Ok(Some(native_doc_to_js(&doc, vec.as_deref())))
     }
 
@@ -599,16 +593,11 @@ impl Collection {
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let mut out = Vec::new();
-        for i in 0..guard.documents.len() {
-            if i < guard.tombstones.len() && guard.tombstones[i] {
-                continue;
-            }
-            let Some(doc) = guard.get_document(i) else {
-                continue;
-            };
+        let (_, active_docs) = guard.list_active_documents(0, usize::MAX);
+        let mut out = Vec::with_capacity(active_docs.len());
+        for doc in active_docs {
             let vec = if include_vecs {
-                guard.get_vector(i)
+                guard.get_vector_by_id(&doc.id)
             } else {
                 None
             };
@@ -983,7 +972,39 @@ impl SutraDB {
             None
         };
 
-        let loaded_col = if sutra_path.is_file() {
+        let lsm_dir = _sutradb::storage::lsm_dir_for_storage(&sutra_path);
+        let lsm_manifest_path = _sutradb::storage::manifest_path_for(&lsm_dir);
+
+        let loaded_col = if lsm_manifest_path.is_file() {
+            let lsm_m = _sutradb::storage::CollectionManifest::load(&lsm_manifest_path)
+                .map_err(sutra_err_to_napi)?
+                .ok_or_else(|| sutra_err_to_napi(SutraError::CollectionNotFound(name.clone())))?;
+            let dim = if lsm_m.dimension > 0 {
+                lsm_m.dimension
+            } else {
+                manifest.as_ref().map(|m| m.dimension).unwrap_or(1)
+            };
+            let metric_str = if !lsm_m.metric.is_empty() {
+                lsm_m.metric.as_str()
+            } else {
+                manifest.as_ref().map(|m| m.metric.as_str()).unwrap_or("cosine")
+            };
+            let metric = Metric::from_str(metric_str).map_err(sutra_err_to_napi)?;
+            let enable_wal = manifest
+                .as_ref()
+                .map(|m| m.enable_wal)
+                .unwrap_or_else(|| wal_path.is_file());
+            let mut col = NativeCollection::new(
+                name.clone(),
+                dim,
+                metric,
+                Some(sutra_path.clone()),
+                enable_wal,
+            )
+            .map_err(sutra_err_to_napi)?;
+            col.load(Some(&sutra_path)).map_err(sutra_err_to_napi)?;
+            col
+        } else if sutra_path.is_file() {
             let storage = MmapVectorStorage::open_lazy(&sutra_path).map_err(sutra_err_to_napi)?;
             let header = storage.header().clone();
             let dim = header.dimension as usize;
@@ -1086,16 +1107,19 @@ impl SutraDB {
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if !path.is_file() {
-                            continue;
-                        }
                         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                             continue;
                         };
-                        let candidate = fname
-                            .strip_suffix(".sutra")
-                            .or_else(|| fname.strip_suffix(".wal"))
-                            .or_else(|| fname.strip_suffix(".meta.json"));
+                        let candidate = if path.is_dir() {
+                            fname.strip_suffix(".lsm")
+                        } else if path.is_file() {
+                            fname
+                                .strip_suffix(".sutra")
+                                .or_else(|| fname.strip_suffix(".wal"))
+                                .or_else(|| fname.strip_suffix(".meta.json"))
+                        } else {
+                            None
+                        };
                         if let Some(stem) = candidate {
                             if validate_collection_name(stem).is_ok() {
                                 names.insert(stem.to_string());
@@ -1129,6 +1153,12 @@ impl SutraDB {
                         .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
                     dropped = true;
                 }
+            }
+            let lsm_dir = _sutradb::storage::lsm_dir_for_storage(&sutra_path);
+            if lsm_dir.is_dir() {
+                std::fs::remove_dir_all(&lsm_dir)
+                    .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+                dropped = true;
             }
         }
 

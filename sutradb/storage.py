@@ -25,11 +25,18 @@ assert HEADER_SIZE == 64, f"Header size must be 64 bytes, got {HEADER_SIZE}"
 
 
 def _decode_wal_binary(payload: bytes) -> Optional[Dict[str, Any]]:
-    """Decodes SutraDB binary WAL record (`SWB1`) into a dict matching JSON WAL entries."""
-    if not payload.startswith(b"SWB1"):
-        return None
-    off = 4
+    """Decodes SutraDB binary WAL record (`SWB1` or `SWB2`) into a dict matching JSON WAL entries."""
     n = len(payload)
+    if payload.startswith(b"SWB2"):
+        if n < 12:
+            return None
+        (lsn,) = struct.unpack_from("<Q", payload, 4)
+        off = 12
+    elif payload.startswith(b"SWB1"):
+        lsn = 0
+        off = 4
+    else:
+        return None
     if off + 2 > n:
         return None
     (op_len,) = struct.unpack_from("<H", payload, off)
@@ -79,7 +86,10 @@ def _decode_wal_binary(payload: bytes) -> Optional[Dict[str, Any]]:
         off += id_len
     if off != n:
         return None
-    return {"op": op, "docs": docs, "ids": ids}
+    out: Dict[str, Any] = {"op": op, "docs": docs, "ids": ids}
+    if lsn > 0:
+        out["lsn"] = lsn
+    return out
 
 
 class BinaryStorage:
@@ -407,7 +417,7 @@ class WriteAheadLog:
                     break
                 if zlib.crc32(payload) != expected_crc:
                     break
-                if payload.startswith(b"SWB1"):
+                if payload.startswith((b"SWB1", b"SWB2")):
                     rec = _decode_wal_binary(payload)
                     if rec is None:
                         break

@@ -508,13 +508,11 @@ impl PyNativeCollection {
                 .inner
                 .read()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
-            if let Some(&idx) = guard.id_to_index.get(doc_id) {
-                if idx < guard.tombstones.len() && guard.tombstones[idx] {
-                    return Ok(None);
-                }
-                if let (Some(doc), Some(vec)) = (guard.get_document(idx), guard.get_vector(idx)) {
-                    return Ok(Some((doc.into_owned(), vec.into_owned())));
-                }
+            if let (Some(doc), Some(vec)) = (
+                guard.get_document_by_id(doc_id),
+                guard.get_vector_by_id(doc_id),
+            ) {
+                return Ok(Some((doc.into_owned(), vec.into_owned())));
             }
             Ok(None)
         })?;
@@ -533,20 +531,15 @@ impl PyNativeCollection {
                     .inner
                     .read()
                     .map_err(|e| SutraError::Lock(e.to_string()))?;
-                let mut out = Vec::new();
-                for i in 0..guard.documents.len() {
-                    if i < guard.tombstones.len() && guard.tombstones[i] {
-                        continue;
-                    }
-                    let Some(doc) = guard.get_document(i) else {
-                        continue;
-                    };
+                let (_, active_docs) = guard.list_active_documents(0, usize::MAX);
+                let mut out = Vec::with_capacity(active_docs.len());
+                for doc in active_docs {
                     let vec = if include_vectors {
-                        guard.get_vector(i).map(|v| v.into_owned())
+                        guard.get_vector_by_id(&doc.id).map(|v| v.into_owned())
                     } else {
                         None
                     };
-                    out.push((doc.into_owned(), vec));
+                    out.push((doc, vec));
                 }
                 Ok(out)
             })?;
