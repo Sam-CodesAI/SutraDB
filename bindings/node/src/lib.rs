@@ -14,7 +14,7 @@ use _sutradb::collection::{NativeCollection, NativeDocument, NativeSearchResult}
 use _sutradb::distance::simd::detect_simd_capabilities;
 use _sutradb::distance::Metric;
 use _sutradb::error::SutraError;
-use _sutradb::index::hnsw::HNSWConfig;
+use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
 use _sutradb::index::ivf::IVFConfig;
 use _sutradb::sparse::SparseVector;
 use _sutradb::storage::{index_sidecar_path, validate_collection_name, MmapVectorStorage, WriteAheadLog};
@@ -289,6 +289,7 @@ pub struct QueryOptions {
     pub colbert_weight: Option<f64>,
     pub alpha: Option<f64>,
     pub use_ann: Option<bool>,
+    pub rerank_k: Option<u32>,
 }
 
 #[napi(object)]
@@ -321,6 +322,7 @@ pub struct HnswOptions {
     pub m: Option<u32>,
     pub ef_construction: Option<u32>,
     pub ef_search: Option<u32>,
+    pub quantization: Option<String>,
 }
 
 #[napi(object)]
@@ -666,13 +668,14 @@ impl Collection {
         let colbert_weight = options.colbert_weight.unwrap_or(1.0) as f32;
         let alpha = options.alpha.map(|a| a as f32);
         let use_ann = options.use_ann.unwrap_or(false);
+        let rerank_k = options.rerank_k.map(|k| k.max(1) as usize);
 
         let guard = self
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
         let results = guard
-            .query(
+            .query_with_rerank(
                 q_vec_slice,
                 options.text.as_deref(),
                 sparse_vec.as_ref(),
@@ -688,6 +691,7 @@ impl Collection {
                 sparse_weight,
                 colbert_weight,
                 use_ann,
+                rerank_k,
             )
             .map_err(sutra_err_to_napi)?;
         Ok(search_results_to_js(results))
@@ -721,6 +725,8 @@ impl Collection {
     #[napi]
     pub fn build_hnsw(&self, options: Option<HnswOptions>) -> Result<()> {
         let opts = options.unwrap_or_default();
+        let quant = HnswQuantization::from_str_opt(opts.quantization.as_deref())
+            .map_err(sutra_err_to_napi)?;
         let m = opts.m.unwrap_or(16).max(2) as usize;
         let ef_construction = opts.ef_construction.unwrap_or(200).max(4) as usize;
         let ef_search = opts.ef_search.unwrap_or(64).max(1) as usize;
@@ -737,7 +743,9 @@ impl Collection {
             .inner
             .write()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        guard.build_hnsw(Some(cfg)).map_err(sutra_err_to_napi)
+        guard
+            .build_hnsw_with_quantization(Some(cfg), quant)
+            .map_err(sutra_err_to_napi)
     }
 
     #[napi]

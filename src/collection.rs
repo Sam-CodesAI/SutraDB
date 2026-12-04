@@ -18,7 +18,9 @@ use crate::distance::{BQArena, Metric, PQArena, SQ8Arena, VectorArena};
 use crate::error::SutraError;
 use crate::filter::FilterEngine;
 use crate::fusion::{linear_score_fusion, reciprocal_rank_fusion};
-use crate::index::hnsw::{HNSWConfig, HNSWIndex};
+use crate::index::hnsw::{
+    BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
+};
 use crate::index::ivf::{auto_n_lists, IVFConfig, IVFIndex};
 use crate::storage::{
     lsm_dir_for_storage, manifest_path_for, segments_dir_for, validate_collection_name,
@@ -54,6 +56,7 @@ pub struct CompactionPlan {
     pub source_segments: Vec<Arc<SealedSegment>>,
     pub source_metas: Vec<SegmentMeta>,
     pub hnsw_config: Option<HNSWConfig>,
+    pub hnsw_quantization: HnswQuantization,
     pub ivf_config: Option<IVFConfig>,
     pub enable_bq: bool,
     pub enable_sq8: bool,
@@ -483,6 +486,7 @@ pub struct NativeCollection {
     pub current_lsn: u64,
     pub memtable_min_lsn: u64,
     pub last_hnsw_config: Option<HNSWConfig>,
+    pub last_hnsw_quantization: HnswQuantization,
 }
 
 impl NativeCollection {
@@ -554,6 +558,7 @@ impl NativeCollection {
             current_lsn: 0,
             memtable_min_lsn: 0,
             last_hnsw_config: None,
+            last_hnsw_quantization: HnswQuantization::Fp32,
         };
 
         col.replay_wal_if_present()?;
@@ -759,11 +764,55 @@ impl NativeCollection {
             }
             None => false,
         };
-        if can_evict_mmap && (self.use_sq8 || self.use_bq || self.use_pq) {
+        let has_quantized_source = self.use_sq8
+            || self.use_bq
+            || self.use_pq
+            || match self.last_hnsw_quantization {
+                HnswQuantization::Sq8 => self.sq8_vectors.len() == self.documents.len(),
+                HnswQuantization::Bq => self.use_bq && self.bq_vectors.len() == self.documents.len(),
+                HnswQuantization::Fp32 => false,
+            };
+        if can_evict_mmap && has_quantized_source {
             self.vectors.clear();
             self.vectors.shrink_to_fit();
             self.vectors_evicted = true;
         }
+    }
+
+    fn hnsw_insert_idx(&mut self, idx: usize, vec_slice: &[f32]) -> Result<(), SutraError> {
+        let metric = self.metric;
+        let is_cosine = metric == Metric::Cosine;
+        let quant = match self.hnsw.as_ref() {
+            Some(h) => h.quantization,
+            None => return Ok(()),
+        };
+        match quant {
+            HnswQuantization::Fp32 => {
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.insert(idx as u32, vec_slice, &self.vectors, metric, is_cosine)?;
+                }
+            }
+            HnswQuantization::Sq8 => {
+                let src = Sq8HnswSource {
+                    arena: &self.sq8_vectors,
+                    metric,
+                };
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.insert_with_source(idx as u32, &src)?;
+                }
+            }
+            HnswQuantization::Bq => {
+                let src = BqHnswSource {
+                    arena: &self.bq_vectors,
+                    centroid: self.bq_centroid.as_deref(),
+                    metric,
+                };
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.insert_with_source(idx as u32, &src)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn replay_wal_if_present(&mut self) -> Result<usize, SutraError> {
@@ -971,7 +1020,9 @@ impl NativeCollection {
                                         if idx < self.vectors.len() {
                                             self.vectors.set_slice(idx, &vec);
                                         }
-                                        if self.use_sq8 && idx < self.sq8_vectors.len() {
+                                        if (self.use_sq8 || self.last_hnsw_quantization == HnswQuantization::Sq8)
+                                            && idx < self.sq8_vectors.len()
+                                        {
                                             self.sq8_vectors.set_vec(idx, &vec);
                                         }
                                         if self.use_bq && idx < self.bq_vectors.len() {
@@ -991,9 +1042,9 @@ impl NativeCollection {
                                             self.dirty_index = true;
                                         }
                                         if let Some(ref mut hnsw) = self.hnsw {
-                                            hnsw.delete_node(idx as u32, &self.vectors, self.metric, is_cosine);
-                                            hnsw.insert(idx as u32, &vec, &self.vectors, self.metric, is_cosine)?;
+                                            hnsw.delete_node_id(idx as u32);
                                         }
+                                        self.hnsw_insert_idx(idx, &vec)?;
                                     }
                                 }
                             }
@@ -1185,8 +1236,12 @@ impl NativeCollection {
         }
 
         // Phase 3: Commit in-memory mutations atomically into contiguous arenas
+        if self.vectors_evicted {
+            self.ensure_vectors_accessible()?;
+        }
+        let track_sq8 = self.use_sq8 || self.last_hnsw_quantization == HnswQuantization::Sq8;
         self.vectors.reserve_delta(n_docs);
-        if self.use_sq8 {
+        if track_sq8 {
             self.sq8_vectors.reserve(n_docs);
         }
 
@@ -1213,7 +1268,7 @@ impl NativeCollection {
                 self.doc_locator
                     .insert(doc.id.clone(), DocLocation::Memtable(existing_idx));
                 self.vectors.set_slice(existing_idx, vec_slice);
-                if self.use_sq8 {
+                if track_sq8 && existing_idx < self.sq8_vectors.len() {
                     self.sq8_vectors.set_vec(existing_idx, vec_slice);
                 }
                 if self.use_bq {
@@ -1240,9 +1295,11 @@ impl NativeCollection {
                 if existing_idx < self.tombstones.len() {
                     self.tombstones[existing_idx] = false;
                 }
-                if let Some(ref mut hnsw) = self.hnsw {
-                    hnsw.delete_node(existing_idx as u32, &self.vectors, self.metric, is_cosine);
-                    hnsw.insert(existing_idx as u32, vec_slice, &self.vectors, self.metric, is_cosine)?;
+                if self.hnsw.is_some() {
+                    if let Some(ref mut hnsw) = self.hnsw {
+                        hnsw.delete_node_id(existing_idx as u32);
+                    }
+                    self.hnsw_insert_idx(existing_idx, vec_slice)?;
                     if self.ivf.is_some() {
                         self.dirty_index = true;
                     }
@@ -1257,7 +1314,7 @@ impl NativeCollection {
             self.doc_locator
                 .insert(doc.id.clone(), DocLocation::Memtable(idx));
 
-            if self.use_sq8 {
+            if track_sq8 {
                 self.sq8_vectors.push_vec(vec_slice);
             }
             if self.use_bq {
@@ -1279,8 +1336,8 @@ impl NativeCollection {
             self.vectors.push_slice(vec_slice);
             self.documents.push(doc);
             self.tombstones.push(false);
-            if let Some(ref mut hnsw) = self.hnsw {
-                hnsw.insert(idx as u32, vec_slice, &self.vectors, self.metric, is_cosine)?;
+            if self.hnsw.is_some() {
+                self.hnsw_insert_idx(idx, vec_slice)?;
                 if self.ivf.is_some() {
                     self.dirty_index = true;
                 }
@@ -1405,7 +1462,6 @@ impl NativeCollection {
         let mut deleted_count = 0;
         let mut deleted_ids = Vec::new();
         let mut sealed_tombstones_dirty = false;
-        let is_cosine = self.metric == Metric::Cosine;
 
         for id in ids {
             if let Some(DocLocation::Sealed { segment_id, local_idx }) =
@@ -1442,12 +1498,9 @@ impl NativeCollection {
                         self.bm25.remove_document(idx as u32, &old_doc.text);
                     }
 
-                    // Dynamic online HNSW node deletion and edge healing
-                    if self.hnsw.is_some() {
-                        self.ensure_vectors_accessible()?;
-                    }
+                    // Dynamic online HNSW node deletion
                     if let Some(ref mut hnsw) = self.hnsw {
-                        hnsw.delete_node(idx as u32, &self.vectors, self.metric, is_cosine);
+                        hnsw.delete_node_id(idx as u32);
                     }
                 }
                 self.id_to_index.remove(id);
@@ -1486,22 +1539,89 @@ impl NativeCollection {
     }
 
     pub fn build_hnsw(&mut self, config: Option<HNSWConfig>) -> Result<(), SutraError> {
-        self.ensure_vectors_accessible()?;
+        self.build_hnsw_with_quantization(config, HnswQuantization::Fp32)
+    }
+
+    /// Builds an HNSW graph using either `Fp32`, `Sq8` (4x quantized SIMD), or `Bq` (32x 1-bit POPCNT)
+    /// scoring in RAM. When disk-backed FP32 `mmap` is active, quantized modes keep FP32 evicted
+    /// from heap RAM and fetch only `rerank_k` candidates on demand during queries.
+    pub fn build_hnsw_with_quantization(
+        &mut self,
+        config: Option<HNSWConfig>,
+        quantization: HnswQuantization,
+    ) -> Result<(), SutraError> {
+        if quantization == HnswQuantization::Bq && self.metric == Metric::Euclidean {
+            return Err(SutraError::InvalidQuery(
+                "BQ quantized HNSW is not supported for Euclidean metric".into(),
+            ));
+        }
+
         let cfg = config.unwrap_or_default();
         self.last_hnsw_config = Some(cfg.clone());
-        let mut index = HNSWIndex::new(cfg);
+        self.last_hnsw_quantization = quantization;
         let is_cosine = self.metric == Metric::Cosine;
 
         let active_ids: Vec<u32> = (0..self.documents.len())
             .filter(|&i| i >= self.tombstones.len() || !self.tombstones[i])
             .map(|i| i as u32)
             .collect();
-        if !active_ids.is_empty() {
-            index.build_batch(&active_ids, &self.vectors, self.metric, is_cosine)?;
+
+        let mut index = HNSWIndex::new_with_quantization(cfg, quantization);
+        match quantization {
+            HnswQuantization::Fp32 => {
+                self.ensure_vectors_accessible()?;
+                if !active_ids.is_empty() {
+                    index.build_batch(&active_ids, &self.vectors, self.metric, is_cosine)?;
+                }
+            }
+            HnswQuantization::Sq8 => {
+                let doc_len = self.documents.len();
+                if self.sq8_vectors.len() != doc_len || self.sq8_vectors.dim != self.dimension {
+                    if !self.vectors_evicted {
+                        self.sq8_vectors = SQ8Arena::from_store(&self.vectors, self.dimension);
+                    } else {
+                        let mut arena = SQ8Arena::new(self.dimension);
+                        arena.reserve(doc_len);
+                        for i in 0..doc_len {
+                            if let Some(v) = self.get_vector(i) {
+                                arena.push_vec(v.as_ref());
+                            } else {
+                                return Err(SutraError::InvalidHeader(format!(
+                                    "Missing vector at slot {} while building SQ8-HNSW",
+                                    i
+                                )));
+                            }
+                        }
+                        self.sq8_vectors = arena;
+                    }
+                }
+                if !active_ids.is_empty() {
+                    let src = Sq8HnswSource {
+                        arena: &self.sq8_vectors,
+                        metric: self.metric,
+                    };
+                    index.build_batch_source(&active_ids, &src)?;
+                }
+            }
+            HnswQuantization::Bq => {
+                if !self.use_bq || self.bq_vectors.len() != self.documents.len() {
+                    self.use_bq = false;
+                    self.enable_bq();
+                }
+                if !active_ids.is_empty() {
+                    let src = BqHnswSource {
+                        arena: &self.bq_vectors,
+                        centroid: self.bq_centroid.as_deref(),
+                        metric: self.metric,
+                    };
+                    index.build_batch_source(&active_ids, &src)?;
+                }
+            }
         }
 
         self.hnsw = Some(index);
         self.dirty_index = false;
+        self.maybe_evict_fp32_arena();
         Ok(())
     }
 
@@ -1730,6 +1850,47 @@ impl NativeCollection {
         colbert_weight: f32,
         use_ann: bool,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        self.query_with_rerank(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+            use_ann,
+            None,
+        )
+    }
+
+    /// Executes search with optional Stage-1 `rerank_k` over-fetch for Quantized HNSW + Mmap reranking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_rerank(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
         if let Some(q_vec) = vector {
             if q_vec.len() != self.dimension {
                 return Err(SutraError::DimensionMismatch {
@@ -1793,6 +1954,7 @@ impl NativeCollection {
                 sparse_weight,
                 colbert_weight,
                 use_ann,
+                rerank_k,
             );
         }
 
@@ -1941,8 +2103,24 @@ impl NativeCollection {
         // 3. Cost-Based Query Planning:
         // Bypass HNSW for restrictive candidate pools (<= 2048 or < 3% selectivity up to 4096) where
         // exact SIMD scan over matching docs is sub-millisecond and avoids high-ef HNSW hops.
+        // For unfiltered quantized HNSW (SQ8/BQ) with FP32 evicted to mmap, only bypass when tiny (<= 64)
+        // so Stage-1 quantized HNSW + Stage-2 mmap reranking is always exercised.
         let valid_ratio = (valid_count as f64) / (self.count().max(1) as f64);
-        let should_bypass_hnsw = valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096);
+        let is_filtered = filter.is_some() || namespace.is_some();
+        let hnsw_is_quantized = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
+        let should_bypass_hnsw = if hnsw_is_quantized && !is_filtered {
+            valid_count <= 64
+        } else {
+            valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096)
+        };
+        let can_use_hnsw = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+        let can_use_ivf = !self.vectors_evicted && self.ivf.is_some();
 
         let mut dense_scores = if has_vector {
             vec![f32::NEG_INFINITY; n]
@@ -1960,22 +2138,36 @@ impl NativeCollection {
                 && !has_colbert
                 && !self.dirty_index
                 && !should_bypass_hnsw
-                && !self.vectors_evicted
+                && (can_use_hnsw || can_use_ivf)
             {
-                if let Some(ref hnsw) = self.hnsw {
-                    let ef = hnsw.config.ef_search.max(top_k);
-                    let ann_res = if let Some(ref bm) = exact_filter_bitmap {
-                        hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, Some(bm))?
+                if let Some(hnsw) = self.hnsw.as_ref().filter(|_| can_use_hnsw) {
+                    let owned_bm: Option<roaring::RoaringBitmap> = if exact_filter_bitmap.is_some() {
+                        None
                     } else if filter.is_some() || namespace.is_some() {
-                        let bm: roaring::RoaringBitmap = mask
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
-                            .collect();
-                        hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, Some(&bm))?
+                        Some(
+                            mask.iter()
+                                .enumerate()
+                                .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
+                                .collect(),
+                        )
                     } else {
-                        hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, None)?
+                        None
                     };
+                    let filter_bm = exact_filter_bitmap.as_ref().or(owned_bm.as_ref());
+                    let ann_res = hnsw.search_two_stage(
+                        &normalized_q,
+                        self.dimension,
+                        top_k,
+                        rerank_k,
+                        self.metric,
+                        is_cosine,
+                        filter_bm,
+                        Some(&self.vectors),
+                        Some(&self.sq8_vectors),
+                        Some(&self.bq_vectors),
+                        self.bq_centroid.as_deref(),
+                        |idx| self.get_vector(idx),
+                    )?;
                     return ann_res
                         .into_iter()
                         .map(|(id, score)| {
@@ -2405,6 +2597,7 @@ impl NativeCollection {
         top_k: usize,
         hybrid: bool,
         use_ann: bool,
+        rerank_k: Option<usize>,
     ) -> Result<SegmentQueryOutput, SutraError> {
         let n = self.documents.len();
         if n == 0 || top_k == 0 {
@@ -2441,6 +2634,7 @@ impl NativeCollection {
                 1.0,
                 1.0,
                 use_ann,
+                rerank_k,
             )?;
             return Ok(SegmentQueryOutput {
                 direct_hits,
@@ -2470,6 +2664,7 @@ impl NativeCollection {
                 0.0,
                 0.0,
                 use_ann,
+                rerank_k,
             )? {
                 let sc = r.dense_score.unwrap_or(r.score);
                 dense_candidates.push((r, sc));
@@ -2493,6 +2688,7 @@ impl NativeCollection {
                 0.0,
                 0.0,
                 false,
+                None,
             )? {
                 let sc = r.bm25_score.unwrap_or(r.score);
                 bm25_candidates.push((r, sc));
@@ -2516,6 +2712,7 @@ impl NativeCollection {
                 1.0,
                 0.0,
                 false,
+                None,
             )? {
                 let sc = r.sparse_score.unwrap_or(r.score);
                 sparse_candidates.push((r, sc));
@@ -2539,6 +2736,7 @@ impl NativeCollection {
                 0.0,
                 1.0,
                 false,
+                None,
             )? {
                 let sc = r.colbert_score.unwrap_or(r.score);
                 colbert_candidates.push((r, sc));
@@ -2571,6 +2769,7 @@ impl NativeCollection {
         sparse_weight: f32,
         colbert_weight: f32,
         use_ann: bool,
+        rerank_k: Option<usize>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
         let n = self.documents.len();
         if n == 0 || top_k == 0 {
@@ -2621,15 +2820,31 @@ impl NativeCollection {
         if has_vector && !has_text && !has_sparse && !has_colbert {
             let q_vec = vector.unwrap();
             let normalized_q = if is_cosine { normalize_copy(q_vec) } else { q_vec.to_vec() };
-            if use_ann && !self.dirty_index && !self.vectors_evicted {
+            let can_use_hnsw = self
+                .hnsw
+                .as_ref()
+                .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+            if use_ann && !self.dirty_index && can_use_hnsw {
                 if let Some(ref hnsw) = self.hnsw {
-                    let ef = hnsw.config.ef_search.max(top_k);
                     let bm: RoaringBitmap = mask
                         .iter()
                         .enumerate()
                         .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
                         .collect();
-                    let ann = hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, Some(&bm))?;
+                    let ann = hnsw.search_two_stage(
+                        &normalized_q,
+                        self.dimension,
+                        top_k,
+                        rerank_k,
+                        self.metric,
+                        is_cosine,
+                        Some(&bm),
+                        Some(&self.vectors),
+                        Some(&self.sq8_vectors),
+                        Some(&self.bq_vectors),
+                        self.bq_centroid.as_deref(),
+                        |idx| self.get_vector(idx),
+                    )?;
                     return ann
                         .into_iter()
                         .map(|(id, sc)| self.build_search_result(id as usize, sc, Some(sc), None, None, None))
@@ -2700,6 +2915,7 @@ impl NativeCollection {
         sparse_weight: f32,
         colbert_weight: f32,
         use_ann: bool,
+        rerank_k: Option<usize>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
         let sealed_snapshot: Vec<Arc<SealedSegment>> = self
             .sealed
@@ -2724,6 +2940,7 @@ impl NativeCollection {
             namespace,
             filter,
             top_k,
+            rerank_k,
             hybrid,
             use_ann,
         };
@@ -2746,6 +2963,7 @@ impl NativeCollection {
                     top_k,
                     hybrid,
                     use_ann,
+                    rerank_k,
                 )
             },
         );
@@ -3124,6 +3342,12 @@ impl NativeCollection {
             .as_ref()
             .map(|h| h.config.clone())
             .or_else(|| self.last_hnsw_config.clone());
+        let hnsw_quant = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
+        self.last_hnsw_quantization = hnsw_quant;
         let ivf_cfg = self.ivf.as_ref().map(|iv| iv.config.clone());
         let pq_m = self.pq_codebook.as_ref().map(|cb| cb.m);
 
@@ -3142,6 +3366,7 @@ impl NativeCollection {
             metric: self.metric,
             analyzer: self.bm25.analyzer.clone(),
             hnsw_config: hnsw_cfg.clone(),
+            hnsw_quantization: hnsw_quant,
             ivf_config: ivf_cfg,
             enable_bq: self.use_bq,
             enable_sq8: self.use_sq8,
@@ -3190,7 +3415,7 @@ impl NativeCollection {
         self.metadata_index.clear();
         self.sparse_index = crate::sparse::SparseIndex::new();
         self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
-        self.hnsw = hnsw_cfg.map(HNSWIndex::new);
+        self.hnsw = hnsw_cfg.map(|c| HNSWIndex::new_with_quantization(c, hnsw_quant));
         self.ivf = None;
         self.dirty_index = false;
         self.memtable_min_lsn = self.current_lsn.saturating_add(1);
@@ -3256,6 +3481,11 @@ impl NativeCollection {
         let saved_k1 = self.bm25.k1;
         let saved_b = self.bm25.b;
         self.last_hnsw_config = seg.hnsw.as_ref().map(|h| h.config.clone()).or(self.last_hnsw_config.take());
+        self.last_hnsw_quantization = seg
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
         self.documents.clear();
         self.vectors = VectorArena::new(self.dimension);
         self.mmap_storage = None;
@@ -3270,7 +3500,10 @@ impl NativeCollection {
         self.metadata_index.clear();
         self.sparse_index = crate::sparse::SparseIndex::new();
         self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
-        self.hnsw = self.last_hnsw_config.clone().map(HNSWIndex::new);
+        self.hnsw = self
+            .last_hnsw_config
+            .clone()
+            .map(|c| HNSWIndex::new_with_quantization(c, self.last_hnsw_quantization));
         self.ivf = None;
         self.dirty_index = false;
         self.lsm_manifest = Some(manifest);
@@ -3328,6 +3561,10 @@ impl NativeCollection {
             .find_map(|s| s.hnsw.as_ref().map(|h| h.config.clone()))
             .or_else(|| self.last_hnsw_config.clone())
             .or_else(|| self.hnsw.as_ref().map(|h| h.config.clone()));
+        let hnsw_quantization = selected
+            .iter()
+            .find_map(|s| s.hnsw.as_ref().map(|h| h.quantization))
+            .unwrap_or(self.last_hnsw_quantization);
         let ivf_config = selected.iter().find_map(|s| s.ivf.as_ref().map(|i| i.config.clone()));
         let enable_bq = self.use_bq || selected.iter().any(|s| s.use_bq);
         let enable_sq8 = self.use_sq8 || selected.iter().any(|s| s.use_sq8);
@@ -3347,6 +3584,7 @@ impl NativeCollection {
             source_segments: selected,
             source_metas,
             hnsw_config,
+            hnsw_quantization,
             ivf_config,
             enable_bq,
             enable_sq8,
@@ -3399,6 +3637,7 @@ impl NativeCollection {
             metric: plan.metric,
             analyzer: plan.analyzer,
             hnsw_config: plan.hnsw_config,
+            hnsw_quantization: plan.hnsw_quantization,
             ivf_config: plan.ivf_config,
             enable_bq: plan.enable_bq,
             enable_sq8: plan.enable_sq8,
@@ -3729,6 +3968,9 @@ impl NativeCollection {
             parent_crc32,
             &persisted,
         )?;
+        if !self.use_sq8 && self.last_hnsw_quantization != HnswQuantization::Fp32 {
+            self.maybe_evict_fp32_arena();
+        }
 
         Ok(written)
     }
@@ -3813,6 +4055,7 @@ impl NativeCollection {
                 }
                 if let Some(ref h) = seg.hnsw {
                     self.last_hnsw_config = Some(h.config.clone());
+                    self.last_hnsw_quantization = h.quantization;
                 }
                 if seg.use_bq {
                     self.use_bq = true;
@@ -3833,7 +4076,10 @@ impl NativeCollection {
                 *guard = loaded_segs;
             }
             if let Some(ref cfg) = self.last_hnsw_config {
-                self.hnsw = Some(HNSWIndex::new(cfg.clone()));
+                self.hnsw = Some(HNSWIndex::new_with_quantization(
+                    cfg.clone(),
+                    self.last_hnsw_quantization,
+                ));
             }
             self.current_lsn = manifest.flushed_lsn;
             self.memtable_min_lsn = manifest.flushed_lsn.saturating_add(1);
@@ -3892,6 +4138,12 @@ impl NativeCollection {
             }
         }
 
+        let hnsw_quant_on_disk = restored_idx
+            .as_ref()
+            .and_then(|s| s.hnsw.as_ref())
+            .map(|h| h.quantization)
+            .unwrap_or(HnswQuantization::Fp32);
+
         let is_v4_sq8 = header.magic == *HEADER_MAGIC_V4 && header.quant_mode == 1;
         if is_v4_sq8 {
             self.sq8_vectors.reserve(doc_count);
@@ -3937,7 +4189,9 @@ impl NativeCollection {
             }
 
             if header.quant_mode == 0 {
-                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                if hnsw_quant_on_disk == HnswQuantization::Fp32 {
+                    self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                }
             } else if is_v4_sq8 {
                 self.vectors.data.reserve(doc_count * self.dimension);
                 for i in 0..doc_count {
@@ -4009,7 +4263,9 @@ impl NativeCollection {
             }
 
             if header.quant_mode == 0 {
-                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                if hnsw_quant_on_disk == HnswQuantization::Fp32 {
+                    self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                }
             } else {
                 self.vectors.data.reserve(doc_count * self.dimension);
             }
@@ -4085,9 +4341,41 @@ impl NativeCollection {
             self.doc_locator.insert(id.clone(), DocLocation::Memtable(idx));
         }
 
-        let _wal_applied = self.replay_wal_if_present()?;
+        let wal_applied = self.replay_wal_if_present()?;
         if header.quant_mode == 0 {
-            self.mmap_storage = Some(storage);
+            self.mmap_storage = Some(Arc::clone(&storage));
+        }
+        self.last_hnsw_quantization = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(HnswQuantization::Fp32);
+        if self.last_hnsw_quantization == HnswQuantization::Sq8
+            && self.sq8_vectors.len() != self.documents.len()
+            && header.quant_mode == 0
+        {
+            let mut arena = SQ8Arena::new(self.dimension);
+            arena.reserve(self.documents.len());
+            for i in 0..doc_count {
+                arena.push_vec(storage.try_get_vector_f32(i)?);
+            }
+            if wal_applied > 0 {
+                for i in doc_count..self.documents.len() {
+                    if let Some(v) = self.get_vector(i) {
+                        arena.push_vec(v.as_ref());
+                    }
+                }
+            }
+            self.sq8_vectors = arena;
+        }
+        if wal_applied == 0 && self.last_hnsw_quantization != HnswQuantization::Fp32 {
+            if header.quant_mode == 0 {
+                self.maybe_evict_fp32_arena();
+            } else {
+                self.vectors.clear();
+                self.vectors.shrink_to_fit();
+                self.vectors_evicted = true;
+            }
         }
         Ok(self.count())
     }
@@ -4109,6 +4397,11 @@ impl NativeCollection {
         self.mmap_storage = None;
 
         let prev_hnsw_cfg = self.hnsw.as_ref().map(|h| h.config.clone());
+        let prev_hnsw_quant = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
         let prev_ivf_cfg = self.ivf.as_ref().map(|ivf| ivf.config.clone());
 
         let old_docs = self.documents.drain_all()?;
@@ -4180,7 +4473,7 @@ impl NativeCollection {
         self.ivf = None;
         self.dirty_index = false;
         if let Some(hnsw_cfg) = prev_hnsw_cfg {
-            self.build_hnsw(Some(hnsw_cfg))?;
+            self.build_hnsw_with_quantization(Some(hnsw_cfg), prev_hnsw_quant)?;
         }
         if let Some(ivf_cfg) = prev_ivf_cfg {
             if !self.vectors.is_empty() {
@@ -4192,31 +4485,77 @@ impl NativeCollection {
 
     pub fn stats(&self) -> Value {
         let mem_active = self.memtable_active_count();
-        let (sealed_count, sealed_total_docs, sealed_active_docs, sealed_vec_bytes, sealed_mmap_bytes) =
-            if let Ok(guard) = self.sealed.read() {
-                let mut tot_docs = 0usize;
-                let mut act_docs = 0usize;
-                let mut vec_b = 0usize;
-                let mut mmap_b = 0usize;
-                for seg in guard.iter() {
-                    tot_docs += seg.doc_count;
-                    act_docs += seg.active_count();
-                    vec_b += seg.vectors.heap_bytes();
-                    mmap_b += seg.vectors.mmap_count() * seg.dimension * 4;
+        let (
+            sealed_count,
+            sealed_total_docs,
+            sealed_active_docs,
+            sealed_vec_bytes,
+            sealed_mmap_bytes,
+            sealed_quant_bytes,
+            sealed_all_evicted,
+        ) = if let Ok(guard) = self.sealed.read() {
+            let mut tot_docs = 0usize;
+            let mut act_docs = 0usize;
+            let mut vec_b = 0usize;
+            let mut mmap_b = 0usize;
+            let mut quant_b = 0usize;
+            let mut all_evicted = !guard.is_empty();
+            for seg in guard.iter() {
+                tot_docs += seg.doc_count;
+                act_docs += seg.active_count();
+                vec_b += seg.vectors.heap_bytes();
+                if seg.mmap.header().quant_mode == 0 {
+                    mmap_b += seg.doc_count * seg.dimension * 4;
                 }
-                (guard.len(), tot_docs, act_docs, vec_b, mmap_b)
-            } else {
-                (0, 0, 0, 0, 0)
-            };
+                if !seg.sq8_vectors.is_empty() {
+                    quant_b += seg.sq8_vectors.data.len() + seg.sq8_vectors.params.len() * 8;
+                }
+                if !seg.bq_vectors.is_empty() {
+                    quant_b += seg.bq_vectors.bits.len() * 8;
+                }
+                if seg.use_pq {
+                    quant_b += seg.pq_vectors.codes.len();
+                }
+                if !seg.vectors_evicted {
+                    all_evicted = false;
+                }
+            }
+            (
+                guard.len(),
+                tot_docs,
+                act_docs,
+                vec_b,
+                mmap_b,
+                quant_b,
+                all_evicted,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, false)
+        };
 
         let active_count = mem_active + sealed_active_docs;
         let total_records = self.documents.len() + sealed_total_docs;
         let vector_bytes = self.vectors.heap_bytes() + sealed_vec_bytes;
-        let vector_mmap_bytes = (self.vectors.mmap_count() * self.dimension * 4) + sealed_mmap_bytes;
-        let sq8_bytes = if self.use_sq8 { self.sq8_vectors.data.len() } else { 0 };
-        let bq_bytes = if self.use_bq { self.bq_vectors.bits.len() * 8 } else { 0 };
+        let mem_mmap_bytes = self
+            .mmap_storage
+            .as_ref()
+            .filter(|m| m.header().quant_mode == 0)
+            .map(|m| m.doc_count() * self.dimension * 4)
+            .unwrap_or_else(|| self.vectors.mmap_count() * self.dimension * 4);
+        let vector_mmap_bytes = mem_mmap_bytes + sealed_mmap_bytes;
+        let sq8_bytes = if self.use_sq8 || !self.sq8_vectors.is_empty() {
+            self.sq8_vectors.data.len() + self.sq8_vectors.params.len() * 8
+        } else {
+            0
+        };
+        let bq_bytes = if self.use_bq || !self.bq_vectors.is_empty() {
+            self.bq_vectors.bits.len() * 8
+        } else {
+            0
+        };
         let pq_bytes = if self.use_pq { self.pq_vectors.codes.len() } else { 0 };
-        let total_vec_bytes = vector_bytes + sq8_bytes + bq_bytes + pq_bytes;
+        let total_vec_bytes = vector_bytes + sq8_bytes + bq_bytes + pq_bytes + sealed_quant_bytes;
+        let any_evicted = self.vectors_evicted || sealed_all_evicted;
 
         let mut stats = serde_json::json!({
             "name": self.name,
@@ -4235,6 +4574,7 @@ impl NativeCollection {
             "vector_memory_bytes": total_vec_bytes,
             "vector_memory_mb": ((total_vec_bytes) as f64) / (1024.0 * 1024.0),
             "vector_mmap_bytes": vector_mmap_bytes,
+            "vectors_evicted": any_evicted,
             "lazy_documents": self.documents.is_lazy(),
             "quantized_sq8": self.use_sq8,
             "quantized_bq": self.use_bq,
@@ -4276,6 +4616,7 @@ impl NativeCollection {
                         "m": hnsw.config.m,
                         "ef_construction": hnsw.config.ef_construction,
                         "ef_search": hnsw.config.ef_search,
+                        "quantization": hnsw.quantization.as_str(),
                         "dirty": self.dirty_index,
                         "memory_bytes": hnsw_bytes,
                         "memory_mb": (hnsw_bytes as f64) / (1024.0 * 1024.0),

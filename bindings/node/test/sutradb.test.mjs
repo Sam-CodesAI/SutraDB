@@ -430,3 +430,51 @@ test("Security validation: SutraClient rejects unsafe URLs/segments and insertBa
     /cannot be empty/
   );
 });
+
+test("Quantized HNSW (SQ8 and BQ) with evicted FP32 + rerankK + cold restart parity", (t) => {
+  const dir = makeTempDir("sutradb-node-qhnsw-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const n = 150;
+  const dim = 64;
+  const flat = new Float32Array(n * dim);
+  const ids = [];
+  const texts = [];
+  for (let i = 0; i < n; i++) {
+    const raw = new Float32Array(dim);
+    raw[i % 8] = 1.0;
+    raw[(i * 7 + 3) % dim] += 0.2;
+    const unit = l2Normalize(raw);
+    flat.set(unit, i * dim);
+    ids.push(`q_${i}`);
+    texts.push(`quantized hnsw doc ${i}`);
+  }
+  const qVec = flat.slice(0, dim);
+
+  for (const quant of ["sq8", "bq"]) {
+    const db1 = new SutraDB(dir);
+    const col1 = db1.createCollection(`node_${quant}`, dim, { metric: "cosine" });
+    col1.insertBatch(flat, ids, texts);
+    col1.buildHnsw({ m: 16, efConstruction: 100, efSearch: 64, quantization: quant });
+    col1.save();
+
+    const st1 = col1.stats();
+    assert.equal(st1.vectors_evicted, true);
+    assert.equal(st1.hnsw.quantization, quant);
+
+    const hits1 = col1.query({ vector: qVec, topK: 5, hybrid: false, useAnn: true, rerankK: 80 });
+    assert.equal(hits1.length, 5);
+    assert.equal(hits1[0].id, "q_0");
+
+    const db2 = new SutraDB(dir);
+    const col2 = db2.getCollection(`node_${quant}`);
+    const st2 = col2.stats();
+    assert.equal(st2.vectors_evicted, true);
+    assert.equal(st2.hnsw.quantization, quant);
+    const hits2 = col2.query({ vector: qVec, topK: 5, hybrid: false, useAnn: true, rerankK: 80 });
+    assert.deepEqual(
+      hits2.map((h) => h.id),
+      hits1.map((h) => h.id)
+    );
+  }
+});

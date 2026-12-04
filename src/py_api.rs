@@ -14,7 +14,7 @@ use crate::distance::sq8::SQ8Vector;
 use crate::distance::Metric;
 use crate::error::SutraError;
 use crate::filter::haversine_distance;
-use crate::index::hnsw::HNSWConfig;
+use crate::index::hnsw::{HNSWConfig, HnswQuantization};
 use crate::index::ivf::IVFConfig;
 
 fn py_any_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -590,8 +590,16 @@ impl PyNativeCollection {
         json_to_py(py, &val)
     }
 
-    #[pyo3(signature = (m=16, ef_construction=200, ef_search=64))]
-    fn build_hnsw(&self, py: Python, m: usize, ef_construction: usize, ef_search: usize) -> PyResult<()> {
+    #[pyo3(signature = (m=16, ef_construction=200, ef_search=64, quantization=None))]
+    fn build_hnsw(
+        &self,
+        py: Python,
+        m: usize,
+        ef_construction: usize,
+        ef_search: usize,
+        quantization: Option<String>,
+    ) -> PyResult<()> {
+        let quant = HnswQuantization::from_str_opt(quantization.as_deref())?;
         let cfg = HNSWConfig {
             m,
             m0: m * 2,
@@ -605,7 +613,7 @@ impl PyNativeCollection {
                 .inner
                 .write()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.build_hnsw(Some(cfg))
+            guard.build_hnsw_with_quantization(Some(cfg), quant)
         })
         .map_err(Into::into)
     }
@@ -697,7 +705,8 @@ impl PyNativeCollection {
         sparse_weight=1.0,
         colbert_weight=1.0,
         alpha=None,
-        use_ann=false
+        use_ann=false,
+        rerank_k=None
     ))]
     fn query(
         &self,
@@ -717,6 +726,7 @@ impl PyNativeCollection {
         colbert_weight: f32,
         alpha: Option<f32>,
         use_ann: bool,
+        rerank_k: Option<usize>,
     ) -> PyResult<Vec<PyObject>> {
         let vector_vec = vector.map(|v| extract_vector_1d(&v)).transpose()?;
         let filter_val: Option<Value> = match filter {
@@ -733,7 +743,7 @@ impl PyNativeCollection {
                 .inner
                 .read()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.query(
+            guard.query_with_rerank(
                 vector_vec.as_deref(),
                 text,
                 sparse_vec.as_ref(),
@@ -749,6 +759,7 @@ impl PyNativeCollection {
                 sparse_weight,
                 colbert_weight,
                 use_ann,
+                rerank_k,
             )
         })?;
 

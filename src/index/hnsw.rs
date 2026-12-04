@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -5,12 +6,13 @@ use std::sync::{Mutex, RwLock};
 use rand::prelude::*;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+use crate::distance::bq::BQVector;
 use crate::distance::simd::compute_vector_score;
-use crate::distance::{Metric, VectorStore};
+use crate::distance::{BQArena, Metric, SQ8Arena, VectorStore};
 use crate::error::SutraError;
 
 #[inline(always)]
-fn prefetch_vector_slice(slice: &[f32]) {
+fn prefetch_slice<T>(slice: &[T]) {
     if slice.is_empty() {
         return;
     }
@@ -27,6 +29,244 @@ fn prefetch_vector_slice(slice: &[f32]) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = slice;
+}
+
+/// Vector scoring precision used for HNSW graph construction and traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HnswQuantization {
+    #[default]
+    Fp32,
+    Sq8,
+    Bq,
+}
+
+impl HnswQuantization {
+    pub fn from_str_opt(s: Option<&str>) -> Result<Self, SutraError> {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("fp32") | Some("none") | Some("f32") => Ok(Self::Fp32),
+            Some("sq8") | Some("int8") => Ok(Self::Sq8),
+            Some("bq") | Some("binary") | Some("1bit") => Ok(Self::Bq),
+            Some(other) => Err(SutraError::InvalidQuery(format!(
+                "Unsupported HNSW quantization '{}'; expected 'fp32', 'sq8', or 'bq'",
+                other
+            ))),
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Sq8 => "sq8",
+            Self::Bq => "bq",
+        }
+    }
+
+    #[inline]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Fp32 => 0,
+            Self::Sq8 => 1,
+            Self::Bq => 2,
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Result<Self, SutraError> {
+        match v {
+            0 => Ok(Self::Fp32),
+            1 => Ok(Self::Sq8),
+            2 => Ok(Self::Bq),
+            _ => Err(SutraError::InvalidHeader(format!(
+                "Unsupported HNSW quantization tag {}",
+                v
+            ))),
+        }
+    }
+
+    /// Computes Stage-1 over-fetch factor for two-stage Quantized HNSW + Mmap FP32 reranking.
+    #[inline]
+    pub fn resolve_rerank_k(self, top_k: usize, dim: usize, explicit: Option<usize>) -> usize {
+        if let Some(rk) = explicit {
+            return rk.max(top_k);
+        }
+        match self {
+            Self::Fp32 => top_k,
+            Self::Sq8 => top_k.saturating_mul(10).max(100),
+            Self::Bq => {
+                if dim >= 384 {
+                    top_k.saturating_mul(20).max(200)
+                } else {
+                    top_k.saturating_mul(30).max(300)
+                }
+            }
+        }
+    }
+}
+
+/// Abstract vector scorer enabling HNSW construction and search over FP32, SQ8, or BQ slabs.
+pub trait HnswVectorSource: Sync {
+    type NodeQuery<'q>: Sync;
+
+    fn vec_len(&self) -> usize;
+    fn prefetch(&self, idx: usize);
+    fn metric(&self) -> Metric;
+    fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError>;
+    fn prepare_node(&self, idx: usize) -> Self::NodeQuery<'_>;
+    fn score_query(&self, q: &Self::NodeQuery<'_>, idx: usize) -> Result<f32, SutraError>;
+}
+
+/// Full-precision FP32 vector source backed by any `VectorStore` (`VectorArena`, mmap, or `Vec<Vec<f32>>`).
+pub struct Fp32HnswSource<'a, V: VectorStore + Sync + ?Sized> {
+    pub vectors: &'a V,
+    pub metric: Metric,
+    pub is_normalized: bool,
+}
+
+impl<'a, V: VectorStore + Sync + ?Sized> HnswVectorSource for Fp32HnswSource<'a, V> {
+    type NodeQuery<'q> = &'q [f32];
+
+    #[inline]
+    fn vec_len(&self) -> usize {
+        self.vectors.vec_len()
+    }
+
+    #[inline]
+    fn prefetch(&self, idx: usize) {
+        prefetch_slice(self.vectors.vec_slice(idx));
+    }
+
+    #[inline]
+    fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    #[inline]
+    fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError> {
+        Ok(query)
+    }
+
+    #[inline]
+    fn prepare_node(&self, idx: usize) -> Self::NodeQuery<'_> {
+        self.vectors.vec_slice(idx)
+    }
+
+    #[inline]
+    fn score_query(&self, q: &Self::NodeQuery<'_>, idx: usize) -> Result<f32, SutraError> {
+        compute_vector_score(q, self.vectors.vec_slice(idx), self.metric, self.is_normalized)
+    }
+}
+
+/// Prepared query representation for asymmetric SIMD SQ8 HNSW scoring.
+pub struct Sq8PreparedQuery<'a> {
+    pub vec: Cow<'a, [f32]>,
+    pub sum: f32,
+}
+
+/// 4x compressed SQ8 HNSW vector source using asymmetric SIMD scoring in RAM.
+pub struct Sq8HnswSource<'a> {
+    pub arena: &'a SQ8Arena,
+    pub metric: Metric,
+}
+
+impl<'a> HnswVectorSource for Sq8HnswSource<'a> {
+    type NodeQuery<'q> = Sq8PreparedQuery<'q>;
+
+    #[inline]
+    fn vec_len(&self) -> usize {
+        self.arena.len()
+    }
+
+    #[inline]
+    fn prefetch(&self, idx: usize) {
+        if idx < self.arena.len() {
+            prefetch_slice(self.arena.data_slice(idx));
+        }
+    }
+
+    #[inline]
+    fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    #[inline]
+    fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError> {
+        let sum = query.iter().sum();
+        Ok(Sq8PreparedQuery {
+            vec: Cow::Borrowed(query),
+            sum,
+        })
+    }
+
+    #[inline]
+    fn prepare_node(&self, idx: usize) -> Self::NodeQuery<'_> {
+        let v = self.arena.dequantize(idx);
+        let sum = v.iter().sum();
+        Sq8PreparedQuery {
+            vec: Cow::Owned(v),
+            sum,
+        }
+    }
+
+    #[inline]
+    fn score_query(&self, q: &Self::NodeQuery<'_>, idx: usize) -> Result<f32, SutraError> {
+        self.arena
+            .try_score_idx(idx, q.vec.as_ref(), q.sum, self.metric)
+    }
+}
+
+/// 32x compressed 1-bit Binary Quantization HNSW vector source using mean-centered POPCNT Hamming distance.
+pub struct BqHnswSource<'a> {
+    pub arena: &'a BQArena,
+    pub centroid: Option<&'a [f32]>,
+    pub metric: Metric,
+}
+
+impl<'a> HnswVectorSource for BqHnswSource<'a> {
+    type NodeQuery<'q> = Cow<'q, [u64]>;
+
+    #[inline]
+    fn vec_len(&self) -> usize {
+        self.arena.len()
+    }
+
+    #[inline]
+    fn prefetch(&self, idx: usize) {
+        if idx < self.arena.len() {
+            prefetch_slice(self.arena.word_slice(idx));
+        }
+    }
+
+    #[inline]
+    fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    #[inline]
+    fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError> {
+        if self.metric == Metric::Euclidean {
+            return Err(SutraError::InvalidQuery(
+                "BQ quantized HNSW is not supported for Euclidean metric".into(),
+            ));
+        }
+        let bq = match self.centroid {
+            Some(c) => BQVector::quantize_centered(query, c),
+            None => BQVector::quantize(query),
+        };
+        Ok(Cow::Owned(bq.bits))
+    }
+
+    #[inline]
+    fn prepare_node(&self, idx: usize) -> Self::NodeQuery<'_> {
+        Cow::Borrowed(self.arena.word_slice(idx))
+    }
+
+    #[inline]
+    fn score_query(&self, q: &Self::NodeQuery<'_>, idx: usize) -> Result<f32, SutraError> {
+        let dist = self.arena.try_hamming_idx(idx, q.as_ref())?;
+        let dim = self.arena.dim.max(1) as f32;
+        Ok((dim - 2.0 * (dist as f32)) / dim)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +459,7 @@ impl NeighborSource for [RwLock<Vec<u32>>] {
 #[derive(Debug, Clone)]
 pub struct HNSWIndex {
     pub config: HNSWConfig,
+    pub quantization: HnswQuantization,
     pub entry_point: Option<u32>,
     pub max_level: usize,
     /// `layers[level][node_id] -> neighbor node IDs`
@@ -232,9 +473,14 @@ pub struct HNSWIndex {
 
 impl HNSWIndex {
     pub fn new(config: HNSWConfig) -> Self {
+        Self::new_with_quantization(config, HnswQuantization::Fp32)
+    }
+
+    pub fn new_with_quantization(config: HNSWConfig, quantization: HnswQuantization) -> Self {
         let rng = StdRng::seed_from_u64(config.seed);
         Self {
             config,
+            quantization,
             entry_point: None,
             max_level: 0,
             layers: Vec::new(),
@@ -253,9 +499,31 @@ impl HNSWIndex {
         node_levels: Vec<Option<usize>>,
         tombstones: RoaringBitmap,
     ) -> Self {
+        Self::from_persisted_with_quantization(
+            config,
+            HnswQuantization::Fp32,
+            entry_point,
+            max_level,
+            layers,
+            node_levels,
+            tombstones,
+        )
+    }
+
+    /// Reconstructs an `HNSWIndex` with its persisted `HnswQuantization` mode.
+    pub fn from_persisted_with_quantization(
+        config: HNSWConfig,
+        quantization: HnswQuantization,
+        entry_point: Option<u32>,
+        max_level: usize,
+        layers: Vec<Vec<Vec<u32>>>,
+        node_levels: Vec<Option<usize>>,
+        tombstones: RoaringBitmap,
+    ) -> Self {
         let rng = StdRng::seed_from_u64(config.seed);
         Self {
             config,
+            quantization,
             entry_point,
             max_level,
             layers,
@@ -354,15 +622,14 @@ impl HNSWIndex {
     /// HNSW Algorithm 4 diversity heuristic in distance space:
     /// prunes candidate `e` only if it is strictly closer to an already-selected
     /// neighbor `r` (`dist(e, r) < dist(q, e)`) than to the base node `q`.
-    fn select_neighbors_heuristic_into<V: VectorStore + ?Sized>(
+    fn select_neighbors_heuristic_into<S: HnswVectorSource + ?Sized>(
         candidates: &[Candidate],
         m_max: usize,
-        all_vectors: &V,
-        metric: Metric,
-        is_normalized: bool,
+        source: &S,
         selected: &mut Vec<u32>,
         discarded: &mut Vec<u32>,
     ) {
+        let metric = source.metric();
         selected.clear();
         discarded.clear();
         if candidates.len() <= m_max {
@@ -372,37 +639,33 @@ impl HNSWIndex {
         selected.reserve(m_max);
         let c_len = candidates.len();
         if c_len > 0 {
-            prefetch_vector_slice(all_vectors.vec_slice(candidates[0].id as usize));
+            source.prefetch(candidates[0].id as usize);
         }
         for (j, cand) in candidates.iter().enumerate() {
             if selected.len() >= m_max {
                 break;
             }
             if j + 1 < c_len {
-                prefetch_vector_slice(all_vectors.vec_slice(candidates[j + 1].id as usize));
+                source.prefetch(candidates[j + 1].id as usize);
             }
             if selected.is_empty() {
                 selected.push(cand.id);
                 continue;
             }
             let dist_q = Self::score_to_distance(cand.score, metric);
-            let cand_vec = all_vectors.vec_slice(cand.id as usize);
+            let cand_q = source.prepare_node(cand.id as usize);
             let mut closer_to_existing = false;
             let sel_len = selected.len();
             if sel_len > 0 {
-                prefetch_vector_slice(all_vectors.vec_slice(selected[0] as usize));
+                source.prefetch(selected[0] as usize);
             }
             for (k, &sel_id) in selected.iter().enumerate() {
                 if k + 1 < sel_len {
-                    prefetch_vector_slice(all_vectors.vec_slice(selected[k + 1] as usize));
+                    source.prefetch(selected[k + 1] as usize);
                 }
-                let sim_r = compute_vector_score(
-                    cand_vec,
-                    all_vectors.vec_slice(sel_id as usize),
-                    metric,
-                    is_normalized,
-                )
-                .unwrap_or(f32::NEG_INFINITY);
+                let sim_r = source
+                    .score_query(&cand_q, sel_id as usize)
+                    .unwrap_or(f32::NEG_INFINITY);
                 let dist_r = Self::score_to_distance(sim_r, metric);
                 if dist_r < dist_q {
                     closer_to_existing = true;
@@ -423,21 +686,17 @@ impl HNSWIndex {
         }
     }
 
-    fn select_neighbors_heuristic<V: VectorStore + ?Sized>(
+    fn select_neighbors_heuristic_source<S: HnswVectorSource + ?Sized>(
         candidates: &[Candidate],
         m_max: usize,
-        all_vectors: &V,
-        metric: Metric,
-        is_normalized: bool,
+        source: &S,
     ) -> Vec<u32> {
         let mut selected = Vec::with_capacity(m_max);
         let mut discarded = Vec::new();
         Self::select_neighbors_heuristic_into(
             candidates,
             m_max,
-            all_vectors,
-            metric,
-            is_normalized,
+            source,
             &mut selected,
             &mut discarded,
         );
@@ -445,7 +704,7 @@ impl HNSWIndex {
     }
 
     /// Dynamically inserts a document vector into the flat HNSW graph.
-    pub fn insert<V: VectorStore + ?Sized>(
+    pub fn insert<V: VectorStore + Sync + ?Sized>(
         &mut self,
         doc_id: u32,
         vector: &[f32],
@@ -453,14 +712,39 @@ impl HNSWIndex {
         metric: Metric,
         is_normalized: bool,
     ) -> Result<(), SutraError> {
+        let source = Fp32HnswSource {
+            vectors: all_vectors,
+            metric,
+            is_normalized,
+        };
+        let q = source.prepare_query(vector)?;
+        self.insert_with_prepared(doc_id, &q, &source)
+    }
+
+    /// Dynamically inserts an indexed node using an explicit quantized/FP32 `HnswVectorSource`.
+    pub fn insert_with_source<S: HnswVectorSource + ?Sized>(
+        &mut self,
+        doc_id: u32,
+        source: &S,
+    ) -> Result<(), SutraError> {
+        let q = source.prepare_node(doc_id as usize);
+        self.insert_with_prepared(doc_id, &q, source)
+    }
+
+    fn insert_with_prepared<S: HnswVectorSource + ?Sized>(
+        &mut self,
+        doc_id: u32,
+        vector_q: &S::NodeQuery<'_>,
+        source: &S,
+    ) -> Result<(), SutraError> {
         let idx = doc_id as usize;
         if idx < self.node_levels.len() && self.node_levels[idx].is_some() && !self.tombstones.contains(doc_id) {
-            self.delete_node(doc_id, all_vectors, metric, is_normalized);
+            self.delete_node_id(doc_id);
         }
         self.tombstones.remove(doc_id);
 
         let node_level = self.random_level();
-        let node_cap = self.node_levels.len().max(idx + 1).max(all_vectors.vec_len());
+        let node_cap = self.node_levels.len().max(idx + 1).max(source.vec_len());
         while self.layers.len() <= node_level {
             self.layers.push(vec![Vec::new(); node_cap]);
         }
@@ -480,12 +764,7 @@ impl HNSWIndex {
         };
 
         let mut curr_obj = curr_ep;
-        let mut curr_score = compute_vector_score(
-            vector,
-            all_vectors.vec_slice(curr_obj as usize),
-            metric,
-            is_normalized,
-        )?;
+        let mut curr_score = source.score_query(vector_q, curr_obj as usize)?;
 
         // Top-down greedy routing above `node_level`
         for l in (node_level + 1..=self.max_level).rev() {
@@ -493,12 +772,7 @@ impl HNSWIndex {
             while changed {
                 changed = false;
                 for &nbr in self.neighbors_at(l, curr_obj) {
-                    let score = compute_vector_score(
-                        vector,
-                        all_vectors.vec_slice(nbr as usize),
-                        metric,
-                        is_normalized,
-                    )?;
+                    let score = source.score_query(vector_q, nbr as usize)?;
                     if score > curr_score {
                         curr_score = score;
                         curr_obj = nbr;
@@ -514,14 +788,12 @@ impl HNSWIndex {
 
         for l in (0..=insert_top).rev() {
             let m_max = if l == 0 { self.config.m0 } else { self.config.m };
-            let candidates = self.search_layer(
-                vector,
+            let candidates = self.search_layer_with_source(
+                vector_q,
                 &enter_pts,
                 self.config.ef_construction,
                 l,
-                all_vectors,
-                metric,
-                is_normalized,
+                source,
                 FilterMask::None,
             )?;
 
@@ -530,12 +802,10 @@ impl HNSWIndex {
                 .copied()
                 .filter(|c| c.id != doc_id && !self.tombstones.contains(c.id))
                 .collect();
-            let neighbors = Self::select_neighbors_heuristic(
+            let neighbors = Self::select_neighbors_heuristic_source(
                 &filtered_cands,
                 self.config.m,
-                all_vectors,
-                metric,
-                is_normalized,
+                source,
             );
             self.layers[l][idx] = neighbors.clone();
 
@@ -545,28 +815,22 @@ impl HNSWIndex {
                 if !nbr_neighbors.contains(&doc_id) {
                     nbr_neighbors.push(doc_id);
                     if nbr_neighbors.len() > m_max {
-                        let nbr_vec = all_vectors.vec_slice(nbr_idx);
+                        let nbr_q = source.prepare_node(nbr_idx);
                         let mut scored_nbrs: Vec<Candidate> = nbr_neighbors
                             .iter()
                             .filter(|&&n| !self.tombstones.contains(n))
                             .map(|&n| {
-                                let s = compute_vector_score(
-                                    nbr_vec,
-                                    all_vectors.vec_slice(n as usize),
-                                    metric,
-                                    is_normalized,
-                                )
-                                .unwrap_or(f32::NEG_INFINITY);
+                                let s = source
+                                    .score_query(&nbr_q, n as usize)
+                                    .unwrap_or(f32::NEG_INFINITY);
                                 Candidate { id: n, score: s }
                             })
                             .collect();
                         scored_nbrs.sort_by(|a, b| b.cmp(a));
-                        self.layers[l][nbr_idx] = Self::select_neighbors_heuristic(
+                        self.layers[l][nbr_idx] = Self::select_neighbors_heuristic_source(
                             &scored_nbrs,
                             m_max,
-                            all_vectors,
-                            metric,
-                            is_normalized,
+                            source,
                         );
                     }
                 }
@@ -586,17 +850,15 @@ impl HNSWIndex {
     }
 
     /// Inserts an already level-assigned node into `self` sequentially (used for bootstrap).
-    fn insert_preassigned_seq<V: VectorStore + ?Sized>(
+    fn insert_preassigned_seq_source<S: HnswVectorSource + ?Sized>(
         &mut self,
         doc_id: u32,
         node_level: usize,
-        all_vectors: &V,
-        metric: Metric,
-        is_normalized: bool,
+        source: &S,
         scratch: &mut SearchScratch,
     ) -> Result<(), SutraError> {
         let idx = doc_id as usize;
-        let vector = all_vectors.vec_slice(idx);
+        let vector_q = source.prepare_node(idx);
         let curr_ep = match self.entry_point {
             Some(ep) if !self.tombstones.contains(ep) => ep,
             _ => {
@@ -607,24 +869,14 @@ impl HNSWIndex {
         };
 
         let mut curr_obj = curr_ep;
-        let mut curr_score = compute_vector_score(
-            vector,
-            all_vectors.vec_slice(curr_obj as usize),
-            metric,
-            is_normalized,
-        )?;
+        let mut curr_score = source.score_query(&vector_q, curr_obj as usize)?;
 
         for l in (node_level + 1..=self.max_level).rev() {
             let mut changed = true;
             while changed {
                 changed = false;
                 for &nbr in self.neighbors_at(l, curr_obj) {
-                    let score = compute_vector_score(
-                        vector,
-                        all_vectors.vec_slice(nbr as usize),
-                        metric,
-                        is_normalized,
-                    )?;
+                    let score = source.score_query(&vector_q, nbr as usize)?;
                     if score > curr_score {
                         curr_score = score;
                         curr_obj = nbr;
@@ -642,12 +894,10 @@ impl HNSWIndex {
             Self::search_layer_source(
                 self.layers[l].as_slice(),
                 &self.tombstones,
-                vector,
+                &vector_q,
                 &enter_pts,
                 self.config.ef_construction,
-                all_vectors,
-                metric,
-                is_normalized,
+                source,
                 FilterMask::None,
                 scratch,
             )?;
@@ -661,9 +911,7 @@ impl HNSWIndex {
             Self::select_neighbors_heuristic_into(
                 &scratch.filtered_cands,
                 m_select,
-                all_vectors,
-                metric,
-                is_normalized,
+                source,
                 &mut scratch.selected_buf,
                 &mut scratch.discarded_buf,
             );
@@ -676,17 +924,13 @@ impl HNSWIndex {
                 if !nbr_neighbors.contains(&doc_id) {
                     nbr_neighbors.push(doc_id);
                     if nbr_neighbors.len() > m_max {
-                        let nbr_vec = all_vectors.vec_slice(nbr_idx);
+                        let nbr_q = source.prepare_node(nbr_idx);
                         scratch.scored_nbrs.clear();
                         for &n in nbr_neighbors.iter() {
                             if !self.tombstones.contains(n) {
-                                let s = compute_vector_score(
-                                    nbr_vec,
-                                    all_vectors.vec_slice(n as usize),
-                                    metric,
-                                    is_normalized,
-                                )
-                                .unwrap_or(f32::NEG_INFINITY);
+                                let s = source
+                                    .score_query(&nbr_q, n as usize)
+                                    .unwrap_or(f32::NEG_INFINITY);
                                 scratch.scored_nbrs.push(Candidate { id: n, score: s });
                             }
                         }
@@ -694,9 +938,7 @@ impl HNSWIndex {
                         Self::select_neighbors_heuristic_into(
                             &scratch.scored_nbrs,
                             m_max,
-                            all_vectors,
-                            metric,
-                            is_normalized,
+                            source,
                             &mut scratch.selected_buf,
                             &mut scratch.discarded_buf,
                         );
@@ -719,14 +961,27 @@ impl HNSWIndex {
         Ok(())
     }
 
-    /// Parallel batch HNSW graph construction across CPU cores via Rayon using per-node `RwLock`
-    /// adjacency lists and lock-free read snapshots during SIMD scoring.
+    /// Parallel batch HNSW graph construction across CPU cores via Rayon using FP32 `VectorStore`.
     pub fn build_batch<V: VectorStore + Sync + ?Sized>(
         &mut self,
         doc_ids: &[u32],
         all_vectors: &V,
         metric: Metric,
         is_normalized: bool,
+    ) -> Result<(), SutraError> {
+        let source = Fp32HnswSource {
+            vectors: all_vectors,
+            metric,
+            is_normalized,
+        };
+        self.build_batch_source(doc_ids, &source)
+    }
+
+    /// Parallel batch HNSW graph construction across CPU cores over any `HnswVectorSource` (FP32, SQ8, or BQ).
+    pub fn build_batch_source<S: HnswVectorSource + ?Sized>(
+        &mut self,
+        doc_ids: &[u32],
+        source: &S,
     ) -> Result<(), SutraError> {
         if doc_ids.is_empty() {
             return Ok(());
@@ -738,14 +993,14 @@ impl HNSWIndex {
                 && self.node_levels[idx].is_some()
                 && !self.tombstones.contains(doc_id)
             {
-                self.delete_node(doc_id, all_vectors, metric, is_normalized);
+                self.delete_node_id(doc_id);
             }
             self.tombstones.remove(doc_id);
         }
 
         let max_id = doc_ids.iter().copied().max().unwrap_or(0) as usize;
         let cap = (max_id + 1)
-            .max(all_vectors.vec_len())
+            .max(source.vec_len())
             .max(self.node_levels.len());
 
         let mut assignments = Vec::with_capacity(doc_ids.len());
@@ -773,7 +1028,7 @@ impl HNSWIndex {
         let bootstrap_len = assignments.len().min(64);
         let mut boot_scratch = SearchScratch::new(cap, self.config.ef_construction);
         for &(doc_id, lvl) in &assignments[..bootstrap_len] {
-            self.insert_preassigned_seq(doc_id, lvl, all_vectors, metric, is_normalized, &mut boot_scratch)?;
+            self.insert_preassigned_seq_source(doc_id, lvl, source, &mut boot_scratch)?;
         }
 
         if bootstrap_len == assignments.len() {
@@ -799,7 +1054,7 @@ impl HNSWIndex {
                 || SearchScratch::new(cap, ef_construction),
                 |scratch, &(doc_id, node_level)| -> Result<(), SutraError> {
                     let idx = doc_id as usize;
-                    let vector = all_vectors.vec_slice(idx);
+                    let vector_q = source.prepare_node(idx);
 
                     // Serialize only the O(log N) nodes that raise global `max_level`
                     // so upper-layer hubs never fragment concurrently.
@@ -816,12 +1071,7 @@ impl HNSWIndex {
                     };
 
                     let mut curr_obj = curr_ep;
-                    let mut curr_score = compute_vector_score(
-                        vector,
-                        all_vectors.vec_slice(curr_obj as usize),
-                        metric,
-                        is_normalized,
-                    )?;
+                    let mut curr_score = source.score_query(&vector_q, curr_obj as usize)?;
 
                     for l in (node_level + 1..=top_level).rev() {
                         let layer_slice = locked_layers[l].as_slice();
@@ -830,12 +1080,7 @@ impl HNSWIndex {
                             changed = false;
                             let nbrs = layer_slice.read_neighbors(curr_obj, &mut scratch.nbr_buf);
                             for &nbr in nbrs {
-                                let score = compute_vector_score(
-                                    vector,
-                                    all_vectors.vec_slice(nbr as usize),
-                                    metric,
-                                    is_normalized,
-                                )?;
+                                let score = source.score_query(&vector_q, nbr as usize)?;
                                 if score > curr_score {
                                     curr_score = score;
                                     curr_obj = nbr;
@@ -857,12 +1102,10 @@ impl HNSWIndex {
                         Self::search_layer_source(
                             locked_layers[l].as_slice(),
                             tombs,
-                            vector,
+                            &vector_q,
                             &enter_copy,
                             ef_construction,
-                            all_vectors,
-                            metric,
-                            is_normalized,
+                            source,
                             FilterMask::None,
                             scratch,
                         )?;
@@ -876,9 +1119,7 @@ impl HNSWIndex {
                         Self::select_neighbors_heuristic_into(
                             &scratch.filtered_cands,
                             m,
-                            all_vectors,
-                            metric,
-                            is_normalized,
+                            source,
                             &mut scratch.selected_buf,
                             &mut scratch.discarded_buf,
                         );
@@ -903,28 +1144,20 @@ impl HNSWIndex {
                             if !nbr_guard.contains(&doc_id) {
                                 nbr_guard.push(doc_id);
                                 if nbr_guard.len() > m_max {
-                                    let nbr_vec = all_vectors.vec_slice(nbr_idx);
+                                    let nbr_q = source.prepare_node(nbr_idx);
                                     scratch.scored_nbrs.clear();
                                     let guard_len = nbr_guard.len();
                                     if guard_len > 0 {
-                                        prefetch_vector_slice(
-                                            all_vectors.vec_slice(nbr_guard[0] as usize),
-                                        );
+                                        source.prefetch(nbr_guard[0] as usize);
                                     }
                                     for (k, &n) in nbr_guard.iter().enumerate() {
                                         if k + 1 < guard_len {
-                                            prefetch_vector_slice(
-                                                all_vectors.vec_slice(nbr_guard[k + 1] as usize),
-                                            );
+                                            source.prefetch(nbr_guard[k + 1] as usize);
                                         }
                                         if !tombs.contains(n) {
-                                            let s = compute_vector_score(
-                                                nbr_vec,
-                                                all_vectors.vec_slice(n as usize),
-                                                metric,
-                                                is_normalized,
-                                            )
-                                            .unwrap_or(f32::NEG_INFINITY);
+                                            let s = source
+                                                .score_query(&nbr_q, n as usize)
+                                                .unwrap_or(f32::NEG_INFINITY);
                                             scratch.scored_nbrs.push(Candidate { id: n, score: s });
                                         }
                                     }
@@ -932,9 +1165,7 @@ impl HNSWIndex {
                                     Self::select_neighbors_heuristic_into(
                                         &scratch.scored_nbrs,
                                         m_max,
-                                        all_vectors,
-                                        metric,
-                                        is_normalized,
+                                        source,
                                         &mut scratch.selected_buf,
                                         &mut scratch.discarded_buf,
                                     );
@@ -969,15 +1200,8 @@ impl HNSWIndex {
         par_result
     }
 
-    /// Marks `doc_id` deleted in O(1) via `RoaringBitmap` tombstones instead of scanning
-    /// all graph adjacency lists in O(N). Dangling edges are scrubbed during `compact()`.
-    pub fn delete_node<V: VectorStore + ?Sized>(
-        &mut self,
-        doc_id: u32,
-        _all_vectors: &V,
-        _metric: Metric,
-        _is_normalized: bool,
-    ) -> bool {
+    /// Marks `doc_id` deleted in O(1) without touching vector storage.
+    pub fn delete_node_id(&mut self, doc_id: u32) -> bool {
         let idx = doc_id as usize;
         if idx >= self.node_levels.len()
             || self.node_levels[idx].is_none()
@@ -1015,6 +1239,18 @@ impl HNSWIndex {
         true
     }
 
+    /// Marks `doc_id` deleted in O(1) via `RoaringBitmap` tombstones instead of scanning
+    /// all graph adjacency lists in O(N). Dangling edges are scrubbed during `compact()`.
+    pub fn delete_node<V: VectorStore + ?Sized>(
+        &mut self,
+        doc_id: u32,
+        _all_vectors: &V,
+        _metric: Metric,
+        _is_normalized: bool,
+    ) -> bool {
+        self.delete_node_id(doc_id)
+    }
+
     /// Scrubs all tombstoned node IDs and incoming references across every flat graph layer.
     pub fn compact_tombstones(&mut self) {
         if self.tombstones.is_empty() {
@@ -1040,15 +1276,13 @@ impl HNSWIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_layer_source<V: VectorStore + ?Sized, L: NeighborSource + ?Sized>(
+    fn search_layer_source<S: HnswVectorSource + ?Sized, L: NeighborSource + ?Sized>(
         layer_vecs: &L,
         tombstones: &RoaringBitmap,
-        query: &[f32],
+        query: &S::NodeQuery<'_>,
         enter_points: &[u32],
         ef: usize,
-        all_vectors: &V,
-        metric: Metric,
-        is_normalized: bool,
+        source: &S,
         filter: FilterMask<'_>,
         scratch: &mut SearchScratch,
     ) -> Result<(), SutraError> {
@@ -1056,7 +1290,7 @@ impl HNSWIndex {
 
         scratch
             .visited
-            .reset(all_vectors.vec_len().max(layer_vecs.node_len()));
+            .reset(source.vec_len().max(layer_vecs.node_len()));
         scratch.results.clear();
         scratch.candidates.clear();
         scratch.layer_out.clear();
@@ -1065,12 +1299,7 @@ impl HNSWIndex {
             if !scratch.visited.insert(ep) {
                 continue;
             }
-            let score = compute_vector_score(
-                query,
-                all_vectors.vec_slice(ep as usize),
-                metric,
-                is_normalized,
-            )?;
+            let score = source.score_query(query, ep as usize)?;
             let cand = Candidate { id: ep, score };
             scratch.candidates.push(cand);
             if is_valid(ep) {
@@ -1102,25 +1331,18 @@ impl HNSWIndex {
 
             let unvis_len = scratch.unvisited_buf.len();
             if unvis_len > 0 {
-                prefetch_vector_slice(all_vectors.vec_slice(scratch.unvisited_buf[0] as usize));
+                source.prefetch(scratch.unvisited_buf[0] as usize);
                 if unvis_len > 1 {
-                    prefetch_vector_slice(all_vectors.vec_slice(scratch.unvisited_buf[1] as usize));
+                    source.prefetch(scratch.unvisited_buf[1] as usize);
                 }
             }
 
             for i in 0..unvis_len {
                 if i + 2 < unvis_len {
-                    prefetch_vector_slice(
-                        all_vectors.vec_slice(scratch.unvisited_buf[i + 2] as usize),
-                    );
+                    source.prefetch(scratch.unvisited_buf[i + 2] as usize);
                 }
                 let nbr = scratch.unvisited_buf[i];
-                let score = compute_vector_score(
-                    query,
-                    all_vectors.vec_slice(nbr as usize),
-                    metric,
-                    is_normalized,
-                )?;
+                let score = source.score_query(query, nbr as usize)?;
                 let cand = Candidate { id: nbr, score };
                 let worst = scratch
                     .results
@@ -1148,15 +1370,13 @@ impl HNSWIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_layer<V: VectorStore + ?Sized>(
+    fn search_layer_with_source<S: HnswVectorSource + ?Sized>(
         &self,
-        query: &[f32],
+        query: &S::NodeQuery<'_>,
         enter_points: &[u32],
         ef: usize,
         level: usize,
-        all_vectors: &V,
-        metric: Metric,
-        is_normalized: bool,
+        source: &S,
         filter: FilterMask<'_>,
     ) -> Result<Vec<Candidate>, SutraError> {
         let layer_vecs = self.layers[level].as_slice();
@@ -1168,25 +1388,21 @@ impl HNSWIndex {
                     query,
                     enter_points,
                     ef,
-                    all_vectors,
-                    metric,
-                    is_normalized,
+                    source,
                     filter,
                     &mut scratch,
                 )?;
                 Ok(std::mem::take(&mut scratch.layer_out))
             } else {
                 let mut fallback =
-                    SearchScratch::new(all_vectors.vec_len().max(layer_vecs.len()), ef);
+                    SearchScratch::new(source.vec_len().max(layer_vecs.len()), ef);
                 Self::search_layer_source(
                     layer_vecs,
                     &self.tombstones,
                     query,
                     enter_points,
                     ef,
-                    all_vectors,
-                    metric,
-                    is_normalized,
+                    source,
                     filter,
                     &mut fallback,
                 )?;
@@ -1196,14 +1412,12 @@ impl HNSWIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_internal<V: VectorStore + ?Sized>(
+    fn search_internal_source<S: HnswVectorSource + ?Sized>(
         &self,
         query: &[f32],
-        all_vectors: &V,
+        source: &S,
         k: usize,
         ef_search: usize,
-        metric: Metric,
-        is_normalized: bool,
         filter: FilterMask<'_>,
     ) -> Result<Vec<(u32, f32)>, SutraError> {
         if k == 0 || self.layers.is_empty() {
@@ -1214,25 +1428,16 @@ impl HNSWIndex {
             None => return Ok(Vec::new()),
         };
 
+        let q = source.prepare_query(query)?;
         let mut curr_obj = ep;
-        let mut curr_score = compute_vector_score(
-            query,
-            all_vectors.vec_slice(curr_obj as usize),
-            metric,
-            is_normalized,
-        )?;
+        let mut curr_score = source.score_query(&q, curr_obj as usize)?;
 
         for l in (1..=self.max_level).rev() {
             let mut changed = true;
             while changed {
                 changed = false;
                 for &nbr in self.neighbors_at(l, curr_obj) {
-                    let score = compute_vector_score(
-                        query,
-                        all_vectors.vec_slice(nbr as usize),
-                        metric,
-                        is_normalized,
-                    )?;
+                    let score = source.score_query(&q, nbr as usize)?;
                     if score > curr_score {
                         curr_score = score;
                         curr_obj = nbr;
@@ -1295,14 +1500,12 @@ impl HNSWIndex {
             }
         }
 
-        let mut candidates = self.search_layer(
-            query,
+        let mut candidates = self.search_layer_with_source(
+            &q,
             &enter_pts,
             effective_ef,
             0,
-            all_vectors,
-            metric,
-            is_normalized,
+            source,
             filter,
         )?;
 
@@ -1330,14 +1533,12 @@ impl HNSWIndex {
                 let sample_cap = effective_ef.max(64);
                 let step = (valid_ids.len() / sample_cap).max(1);
                 let valid_eps: Vec<u32> = valid_ids.into_iter().step_by(step).take(sample_cap).collect();
-                let extra = self.search_layer(
-                    query,
+                let extra = self.search_layer_with_source(
+                    &q,
                     &valid_eps,
                     effective_ef,
                     0,
-                    all_vectors,
-                    metric,
-                    is_normalized,
+                    source,
                     filter,
                 )?;
                 let mut seen: HashSet<u32> = candidates.iter().map(|c| c.id).collect();
@@ -1358,9 +1559,25 @@ impl HNSWIndex {
         Ok(results)
     }
 
+    /// Queries the HNSW graph using any `HnswVectorSource` (FP32, SQ8, or BQ) and a `RoaringBitmap` filter mask.
+    pub fn search_with_bitmap_source<S: HnswVectorSource + ?Sized>(
+        &self,
+        query: &[f32],
+        source: &S,
+        k: usize,
+        ef_search: usize,
+        filter_bitmap: Option<&RoaringBitmap>,
+    ) -> Result<Vec<(u32, f32)>, SutraError> {
+        let filter = match filter_bitmap {
+            Some(bm) => FilterMask::Bitmap(bm),
+            None => FilterMask::None,
+        };
+        self.search_internal_source(query, source, k, ef_search, filter)
+    }
+
     /// Queries the HNSW graph using a dense boolean slice filter.
     #[allow(clippy::too_many_arguments)]
-    pub fn search<V: VectorStore + ?Sized>(
+    pub fn search<V: VectorStore + Sync + ?Sized>(
         &self,
         query: &[f32],
         all_vectors: &V,
@@ -1374,12 +1591,17 @@ impl HNSWIndex {
             Some(m) => FilterMask::Slice(m),
             None => FilterMask::None,
         };
-        self.search_internal(query, all_vectors, k, ef_search, metric, is_normalized, filter)
+        let source = Fp32HnswSource {
+            vectors: all_vectors,
+            metric,
+            is_normalized,
+        };
+        self.search_internal_source(query, &source, k, ef_search, filter)
     }
 
     /// Queries the HNSW graph directly with a pre-evaluated `RoaringBitmap` filter mask.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_with_bitmap<V: VectorStore + ?Sized>(
+    pub fn search_with_bitmap<V: VectorStore + Sync + ?Sized>(
         &self,
         query: &[f32],
         all_vectors: &V,
@@ -1393,7 +1615,126 @@ impl HNSWIndex {
             Some(bm) => FilterMask::Bitmap(bm),
             None => FilterMask::None,
         };
-        self.search_internal(query, all_vectors, k, ef_search, metric, is_normalized, filter)
+        let source = Fp32HnswSource {
+            vectors: all_vectors,
+            metric,
+            is_normalized,
+        };
+        self.search_internal_source(query, &source, k, ef_search, filter)
+    }
+
+    /// Executes single-stage FP32 or two-stage Quantized HNSW + exact FP32 reranking.
+    ///
+    /// When `self.quantization` is `Sq8` or `Bq`, Stage 1 traverses the quantized HNSW graph in
+    /// RAM to collect `rerank_k` candidates and Stage 2 scores ONLY those candidates against
+    /// `fetch_fp32(doc_idx)` (e.g. disk-backed `mmap`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_two_stage<'a, V, F>(
+        &self,
+        normalized_q: &[f32],
+        dim: usize,
+        k: usize,
+        rerank_k: Option<usize>,
+        metric: Metric,
+        is_cosine: bool,
+        filter_bitmap: Option<&RoaringBitmap>,
+        fp32_vectors: Option<&V>,
+        sq8_arena: Option<&SQ8Arena>,
+        bq_arena: Option<&BQArena>,
+        bq_centroid: Option<&[f32]>,
+        fetch_fp32: F,
+    ) -> Result<Vec<(u32, f32)>, SutraError>
+    where
+        V: VectorStore + Sync + ?Sized,
+        F: Fn(usize) -> Option<Cow<'a, [f32]>>,
+    {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        match self.quantization {
+            HnswQuantization::Fp32 => {
+                let vectors = fp32_vectors.ok_or_else(|| {
+                    SutraError::InvalidQuery("FP32 vectors unavailable for FP32 HNSW search".into())
+                })?;
+                let ef = self.config.ef_search.max(k);
+                self.search_with_bitmap(
+                    normalized_q,
+                    vectors,
+                    k,
+                    ef,
+                    metric,
+                    is_cosine,
+                    filter_bitmap,
+                )
+            }
+            HnswQuantization::Sq8 => {
+                let arena = sq8_arena.ok_or_else(|| {
+                    SutraError::InvalidQuery("SQ8 arena unavailable for SQ8-HNSW search".into())
+                })?;
+                let stage1_k = self.quantization.resolve_rerank_k(k, dim, rerank_k);
+                let ef = self.config.ef_search.max(stage1_k);
+                let src = Sq8HnswSource { arena, metric };
+                let stage1 = self.search_with_bitmap_source(
+                    normalized_q,
+                    &src,
+                    stage1_k,
+                    ef,
+                    filter_bitmap,
+                )?;
+                Self::rerank_stage2(normalized_q, k, metric, is_cosine, stage1, fetch_fp32)
+            }
+            HnswQuantization::Bq => {
+                let arena = bq_arena.ok_or_else(|| {
+                    SutraError::InvalidQuery("BQ arena unavailable for BQ-HNSW search".into())
+                })?;
+                let stage1_k = self.quantization.resolve_rerank_k(k, dim, rerank_k);
+                let ef = self.config.ef_search.max(stage1_k.saturating_mul(2));
+                let src = BqHnswSource {
+                    arena,
+                    centroid: bq_centroid,
+                    metric,
+                };
+                let stage1 = self.search_with_bitmap_source(
+                    normalized_q,
+                    &src,
+                    stage1_k,
+                    ef,
+                    filter_bitmap,
+                )?;
+                Self::rerank_stage2(normalized_q, k, metric, is_cosine, stage1, fetch_fp32)
+            }
+        }
+    }
+
+    fn rerank_stage2<'a, F>(
+        normalized_q: &[f32],
+        k: usize,
+        metric: Metric,
+        is_cosine: bool,
+        stage1: Vec<(u32, f32)>,
+        fetch_fp32: F,
+    ) -> Result<Vec<(u32, f32)>, SutraError>
+    where
+        F: Fn(usize) -> Option<Cow<'a, [f32]>>,
+    {
+        let mut reranked: Vec<(u32, f32)> = Vec::with_capacity(stage1.len());
+        for (id, approx_score) in stage1 {
+            let exact_score = if let Some(vec_ref) = fetch_fp32(id as usize) {
+                compute_vector_score(normalized_q, vec_ref.as_ref(), metric, is_cosine)?
+            } else {
+                approx_score
+            };
+            if exact_score.is_finite() {
+                reranked.push((id, exact_score));
+            }
+        }
+        reranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        reranked.truncate(k);
+        Ok(reranked)
     }
 }
 

@@ -22,7 +22,7 @@ use crate::distance::simd::{compute_vector_score, normalize_copy, normalize_in_p
 use crate::distance::{BQArena, Metric, PQArena, SQ8Arena, VectorArena};
 use crate::error::SutraError;
 use crate::filter::{FilterEngine, SecondaryMetadataIndex};
-use crate::index::hnsw::{HNSWConfig, HNSWIndex};
+use crate::index::hnsw::{BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource};
 use crate::index::ivf::{IVFConfig, IVFIndex};
 use crate::sparse::SparseIndex;
 use crate::storage::index_file::index_sidecar_path;
@@ -84,6 +84,7 @@ pub struct SegmentBuildConfig {
     pub metric: Metric,
     pub analyzer: crate::bm25::Analyzer,
     pub hnsw_config: Option<HNSWConfig>,
+    pub hnsw_quantization: HnswQuantization,
     pub ivf_config: Option<IVFConfig>,
     pub enable_bq: bool,
     pub enable_sq8: bool,
@@ -100,6 +101,7 @@ pub struct SegmentQueryParams<'a> {
     pub namespace: Option<&'a str>,
     pub filter: Option<&'a Value>,
     pub top_k: usize,
+    pub rerank_k: Option<usize>,
     pub hybrid: bool,
     pub use_ann: bool,
 }
@@ -234,7 +236,13 @@ impl SealedSegment {
             meta_bytes.push(b']');
             bm25.add_documents(&corpus);
 
+            if cfg.hnsw_quantization == HnswQuantization::Bq && cfg.metric == Metric::Euclidean {
+                return Err(SutraError::InvalidQuery(
+                    "BQ quantized HNSW is not supported for Euclidean metric".into(),
+                ));
+            }
             let sutra_path = staging_dir.join("segment.sutra");
+            let need_sq8 = cfg.enable_sq8 || cfg.hnsw_quantization == HnswQuantization::Sq8;
             let sq8_arena = if cfg.enable_sq8 {
                 let sq = SQ8Arena::from_flat_f32(&flat_vectors, dim);
                 BinaryStorage::write_sq8_v4(
@@ -256,10 +264,15 @@ impl SealedSegment {
                     cfg.metric.as_str(),
                     &meta_bytes,
                 )?;
-                None
+                if need_sq8 && !flat_vectors.is_empty() {
+                    Some(SQ8Arena::from_flat_f32(&flat_vectors, dim))
+                } else {
+                    None
+                }
             };
 
-            let bq_data = if cfg.enable_bq && !flat_vectors.is_empty() {
+            let need_bq = cfg.enable_bq || cfg.hnsw_quantization == HnswQuantization::Bq;
+            let bq_data = if need_bq && !flat_vectors.is_empty() {
                 let mut sum = vec![0.0f32; dim];
                 for chunk in flat_vectors.chunks_exact(dim) {
                     for (acc, &v) in sum.iter_mut().zip(chunk.iter()) {
@@ -306,12 +319,41 @@ impl SealedSegment {
             let vectors_ram = VectorArena::from_flat(flat_vectors, dim);
             let hnsw = if let Some(ref hcfg) = cfg.hnsw_config {
                 if doc_count > 0 {
-                    let mut idx = HNSWIndex::new(hcfg.clone());
+                    let mut idx =
+                        HNSWIndex::new_with_quantization(hcfg.clone(), cfg.hnsw_quantization);
                     let active_ids: Vec<u32> = (0..doc_count as u32).collect();
-                    idx.build_batch(&active_ids, &vectors_ram, cfg.metric, is_cosine)?;
+                    match cfg.hnsw_quantization {
+                        HnswQuantization::Fp32 => {
+                            idx.build_batch(&active_ids, &vectors_ram, cfg.metric, is_cosine)?;
+                        }
+                        HnswQuantization::Sq8 => {
+                            let sq = sq8_arena.as_ref().ok_or_else(|| {
+                                SutraError::InvalidQuery("SQ8 arena missing during segment build".into())
+                            })?;
+                            let src = Sq8HnswSource {
+                                arena: sq,
+                                metric: cfg.metric,
+                            };
+                            idx.build_batch_source(&active_ids, &src)?;
+                        }
+                        HnswQuantization::Bq => {
+                            let (bq, cent) = bq_data.as_ref().ok_or_else(|| {
+                                SutraError::InvalidQuery("BQ arena missing during segment build".into())
+                            })?;
+                            let src = BqHnswSource {
+                                arena: bq,
+                                centroid: cent.as_deref(),
+                                metric: cfg.metric,
+                            };
+                            idx.build_batch_source(&active_ids, &src)?;
+                        }
+                    }
                     Some(idx)
                 } else {
-                    None
+                    Some(HNSWIndex::new_with_quantization(
+                        hcfg.clone(),
+                        cfg.hnsw_quantization,
+                    ))
                 }
             } else {
                 None
@@ -375,11 +417,15 @@ impl SealedSegment {
 
             let final_sutra = final_dir.join("segment.sutra");
             let final_mmap = Arc::new(MmapVectorStorage::open_lazy(&final_sutra)?);
-            let arena = if !cfg.enable_sq8 {
+            let vectors_evicted = cfg.hnsw_quantization != HnswQuantization::Fp32;
+            let arena = if vectors_evicted {
+                VectorArena::new(dim)
+            } else if !cfg.enable_sq8 {
                 VectorArena::from_mmap(Arc::clone(&final_mmap))
             } else {
                 vectors_ram
             };
+            let use_bq_seg = bq_data.is_some();
             let created_at_ms = now_epoch_ms();
             let meta = SegmentMeta {
                 segment_id: cfg.segment_id,
@@ -403,7 +449,7 @@ impl SealedSegment {
                 created_at_ms,
                 mmap: final_mmap,
                 vectors: arena,
-                vectors_evicted: false,
+                vectors_evicted,
                 sq8_vectors: sq8_arena.unwrap_or_else(|| SQ8Arena::new(dim)),
                 use_sq8: cfg.enable_sq8,
                 bq_vectors: bq_data
@@ -411,7 +457,7 @@ impl SealedSegment {
                     .map(|(a, _)| a.clone())
                     .unwrap_or_else(|| BQArena::new(dim)),
                 bq_centroid: bq_data.and_then(|(_, c)| c),
-                use_bq: cfg.enable_bq,
+                use_bq: use_bq_seg,
                 pq_codebook: pq_data.as_ref().map(|(_, cb)| cb.clone()),
                 pq_vectors: pq_data
                     .map(|(a, _)| a)
@@ -523,6 +569,11 @@ impl SealedSegment {
             }
         }
 
+        let hnsw_quant = restored_idx
+            .as_ref()
+            .and_then(|s| s.hnsw.as_ref())
+            .map(|h| h.quantization)
+            .unwrap_or(HnswQuantization::Fp32);
         let is_v4_sq8 = header.magic == *HEADER_MAGIC_V4 && header.quant_mode == 1;
         let mut sq8_vectors = SQ8Arena::new(dim);
         let mut use_sq8 = false;
@@ -568,19 +619,25 @@ impl SealedSegment {
             }
 
             if header.quant_mode == 0 {
-                vectors = VectorArena::from_mmap(Arc::clone(&mmap));
+                if hnsw_quant == HnswQuantization::Fp32 {
+                    vectors = VectorArena::from_mmap(Arc::clone(&mmap));
+                }
             } else if is_v4_sq8 {
                 sq8_vectors.reserve(doc_count);
-                vectors.data.reserve(doc_count * dim);
+                if hnsw_quant == HnswQuantization::Fp32 {
+                    vectors.data.reserve(doc_count * dim);
+                }
                 for i in 0..doc_count {
                     let (min_val, scale) = mmap.get_sq8_params(i)?;
                     let data = mmap.try_get_vector_sq8(i)?;
                     sq8_vectors.push_raw(data, min_val, scale);
-                    let dequant: Vec<f32> = data
-                        .iter()
-                        .map(|&b| min_val + (b as f32) * scale)
-                        .collect();
-                    vectors.push_slice(&dequant);
+                    if hnsw_quant == HnswQuantization::Fp32 {
+                        let dequant: Vec<f32> = data
+                            .iter()
+                            .map(|&b| min_val + (b as f32) * scale)
+                            .collect();
+                        vectors.push_slice(&dequant);
+                    }
                 }
                 use_sq8 = true;
             } else {
@@ -591,6 +648,10 @@ impl SealedSegment {
                     vectors.push_slice(&dequant);
                 }
                 sq8_vectors = SQ8Arena::from_flat_f32(&vectors.data, dim);
+                if hnsw_quant != HnswQuantization::Fp32 {
+                    vectors.clear();
+                    vectors.shrink_to_fit();
+                }
                 use_sq8 = true;
             }
 
@@ -629,8 +690,10 @@ impl SealedSegment {
                 ));
             }
             if header.quant_mode == 0 {
-                vectors = VectorArena::from_mmap(Arc::clone(&mmap));
-            } else {
+                if hnsw_quant == HnswQuantization::Fp32 {
+                    vectors = VectorArena::from_mmap(Arc::clone(&mmap));
+                }
+            } else if hnsw_quant == HnswQuantization::Fp32 || !is_v4_sq8 {
                 vectors.data.reserve(doc_count * dim);
             }
             let mut docs_vec = Vec::with_capacity(doc_count);
@@ -644,11 +707,13 @@ impl SealedSegment {
                     let (min_val, scale) = mmap.get_sq8_params(i)?;
                     let data = mmap.try_get_vector_sq8(i)?;
                     sq8_vectors.push_raw(data, min_val, scale);
-                    let dequant: Vec<f32> = data
-                        .iter()
-                        .map(|&b| min_val + (b as f32) * scale)
-                        .collect();
-                    vectors.push_slice(&dequant);
+                    if hnsw_quant == HnswQuantization::Fp32 {
+                        let dequant: Vec<f32> = data
+                            .iter()
+                            .map(|&b| min_val + (b as f32) * scale)
+                            .collect();
+                        vectors.push_slice(&dequant);
+                    }
                 } else if header.quant_mode == 1 {
                     let sq8_slice = mmap.try_get_vector_sq8(i)?;
                     let dequant: Vec<f32> = sq8_slice.iter().map(|&b| (b as f32) / 255.0).collect();
@@ -680,6 +745,10 @@ impl SealedSegment {
                 use_sq8 = true;
             } else if header.quant_mode == 1 {
                 sq8_vectors = SQ8Arena::from_flat_f32(&vectors.data, dim);
+                if hnsw_quant != HnswQuantization::Fp32 {
+                    vectors.clear();
+                    vectors.shrink_to_fit();
+                }
                 use_sq8 = true;
             }
             bm25.add_documents(&corpus);
@@ -691,6 +760,14 @@ impl SealedSegment {
         } else {
             (None, None, None, None, false)
         };
+
+        if hnsw_quant == HnswQuantization::Sq8 && sq8_vectors.len() != doc_count && header.quant_mode == 0 {
+            sq8_vectors.reserve(doc_count);
+            for i in 0..doc_count {
+                sq8_vectors.push_vec(mmap.try_get_vector_f32(i)?);
+            }
+        }
+        let vectors_evicted = hnsw_quant != HnswQuantization::Fp32;
 
         let (bq_vectors, bq_centroid, use_bq) = match bq_opt {
             Some((a, c)) => (a, c, true),
@@ -732,7 +809,7 @@ impl SealedSegment {
             created_at_ms,
             mmap,
             vectors,
-            vectors_evicted: false,
+            vectors_evicted,
             sq8_vectors,
             use_sq8,
             bq_vectors,
@@ -1082,7 +1159,21 @@ impl SealedSegment {
 
         let active_total = n.saturating_sub(tomb.len() as usize).max(1);
         let valid_ratio = (valid_count as f64) / (active_total as f64);
-        let should_bypass_hnsw = valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096);
+        let is_filtered = params.filter.is_some() || params.namespace.is_some();
+        let hnsw_is_quantized = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
+        let should_bypass_hnsw = if hnsw_is_quantized && !is_filtered {
+            valid_count <= 64
+        } else {
+            valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096)
+        };
+        let can_use_hnsw = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+        let can_use_ivf = !self.vectors_evicted && self.ivf.is_some();
         let cand_k = if params.hybrid && num_modalities >= 2 {
             (params.top_k * 4).max(64).min(n)
         } else {
@@ -1100,46 +1191,36 @@ impl SealedSegment {
                 && (!has_text && !has_sparse && !has_colbert || (params.hybrid && num_modalities >= 2))
                 && !self.dirty_index
                 && !should_bypass_hnsw
-                && !self.vectors_evicted
+                && (can_use_hnsw || can_use_ivf)
             {
                 if let Some(ref hnsw) = self.hnsw {
-                    let ef = hnsw.config.ef_search.max(cand_k);
-                    let ann_res = if let Some(ref bm) = exact_bitmap {
-                        hnsw.search_with_bitmap(
-                            normalized_q,
-                            &self.vectors,
-                            cand_k,
-                            ef,
-                            self.metric,
-                            is_cosine,
-                            Some(bm),
-                        )?
+                    let owned_bm: Option<RoaringBitmap> = if exact_bitmap.is_some() {
+                        None
                     } else if params.filter.is_some() || params.namespace.is_some() || !tomb.is_empty() {
-                        let bm: RoaringBitmap = mask
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
-                            .collect();
-                        hnsw.search_with_bitmap(
-                            normalized_q,
-                            &self.vectors,
-                            cand_k,
-                            ef,
-                            self.metric,
-                            is_cosine,
-                            Some(&bm),
-                        )?
+                        Some(
+                            mask.iter()
+                                .enumerate()
+                                .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
+                                .collect(),
+                        )
                     } else {
-                        hnsw.search_with_bitmap(
-                            normalized_q,
-                            &self.vectors,
-                            cand_k,
-                            ef,
-                            self.metric,
-                            is_cosine,
-                            None,
-                        )?
+                        None
                     };
+                    let filter_bm = exact_bitmap.as_ref().or(owned_bm.as_ref());
+                    let ann_res = hnsw.search_two_stage(
+                        normalized_q,
+                        self.dimension,
+                        cand_k,
+                        params.rerank_k,
+                        self.metric,
+                        is_cosine,
+                        filter_bm,
+                        Some(&self.vectors),
+                        Some(&self.sq8_vectors),
+                        Some(&self.bq_vectors),
+                        self.bq_centroid.as_deref(),
+                        |idx| self.get_vector(idx),
+                    )?;
                     if num_modalities == 1 || !params.hybrid {
                         let hits = ann_res
                             .into_iter()
@@ -1198,8 +1279,7 @@ impl SealedSegment {
             let ann_filled = params.use_ann
                 && !self.dirty_index
                 && !should_bypass_hnsw
-                && !self.vectors_evicted
-                && (self.hnsw.is_some() || self.ivf.is_some());
+                && (can_use_hnsw || can_use_ivf);
             if !ann_filled {
                 if self.use_pq {
                     if let Some(ref cb) = self.pq_codebook {

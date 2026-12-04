@@ -12,7 +12,7 @@ use crate::distance::pq::PQCodebook;
 use crate::distance::{BQArena, Metric, PQArena};
 use crate::error::SutraError;
 use crate::filter::SecondaryMetadataIndex;
-use crate::index::hnsw::{HNSWConfig, HNSWIndex};
+use crate::index::hnsw::{HNSWConfig, HNSWIndex, HnswQuantization};
 use crate::index::ivf::{IVFConfig, IVFIndex};
 
 pub const IDX_MAGIC: &[u8; 8] = b"SUTRAIDX";
@@ -275,6 +275,7 @@ fn encode_hnsw(hnsw: &HNSWIndex) -> Result<Vec<u8>, SutraError> {
         .map_err(|e| SutraError::Serialization(e.to_string()))?;
     out.extend_from_slice(&(bitmap_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&bitmap_bytes);
+    out.push(hnsw.quantization.to_u8());
     Ok(out)
 }
 
@@ -330,11 +331,15 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
     let tombstones = RoaringBitmap::deserialize_from(tomb_bytes)
         .map_err(|e| SutraError::InvalidHeader(format!("Corrupt HNSW tombstones: {}", e)))?;
 
-    if r.remaining() != 0 {
+    let quantization = if r.remaining() == 0 {
+        HnswQuantization::Fp32
+    } else if r.remaining() == 1 {
+        HnswQuantization::from_u8(r.read_u8()?)?
+    } else {
         return Err(SutraError::InvalidHeader(
             "Trailing bytes in HNSW index section".into(),
         ));
-    }
+    };
 
     if let Some(ep) = entry_point {
         if (ep as usize) >= node_levels.len() || layers.is_empty() || max_level >= layers.len() {
@@ -360,8 +365,9 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
         }
     }
 
-    Ok(HNSWIndex::from_persisted(
+    Ok(HNSWIndex::from_persisted_with_quantization(
         config,
+        quantization,
         entry_point,
         max_level,
         layers,

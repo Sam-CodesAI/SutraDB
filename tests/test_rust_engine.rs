@@ -3900,3 +3900,394 @@ fn test_lsm_legacy_v56_auto_migration_and_wal_lsn_crash_recovery() {
         assert!(m.flushed_lsn >= 2);
     }
 }
+
+fn gen_clustered_unit_dataset(
+    n_docs: usize,
+    dim: usize,
+    n_clusters: usize,
+    seed: u64,
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_f32 = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32);
+        u * 2.0 - 1.0
+    };
+
+    let mut centroids = Vec::with_capacity(n_clusters);
+    for _ in 0..n_clusters {
+        let mut c: Vec<f32> = (0..dim).map(|_| next_f32()).collect();
+        let norm: f32 = c.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut c {
+            *x /= norm;
+        }
+        centroids.push(c);
+    }
+
+    // Scale perturbation with 1/sqrt(dim) so intra-cluster cosine (~0.85) stays dimension-invariant.
+    let doc_noise = 0.65 / (dim as f32).sqrt();
+    let mut docs = Vec::with_capacity(n_docs);
+    for i in 0..n_docs {
+        let c = &centroids[i % n_clusters];
+        let mut v: Vec<f32> = c
+            .iter()
+            .map(|&cv| cv + doc_noise * next_f32())
+            .collect();
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut v {
+            *x /= norm;
+        }
+        docs.push(v);
+    }
+
+    let q_noise = 0.55 / (dim as f32).sqrt();
+    let mut queries = Vec::with_capacity(25);
+    for q in 0..25 {
+        let c = &centroids[(q * 7) % n_clusters];
+        let mut qv: Vec<f32> = c.iter().map(|&cv| cv + q_noise * next_f32()).collect();
+        let norm: f32 = qv.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut qv {
+            *x /= norm;
+        }
+        queries.push(qv);
+    }
+
+    (docs, queries)
+}
+
+fn build_docs_for_vectors(n: usize, prefix: &str) -> Vec<NativeDocument> {
+    (0..n)
+        .map(|i| NativeDocument {
+            id: format!("{}_{:04}", prefix, i),
+            namespace: None,
+            text: format!("quantized vector doc {}", i),
+            metadata: json!({"idx": i}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        })
+        .collect()
+}
+
+fn recall_at_k(exact_ids: &[Vec<String>], approx_ids: &[Vec<String>], k: usize) -> f64 {
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for (ex, ap) in exact_ids.iter().zip(approx_ids.iter()) {
+        let ex_set: std::collections::HashSet<&str> = ex.iter().take(k).map(|s| s.as_str()).collect();
+        let ap_set: std::collections::HashSet<&str> = ap.iter().take(k).map(|s| s.as_str()).collect();
+        hits += ex_set.intersection(&ap_set).count();
+        total += ex_set.len();
+    }
+    (hits as f64) / (total.max(1) as f64)
+}
+
+#[test]
+fn test_sq8_hnsw_evicted_single_and_cold_load_recall_at_10() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("sq8_hnsw.sutra");
+    let dim = 128;
+    let n_docs = 1500;
+    let (vecs, queries) = gen_clustered_unit_dataset(n_docs, dim, 30, 101);
+    let docs = build_docs_for_vectors(n_docs, "sq8");
+
+    let mut exact_ids = Vec::with_capacity(queries.len());
+    let pre_save_ids: Vec<Vec<String>>;
+    {
+        let mut col = NativeCollection::new(
+            "sq8_hnsw".into(),
+            dim,
+            Metric::Cosine,
+            Some(path.clone()),
+            false,
+        )
+        .unwrap();
+        col.insert(docs, vecs).unwrap();
+
+        let fp32_vec_bytes = col.vectors.heap_bytes();
+        assert_eq!(fp32_vec_bytes, n_docs * dim * 4);
+
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+                .unwrap();
+            exact_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+
+        let cfg = HNSWConfig {
+            m: 16,
+            m0: 32,
+            ef_construction: 200,
+            ef_search: 128,
+            ..HNSWConfig::default()
+        };
+        col.build_hnsw_with_quantization(Some(cfg), HnswQuantization::Sq8)
+            .unwrap();
+        col.save::<PathBuf>(None).unwrap();
+
+        assert!(col.vectors_evicted, "SQ8-HNSW must evict FP32 vectors after save()");
+        assert_eq!(col.vectors.heap_bytes(), 0);
+        let stats = col.stats();
+        assert_eq!(stats["vectors_evicted"], json!(true));
+        assert_eq!(stats["hnsw"]["quantization"], json!("sq8"));
+        let sq8_mem = stats["vector_memory_bytes"].as_u64().unwrap();
+        println!(
+            "SQ8-HNSW single-segment: fp32_bytes={}, sq8_vec_mem_bytes={}, ratio={:.2}x",
+            fp32_vec_bytes,
+            sq8_mem,
+            (fp32_vec_bytes as f64) / (sq8_mem as f64)
+        );
+        assert!(sq8_mem < (fp32_vec_bytes as u64) / 3);
+
+        let mut ap_ids = Vec::with_capacity(queries.len());
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                .unwrap();
+            ap_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+        let recall = recall_at_k(&exact_ids, &ap_ids, 10);
+        println!("SQ8-HNSW evicted single-segment Recall@10: {:.2}%", recall * 100.0);
+        assert!(recall >= 0.97, "SQ8-HNSW Recall@10 must be >= 97%, got {:.2}%", recall * 100.0);
+        pre_save_ids = ap_ids;
+    }
+
+    // Cold load must restore SQ8-HNSW with FP32 evicted from RAM and identical top-10 search results
+    let mut loaded = NativeCollection::new(
+        "sq8_hnsw".into(),
+        dim,
+        Metric::Cosine,
+        Some(path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(loaded.load::<PathBuf>(None).unwrap(), n_docs);
+    assert!(loaded.vectors_evicted, "Cold load must keep FP32 vectors evicted for SQ8-HNSW");
+    assert_eq!(loaded.vectors.heap_bytes(), 0);
+    assert_eq!(loaded.hnsw.as_ref().unwrap().quantization, HnswQuantization::Sq8);
+
+    let mut post_load_ids: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+    for q in &queries {
+        let res = loaded
+            .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+            .unwrap();
+        post_load_ids.push(res.into_iter().map(|r| r.id).collect());
+    }
+    assert_eq!(pre_save_ids, post_load_ids);
+}
+
+#[test]
+fn test_bq_hnsw_evicted_single_and_cold_load_recall_at_10() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("bq_hnsw.sutra");
+    let dim = 384;
+    let n_docs = 1500;
+    let (vecs, queries) = gen_clustered_unit_dataset(n_docs, dim, 30, 202);
+    let docs = build_docs_for_vectors(n_docs, "bq");
+
+    // Verify BQ-HNSW rejects Metric::Euclidean explicitly
+    {
+        let mut euc = NativeCollection::new("euc".into(), 8, Metric::Euclidean, None, false).unwrap();
+        assert!(euc.build_hnsw_with_quantization(None, HnswQuantization::Bq).is_err());
+    }
+
+    let mut exact_ids = Vec::with_capacity(queries.len());
+    let pre_save_ids: Vec<Vec<String>>;
+    {
+        let mut col = NativeCollection::new(
+            "bq_hnsw".into(),
+            dim,
+            Metric::Cosine,
+            Some(path.clone()),
+            false,
+        )
+        .unwrap();
+        col.insert(docs, vecs).unwrap();
+
+        let fp32_vec_bytes = col.vectors.heap_bytes();
+        assert_eq!(fp32_vec_bytes, n_docs * dim * 4);
+
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+                .unwrap();
+            exact_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+
+        let cfg = HNSWConfig {
+            m: 16,
+            m0: 32,
+            ef_construction: 200,
+            ef_search: 256,
+            ..HNSWConfig::default()
+        };
+        col.build_hnsw_with_quantization(Some(cfg), HnswQuantization::Bq)
+            .unwrap();
+        col.save::<PathBuf>(None).unwrap();
+
+        assert!(col.vectors_evicted, "BQ-HNSW must evict FP32 vectors after save()");
+        assert_eq!(col.vectors.heap_bytes(), 0);
+        let stats = col.stats();
+        assert_eq!(stats["vectors_evicted"], json!(true));
+        assert_eq!(stats["hnsw"]["quantization"], json!("bq"));
+        let bq_mem = stats["vector_memory_bytes"].as_u64().unwrap();
+        println!(
+            "BQ-HNSW single-segment: fp32_bytes={}, bq_vec_mem_bytes={}, ratio={:.2}x",
+            fp32_vec_bytes,
+            bq_mem,
+            (fp32_vec_bytes as f64) / (bq_mem as f64)
+        );
+        assert!(bq_mem <= (fp32_vec_bytes as u64) / 20);
+
+        let mut ap_ids = Vec::with_capacity(queries.len());
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                .unwrap();
+            ap_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+        let recall = recall_at_k(&exact_ids, &ap_ids, 10);
+        println!("BQ-HNSW evicted single-segment Recall@10: {:.2}%", recall * 100.0);
+        assert!(recall >= 0.94, "BQ-HNSW Recall@10 must be >= 94%, got {:.2}%", recall * 100.0);
+        pre_save_ids = ap_ids;
+    }
+
+    let mut loaded = NativeCollection::new(
+        "bq_hnsw".into(),
+        dim,
+        Metric::Cosine,
+        Some(path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(loaded.load::<PathBuf>(None).unwrap(), n_docs);
+    assert!(loaded.vectors_evicted, "Cold load must keep FP32 vectors evicted for BQ-HNSW");
+    assert_eq!(loaded.vectors.heap_bytes(), 0);
+    assert_eq!(loaded.hnsw.as_ref().unwrap().quantization, HnswQuantization::Bq);
+
+    let mut post_load_ids: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+    for q in &queries {
+        let res = loaded
+            .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+            .unwrap();
+        post_load_ids.push(res.into_iter().map(|r| r.id).collect());
+    }
+    assert_eq!(pre_save_ids, post_load_ids);
+}
+
+#[test]
+fn test_quantized_hnsw_multi_segment_lsm_sq8_and_bq() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    for (quant, dim, ef_search, min_recall) in [
+        (HnswQuantization::Sq8, 128usize, 128usize, 0.97f64),
+        (HnswQuantization::Bq, 384usize, 256usize, 0.94f64),
+    ] {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join(format!("lsm_{}.sutra", quant.as_str()));
+        let n_docs = 1200;
+        let (vecs, queries) = gen_clustered_unit_dataset(n_docs, dim, 24, 303 + (dim as u64));
+        let docs = build_docs_for_vectors(n_docs, "lsmq");
+
+        let mut exact_ids = Vec::with_capacity(queries.len());
+        let pre_load_ids: Vec<Vec<String>>;
+        {
+            let mut col = NativeCollection::new(
+                "lsm_q".into(),
+                dim,
+                Metric::Cosine,
+                Some(path.clone()),
+                true,
+            )
+            .unwrap();
+            col.set_memtable_max_docs(400);
+            let cfg = HNSWConfig {
+                m: 16,
+                m0: 32,
+                ef_construction: 200,
+                ef_search,
+                ..HNSWConfig::default()
+            };
+            col.build_hnsw_with_quantization(Some(cfg), quant).unwrap();
+            col.insert(docs, vecs).unwrap();
+            assert_eq!(col.sealed_segment_count(), 3);
+
+            {
+                let sealed_guard = col.sealed.read().unwrap();
+                for seg in sealed_guard.iter() {
+                    assert!(seg.vectors_evicted, "Segment must evict FP32 vectors in {:?}", quant);
+                    assert_eq!(seg.vectors.heap_bytes(), 0);
+                    assert_eq!(seg.hnsw.as_ref().unwrap().quantization, quant);
+                }
+            }
+            let stats = col.stats();
+            assert_eq!(stats["vectors_evicted"], json!(true));
+            let fp32_total = (n_docs * dim * 4) as f64;
+            let q_mem = stats["vector_memory_bytes"].as_u64().unwrap() as f64;
+            println!(
+                "LSM multi-segment {}-HNSW (dim={}): fp32_bytes={}, q_vec_mem_bytes={}, compression={:.2}x",
+                quant.as_str(),
+                dim,
+                fp32_total as u64,
+                q_mem as u64,
+                fp32_total / q_mem.max(1.0)
+            );
+
+            for q in &queries {
+                let res = col
+                    .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+                    .unwrap();
+                exact_ids.push(res.into_iter().map(|r| r.id).collect());
+            }
+
+            let mut ap_ids = Vec::with_capacity(queries.len());
+            for q in &queries {
+                let res = col
+                    .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                    .unwrap();
+                ap_ids.push(res.into_iter().map(|r| r.id).collect());
+            }
+            let recall = recall_at_k(&exact_ids, &ap_ids, 10);
+            println!("LSM multi-segment {}-HNSW Recall@10: {:.2}%", quant.as_str(), recall * 100.0);
+            assert!(
+                recall >= min_recall,
+                "LSM {}-HNSW Recall@10 {:.2}% < {:.2}%",
+                quant.as_str(),
+                recall * 100.0,
+                min_recall * 100.0
+            );
+            pre_load_ids = ap_ids;
+        }
+
+        // Cold load LSM MANIFEST.json and verify evicted quantized HNSW + identical top-10 results
+        let mut loaded = NativeCollection::new(
+            "lsm_q".into(),
+            dim,
+            Metric::Cosine,
+            Some(path),
+            true,
+        )
+        .unwrap();
+        assert_eq!(loaded.load::<PathBuf>(None).unwrap(), n_docs);
+        assert_eq!(loaded.sealed_segment_count(), 3);
+        assert_eq!(loaded.stats()["vectors_evicted"], json!(true));
+        {
+            let sealed_guard = loaded.sealed.read().unwrap();
+            for seg in sealed_guard.iter() {
+                assert!(seg.vectors_evicted);
+                assert_eq!(seg.vectors.heap_bytes(), 0);
+                assert_eq!(seg.hnsw.as_ref().unwrap().quantization, quant);
+            }
+        }
+        let mut post_load_ids: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+        for q in &queries {
+            let res = loaded
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                .unwrap();
+            post_load_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+        assert_eq!(pre_load_ids, post_load_ids);
+    }
+}

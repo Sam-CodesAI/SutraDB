@@ -643,9 +643,20 @@ class Collection:
         """Enables Product Quantization. Automatically trains codebook if not yet initialized."""
         self._native.enable_pq()
 
-    def build_hnsw(self, m: int = 16, ef_construction: int = 200, ef_search: int = 64) -> Dict[str, Any]:
-        """Builds HNSW graph index for O(log N) ANN vector search."""
-        self._native.build_hnsw(m=m, ef_construction=ef_construction, ef_search=ef_search)
+    def build_hnsw(
+        self,
+        m: int = 16,
+        ef_construction: int = 200,
+        ef_search: int = 64,
+        quantization: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds HNSW graph index for O(log N) ANN vector search (optionally 'sq8' or 'bq')."""
+        self._native.build_hnsw(
+            m=m,
+            ef_construction=ef_construction,
+            ef_search=ef_search,
+            quantization=quantization,
+        )
         return self.stats().get("hnsw", {})
 
     def build_index(self, config: Optional[IVFConfig] = None) -> IVFIndex:
@@ -678,6 +689,7 @@ class Collection:
         colbert_weight: float = 1.0,
         alpha: Optional[float] = None,
         use_ann: bool = False,
+        rerank_k: Optional[int] = None,
     ) -> List[SearchResult]:
         """Executes vector, lexical, sparse, ColBERT, or hybrid search via Rust NativeCollection."""
         if top_k <= 0:
@@ -719,6 +731,7 @@ class Collection:
             colbert_weight=colbert_weight,
             alpha=alpha,
             use_ann=use_ann,
+            rerank_k=rerank_k,
         )
 
         return [
