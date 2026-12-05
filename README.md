@@ -3,6 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/sutradb-core.svg?style=flat&color=blue&logo=pypi)](https://pypi.org/project/sutradb-core/)
 [![npm](https://img.shields.io/npm/v/sutradb-core.svg?style=flat&color=cb3837&logo=npm)](https://www.npmjs.com/package/sutradb-core)
 [![crates.io](https://img.shields.io/crates/v/sutradb-core.svg?style=flat&color=orange&logo=rust)](https://crates.io/crates/sutradb-core)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Playground-00C7B7?style=flat)](https://sutradb-playground.onrender.com)
 [![docs.rs](https://img.shields.io/docsrs/sutradb-core?style=flat&logo=docs.rs)](https://docs.rs/sutradb-core)
 [![Docker Pulls](https://img.shields.io/docker/pulls/samcodesai/sutradb.svg?style=flat&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
 [![Docker Image Version](https://img.shields.io/docker/v/samcodesai/sutradb/6.0.1?style=flat&logo=docker&logoColor=white&label=docker%20image&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
@@ -20,6 +21,8 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 > **सूत्र (Sūtra)**: *An aphorism or thread of knowledge designed to hold vast wisdom in the most concise, unbreakable form.*
+
+**Try Live Playground:** [https://sutradb-playground.onrender.com](https://sutradb-playground.onrender.com) *(Render free tier may take ~45s to wake if idle).*
 
 **SutraDB v6.0.1** is an **embedded & distributed Rust + Python + Node.js/TypeScript hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel (`pip install sutradb-core==6.0.1`, including Linux `x86_64` & `aarch64`), native `napi-rs` Node.js package (`npm install sutradb-core@6.0.1`), `crates.io` library (`sutradb-core`), or standalone `sutradb-server` binary, it combines a **multi-segment LSM storage engine** (`SWB2` LSN WAL + immutable mmap segments + non-blocking background compaction), **Quantized SQ8/BQ HNSW** with Stage-2 disk mmap FP32 reranking (**`22.89 MiB`** heap for **250K × 768d** at **`99.80%`** Recall@10), **BM25**, **WAND sparse**, **ColBERT** MaxSim, and **networked Tonic gRPC shards + persisted Raft**. Durable disk WAL (`enable_wal=True` when `storage_path` is set), auto-ANN query routing, and `2,048`-doc batch chunking work out of the box with zero configuration.
 
