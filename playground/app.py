@@ -607,7 +607,7 @@ def main() -> None:
     print("  ╔══════════════════════════════════════════════════╗")
     print("  ║      ⚡ SutraSearch Playground                   ║")
     print("  ║      Hybrid Vector + BM25 Search Engine          ║")
-    print("  ║      Powered by SutraDB v5.6.1                    ║")
+    print("  ║      Powered by SutraDB v6.0.0                    ║")
     print("  ╚══════════════════════════════════════════════════╝")
     print()
 

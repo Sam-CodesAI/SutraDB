@@ -569,8 +569,11 @@ fn sparse_to_json(sv: &Option<SparseVector>) -> Value {
     }
 }
 
-fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Option<Value> {
-    let doc = col.get_document(idx)?;
+fn native_doc_to_json(
+    doc: &NativeDocument,
+    vec_opt: Option<&[f32]>,
+    include_vector: bool,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(doc.id.clone()));
     obj.insert("text".to_string(), Value::String(doc.text.clone()));
@@ -596,12 +599,12 @@ fn doc_to_json(col: &NativeCollection, idx: usize, include_vector: bool) -> Opti
     if include_vector {
         obj.insert(
             "vector".to_string(),
-            col.get_vector(idx)
-                .map(|v| serde_json::to_value(v.as_ref()).unwrap_or(Value::Null))
+            vec_opt
+                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
                 .unwrap_or(Value::Null),
         );
     }
-    Some(Value::Object(obj))
+    Value::Object(obj)
 }
 
 fn parse_f32_vec(val: &Value, field_name: &str) -> Result<Vec<f32>, String> {
@@ -1191,15 +1194,10 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 Err(status) => return status_to_http(*status),
             };
             let col = col_arc.read().await;
-            let active_indices: Vec<usize> = (0..col.documents.len())
-                .filter(|&i| i >= col.tombstones.len() || !col.tombstones[i])
-                .collect();
-            let total = active_indices.len();
-            let start = offset.min(total);
-            let end = start.saturating_add(limit).min(total);
-            let docs: Vec<Value> = active_indices[start..end]
+            let (total, page_docs) = col.list_active_documents(offset, limit);
+            let docs: Vec<Value> = page_docs
                 .iter()
-                .filter_map(|&idx| doc_to_json(&col, idx, false))
+                .map(|doc| native_doc_to_json(doc, None, false))
                 .collect();
 
             HttpResponse::json(
@@ -1226,14 +1224,15 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 Err(status) => return status_to_http(*status),
             };
             let col = col_arc.read().await;
-            match col.id_to_index.get(*doc_id).copied() {
-                Some(idx) if idx >= col.tombstones.len() || !col.tombstones[idx] => {
-                    match doc_to_json(&col, idx, true) {
-                        Some(val) => HttpResponse::json(200, &val),
-                        None => HttpResponse::error(500, "Document payload unavailable"),
-                    }
+            match col.get_document_by_id(doc_id) {
+                Some(doc) => {
+                    let vec = col.get_vector_by_id(doc_id);
+                    HttpResponse::json(
+                        200,
+                        &native_doc_to_json(doc.as_ref(), vec.as_deref(), true),
+                    )
                 }
-                _ => HttpResponse::error(
+                None => HttpResponse::error(
                     404,
                     format!("Document '{}' not found in collection '{}'", doc_id, name),
                 ),
@@ -1262,16 +1261,11 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 Err(status) => return status_to_http(*status),
             };
             let col = col_arc.read().await;
-            let mut vectors = Vec::new();
-            for idx in 0..col.documents.len() {
-                if idx < col.tombstones.len() && col.tombstones[idx] {
-                    continue;
-                }
-                let Some(doc) = col.get_document(idx) else {
-                    continue;
-                };
+            let (_, sample_docs) = col.list_active_documents(0, limit);
+            let mut vectors = Vec::with_capacity(sample_docs.len());
+            for doc in sample_docs {
                 let preview_vec: Vec<f32> = col
-                    .get_vector(idx)
+                    .get_vector_by_id(&doc.id)
                     .map(|v| v.iter().take(128).copied().collect())
                     .unwrap_or_default();
                 let preview_text: String = doc.text.chars().take(100).collect();

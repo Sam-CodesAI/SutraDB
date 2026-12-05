@@ -48,6 +48,9 @@ message QueryRequest {
   bool use_ann = 12;
   optional MultiVector colbert_tokens = 13;
   float colbert_weight = 14;
+  map<string, float> idf_overrides = 15;
+  optional float avg_doc_length = 16;
+  bool return_raw_modalities = 17;
 }
 
 message SearchResult {
@@ -65,6 +68,21 @@ message SearchResult {
 message QueryResponse {
   repeated SearchResult results = 1;
   uint64 latency_micros = 2;
+  repeated SearchResult dense_candidates = 3;
+  repeated SearchResult bm25_candidates = 4;
+  repeated SearchResult sparse_candidates = 5;
+  repeated SearchResult colbert_candidates = 6;
+}
+
+message TermStatsRequest {
+  string collection_name = 1;
+  string query_text = 2;
+}
+
+message TermStatsResponse {
+  uint64 doc_count = 1;
+  uint64 total_length = 2;
+  map<string, uint64> term_dfs = 3;
 }
 
 message BatchQueryRequest {
@@ -197,6 +215,7 @@ message BatchDistanceResponse {
 service SutraService {
   rpc Query(QueryRequest) returns (QueryResponse);
   rpc BatchQuery(BatchQueryRequest) returns (BatchQueryResponse);
+  rpc TermStats(TermStatsRequest) returns (TermStatsResponse);
   rpc Insert(InsertRequest) returns (InsertResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   rpc Health(HealthRequest) returns (HealthResponse);

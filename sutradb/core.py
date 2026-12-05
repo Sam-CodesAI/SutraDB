@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import uuid
+import weakref
 import numpy as np
 
 from sutradb.distance import Metric
@@ -25,6 +26,14 @@ except ImportError:
     NativeCollection = None
 
 _COLLECTION_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+_INSERT_CHUNK_SIZE = 2048
+
+
+def _flush_native_wal(native: Any) -> None:
+    try:
+        native.flush_wal()
+    except Exception:
+        pass
 
 
 def validate_collection_name(name: str) -> str:
@@ -183,7 +192,7 @@ class Collection:
         dimension: int,
         metric: Union[Metric, str] = Metric.COSINE,
         storage_path: Optional[Union[str, Path]] = None,
-        enable_wal: bool = False,
+        enable_wal: Optional[bool] = None,
         ann_config: Optional[IVFConfig] = None,
         analyzer: Optional[Union[Analyzer, AnalyzerConfig, Dict[str, Any]]] = None,
         embedding_function: Optional[Any] = None,
@@ -200,7 +209,9 @@ class Collection:
         self.storage_path = Path(storage_path) if storage_path else None
         self.embedding_function = embedding_function
         self._ann_config = ann_config
-        self._enable_wal = bool(enable_wal)
+        self._enable_wal = (
+            (self.storage_path is not None) if enable_wal is None else bool(enable_wal)
+        )
         self._custom_wal: Optional[Any] = None
 
         if isinstance(analyzer, Analyzer):
@@ -233,11 +244,12 @@ class Collection:
                 else self.storage_path.with_suffix(".sutra")
             )
             self._wal_file = self.storage_path.with_suffix(".wal")
+            lsm_manifest = self._sutra_file.with_suffix(".lsm") / "MANIFEST.json"
             # Pass normalized .sutra path to Rust so with_extension("wal") aligns with self._wal_file.
             native_storage_str = str(self._sutra_file)
             if self._enable_wal:
                 wal_empty = (not self._wal_file.exists()) or (self._wal_file.stat().st_size == 0)
-                if wal_empty and not self._sutra_file.exists():
+                if wal_empty and not self._sutra_file.exists() and not lsm_manifest.is_file():
                     should_write_wal_config = True
 
         self._native = NativeCollection(
@@ -250,6 +262,12 @@ class Collection:
         )
         if should_write_wal_config:
             self._native.write_wal_config()
+
+        self._wal_finalizer = (
+            weakref.finalize(self, _flush_native_wal, self._native)
+            if (self._enable_wal and self._wal_file is not None)
+            else None
+        )
 
         self._wal_proxy: Optional[_NativeWalProxy] = (
             _NativeWalProxy(self._wal_file, self._native)
@@ -369,7 +387,8 @@ class Collection:
     ) -> int:
         """
         Inserts one or more documents into the collection via zero-copy NumPy -> Rust PyO3 transfer.
-        Automatically computes embeddings for documents missing vectors when EmbeddingFunction is configured.
+        Automatically computes embeddings for documents missing vectors when EmbeddingFunction is configured,
+        and streams large batches in 2,048-document chunks to bound peak RSS memory.
         """
         if not isinstance(documents, list):
             doc_list = [documents]
@@ -379,6 +398,28 @@ class Collection:
         if not doc_list:
             return self.count()
 
+        n = len(doc_list)
+        if n <= _INSERT_CHUNK_SIZE:
+            return self._insert_chunk(doc_list, vectors)
+
+        if vectors is not None and len(vectors) != n:
+            raise ValueError(
+                f"Vector dimension mismatch: expected ({n}, {self.dimension}), got {getattr(vectors, 'shape', (len(vectors),))}"
+            )
+
+        count = self.count()
+        for start in range(0, n, _INSERT_CHUNK_SIZE):
+            end = min(start + _INSERT_CHUNK_SIZE, n)
+            chunk_docs = doc_list[start:end]
+            chunk_vecs = vectors[start:end] if vectors is not None else None
+            count = self._insert_chunk(chunk_docs, chunk_vecs)
+        return count
+
+    def _insert_chunk(
+        self,
+        doc_list: List[Union[Document, Dict[str, Any]]],
+        vectors: Optional[Union[List[List[float]], np.ndarray]] = None,
+    ) -> int:
         n = len(doc_list)
         ids: List[str] = []
         texts: List[str] = []
@@ -585,7 +626,7 @@ class Collection:
         bm25_weight: float = 1.0,
         sparse_weight: float = 1.0,
         colbert_weight: float = 1.0,
-        use_ann: bool = False,
+        use_ann: Optional[bool] = None,
     ) -> List[SearchResult]:
         """Executes end-to-end multi-modal search directly from a query text string."""
         if self.embedding_function is None:
@@ -643,9 +684,20 @@ class Collection:
         """Enables Product Quantization. Automatically trains codebook if not yet initialized."""
         self._native.enable_pq()
 
-    def build_hnsw(self, m: int = 16, ef_construction: int = 200, ef_search: int = 64) -> Dict[str, Any]:
-        """Builds HNSW graph index for O(log N) ANN vector search."""
-        self._native.build_hnsw(m=m, ef_construction=ef_construction, ef_search=ef_search)
+    def build_hnsw(
+        self,
+        m: int = 16,
+        ef_construction: int = 200,
+        ef_search: int = 64,
+        quantization: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds HNSW graph index for O(log N) ANN vector search (optionally 'sq8' or 'bq')."""
+        self._native.build_hnsw(
+            m=m,
+            ef_construction=ef_construction,
+            ef_search=ef_search,
+            quantization=quantization,
+        )
         return self.stats().get("hnsw", {})
 
     def build_index(self, config: Optional[IVFConfig] = None) -> IVFIndex:
@@ -677,7 +729,8 @@ class Collection:
         sparse_weight: float = 1.0,
         colbert_weight: float = 1.0,
         alpha: Optional[float] = None,
-        use_ann: bool = False,
+        use_ann: Optional[bool] = None,
+        rerank_k: Optional[int] = None,
     ) -> List[SearchResult]:
         """Executes vector, lexical, sparse, ColBERT, or hybrid search via Rust NativeCollection."""
         if top_k <= 0:
@@ -719,6 +772,7 @@ class Collection:
             colbert_weight=colbert_weight,
             alpha=alpha,
             use_ann=use_ann,
+            rerank_k=rerank_k,
         )
 
         return [
@@ -780,7 +834,12 @@ class Collection:
             candidate = target_path.with_suffix(".sutra")
             if candidate.exists():
                 target_path = candidate
-        if not target_path.exists():
+        lsm_manifest = (
+            target_path.with_suffix(".lsm") / "MANIFEST.json"
+            if target_path.suffix == ".sutra"
+            else target_path / "MANIFEST.json"
+        )
+        if not target_path.exists() and not lsm_manifest.exists():
             raise FileNotFoundError(f"Cannot find database file at {target_path}")
 
         count = self._native.load(str(target_path))
@@ -788,6 +847,14 @@ class Collection:
         self.dimension = int(st["dimension"])
         self.metric = Metric(st["metric"])
         return count
+
+    def flush(self) -> bool:
+        """Flushes the active memtable into an immutable mmap-backed LSM segment."""
+        return bool(self._native.flush())
+
+    def set_memtable_max_docs(self, max_docs: int) -> None:
+        """Sets the memtable auto-flush threshold in documents."""
+        self._native.set_memtable_max_docs(int(max_docs))
 
     def stats(self) -> Dict[str, Any]:
         """Returns collection operational and memory statistics."""
@@ -823,7 +890,7 @@ class SutraDB:
         name: str,
         dimension: Optional[int] = None,
         metric: Union[Metric, str] = Metric.COSINE,
-        enable_wal: bool = False,
+        enable_wal: Optional[bool] = None,
         analyzer: Optional[Union[Analyzer, AnalyzerConfig, Dict[str, Any]]] = None,
         embedding_function: Optional[Any] = None,
     ) -> Collection:
@@ -860,8 +927,11 @@ class SutraDB:
         if name not in self.collections:
             if self.persist_dir:
                 disk_file, wal_file = self._collection_paths(name)
-                if disk_file.exists():
+                lsm_manifest = disk_file.with_suffix(".lsm") / "MANIFEST.json"
+                if disk_file.exists() or lsm_manifest.is_file():
                     has_wal = wal_file.exists()
+                    # Load with enable_wal=False first so WAL isn't replayed against dummy dimension=1
+                    # before col.load() restores the persisted dimension from disk.
                     col = Collection(
                         name=name, dimension=1, storage_path=disk_file, enable_wal=False
                     )
@@ -869,6 +939,11 @@ class SutraDB:
                     if has_wal:
                         col.wal = WriteAheadLog(wal_file)
                         col._replay_wal_if_present()
+                    else:
+                        col._native.attach_wal(str(wal_file))
+                    col._enable_wal = True
+                    col._wal_proxy = _NativeWalProxy(wal_file, col._native)
+                    col._wal_finalizer = weakref.finalize(col, _flush_native_wal, col._native)
                     self.collections[name] = col
                     return col
                 elif wal_file.exists():
@@ -911,7 +986,7 @@ class SutraDB:
         name: str,
         dimension: Optional[int] = None,
         metric: Union[Metric, str] = Metric.COSINE,
-        enable_wal: bool = False,
+        enable_wal: Optional[bool] = None,
         analyzer: Optional[Union[Analyzer, AnalyzerConfig, Dict[str, Any]]] = None,
         embedding_function: Optional[Any] = None,
     ) -> Collection:
@@ -937,6 +1012,9 @@ class SutraDB:
                     names.add(f.stem)
             for f in self.persist_dir.glob("*.wal"):
                 if _COLLECTION_NAME_RE.match(f.stem):
+                    names.add(f.stem)
+            for f in self.persist_dir.glob("*.lsm"):
+                if f.is_dir() and (f / "MANIFEST.json").is_file() and _COLLECTION_NAME_RE.match(f.stem):
                     names.add(f.stem)
         return sorted(list(names))
 

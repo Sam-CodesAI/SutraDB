@@ -256,7 +256,13 @@ pub(crate) fn classify_query_mode(
         return "hybrid";
     }
     if has_vector {
-        if use_ann && !col.dirty_index && !col.vectors_evicted && col.hnsw.is_some() {
+        if use_ann
+            && !col.dirty_index
+            && col.hnsw.as_ref().is_some_and(|h| {
+                !col.vectors_evicted
+                    || h.quantization != crate::index::hnsw::HnswQuantization::Fp32
+            })
+        {
             return "hnsw";
         }
         if col.use_pq {

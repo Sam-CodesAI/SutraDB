@@ -63,6 +63,12 @@ pub struct QueryRequest {
     pub colbert_tokens: ::core::option::Option<MultiVector>,
     #[prost(float, tag = "14")]
     pub colbert_weight: f32,
+    #[prost(map = "string, float", tag = "15")]
+    pub idf_overrides: ::std::collections::HashMap<::prost::alloc::string::String, f32>,
+    #[prost(float, optional, tag = "16")]
+    pub avg_doc_length: ::core::option::Option<f32>,
+    #[prost(bool, tag = "17")]
+    pub return_raw_modalities: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SearchResult {
@@ -91,6 +97,30 @@ pub struct QueryResponse {
     pub results: ::prost::alloc::vec::Vec<SearchResult>,
     #[prost(uint64, tag = "2")]
     pub latency_micros: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub dense_candidates: ::prost::alloc::vec::Vec<SearchResult>,
+    #[prost(message, repeated, tag = "4")]
+    pub bm25_candidates: ::prost::alloc::vec::Vec<SearchResult>,
+    #[prost(message, repeated, tag = "5")]
+    pub sparse_candidates: ::prost::alloc::vec::Vec<SearchResult>,
+    #[prost(message, repeated, tag = "6")]
+    pub colbert_candidates: ::prost::alloc::vec::Vec<SearchResult>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TermStatsRequest {
+    #[prost(string, tag = "1")]
+    pub collection_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub query_text: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TermStatsResponse {
+    #[prost(uint64, tag = "1")]
+    pub doc_count: u64,
+    #[prost(uint64, tag = "2")]
+    pub total_length: u64,
+    #[prost(map = "string, uint64", tag = "3")]
+    pub term_dfs: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BatchQueryRequest {
@@ -384,6 +414,30 @@ pub mod sutra_service_client {
                 .insert(GrpcMethod::new("sutra.SutraService", "BatchQuery"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn term_stats(
+            &mut self,
+            request: impl tonic::IntoRequest<super::TermStatsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::TermStatsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sutra.SutraService/TermStats",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sutra.SutraService", "TermStats"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn insert(
             &mut self,
             request: impl tonic::IntoRequest<super::InsertRequest>,
@@ -632,6 +686,13 @@ pub mod sutra_service_server {
             tonic::Response<super::BatchQueryResponse>,
             tonic::Status,
         >;
+        async fn term_stats(
+            &self,
+            request: tonic::Request<super::TermStatsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::TermStatsResponse>,
+            tonic::Status,
+        >;
         async fn insert(
             &self,
             request: tonic::Request<super::InsertRequest>,
@@ -838,6 +899,51 @@ pub mod sutra_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = BatchQuerySvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sutra.SutraService/TermStats" => {
+                    #[allow(non_camel_case_types)]
+                    struct TermStatsSvc<T: SutraService>(pub Arc<T>);
+                    impl<
+                        T: SutraService,
+                    > tonic::server::UnaryService<super::TermStatsRequest>
+                    for TermStatsSvc<T> {
+                        type Response = super::TermStatsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::TermStatsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SutraService>::term_stats(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = TermStatsSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

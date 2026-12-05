@@ -1,9 +1,10 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,13 +18,51 @@ use crate::distance::{BQArena, Metric, PQArena, SQ8Arena, VectorArena};
 use crate::error::SutraError;
 use crate::filter::FilterEngine;
 use crate::fusion::{linear_score_fusion, reciprocal_rank_fusion};
-use crate::index::hnsw::{HNSWConfig, HNSWIndex};
+use crate::index::hnsw::{
+    BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
+};
 use crate::index::ivf::{auto_n_lists, IVFConfig, IVFIndex};
 use crate::storage::{
-    validate_collection_name, BinaryStorage, IndexStorage, MmapVectorStorage,
-    PersistedDocDirectory, PersistedIndexes, WalRecord, WriteAheadLog, HEADER_MAGIC_V4,
+    lsm_dir_for_storage, manifest_path_for, segments_dir_for, validate_collection_name,
+    BinaryStorage, CollectionManifest, IndexStorage, LsnWalRecord, MmapVectorStorage,
+    PersistedDocDirectory, PersistedIndexes, SealedSegment, SegmentBuildConfig, SegmentMeta,
+    SegmentQueryOutput, SegmentQueryParams, WalRecord, WriteAheadLog, HEADER_MAGIC_V4,
     HEADER_SIZE,
 };
+
+pub const DEFAULT_MEMTABLE_MAX_DOCS: usize = 50_000;
+
+/// Tracks the authoritative storage location of an active document across memtable or sealed segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocLocation {
+    Memtable(usize),
+    Sealed { segment_id: u64, local_idx: usize },
+}
+
+/// Completed lock-free compaction output ready for atomic manifest commit.
+pub struct CompactionOutput {
+    pub built: Option<(Arc<SealedSegment>, SegmentMeta)>,
+    pub replaced_ids: Vec<u64>,
+    pub lsm_dir: PathBuf,
+}
+
+/// Snapshot plan for lock-free background segment compaction.
+pub struct CompactionPlan {
+    pub lsm_dir: PathBuf,
+    pub dimension: usize,
+    pub metric: Metric,
+    pub analyzer: crate::bm25::Analyzer,
+    pub new_segment_id: u64,
+    pub source_segments: Vec<Arc<SealedSegment>>,
+    pub source_metas: Vec<SegmentMeta>,
+    pub hnsw_config: Option<HNSWConfig>,
+    pub hnsw_quantization: HnswQuantization,
+    pub ivf_config: Option<IVFConfig>,
+    pub enable_bq: bool,
+    pub enable_sq8: bool,
+    pub enable_pq: bool,
+    pub pq_m: Option<usize>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NativeDocument {
@@ -86,7 +125,7 @@ struct PersistedDocRef<'a> {
     colbert_tokens: &'a Option<Vec<Vec<f32>>>,
 }
 
-fn parse_persisted_doc_slice(slice: &[u8]) -> Result<NativeDocument, SutraError> {
+pub(crate) fn parse_persisted_doc_slice(slice: &[u8]) -> Result<NativeDocument, SutraError> {
     let raw: PersistedDocDe = serde_json::from_slice(slice)
         .map_err(|e| SutraError::Serialization(e.to_string()))?;
     let sparse_vector = if let Some(map) = raw.sparse_vector {
@@ -115,7 +154,7 @@ fn parse_persisted_doc_slice(slice: &[u8]) -> Result<NativeDocument, SutraError>
     })
 }
 
-fn parse_doc_from_value(d_val: &Value) -> Result<NativeDocument, SutraError> {
+pub(crate) fn parse_doc_from_value(d_val: &Value) -> Result<NativeDocument, SutraError> {
     let id = d_val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let namespace = d_val.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string());
     let text = d_val.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -170,7 +209,7 @@ fn parse_doc_from_value(d_val: &Value) -> Result<NativeDocument, SutraError> {
     })
 }
 
-fn serialize_doc_json(out: &mut Vec<u8>, doc: &NativeDocument) -> Result<(), SutraError> {
+pub(crate) fn serialize_doc_json(out: &mut Vec<u8>, doc: &NativeDocument) -> Result<(), SutraError> {
     let sparse_map = doc.sparse_vector.as_ref().map(|sv| {
         let mut m = serde_json::Map::new();
         for (&idx, &val) in sv.indices.iter().zip(sv.values.iter()) {
@@ -440,6 +479,14 @@ pub struct NativeCollection {
     pub colbert_index: crate::colbert::ColbertIndex,
     pub wal: Option<WriteAheadLog>,
     pub dirty_index: bool,
+    pub sealed: Arc<RwLock<Vec<Arc<SealedSegment>>>>,
+    pub doc_locator: HashMap<String, DocLocation>,
+    pub memtable_max_docs: usize,
+    pub lsm_manifest: Option<CollectionManifest>,
+    pub current_lsn: u64,
+    pub memtable_min_lsn: u64,
+    pub last_hnsw_config: Option<HNSWConfig>,
+    pub last_hnsw_quantization: HnswQuantization,
 }
 
 impl NativeCollection {
@@ -504,10 +551,164 @@ impl NativeCollection {
             colbert_index: crate::colbert::ColbertIndex::new(dimension),
             wal,
             dirty_index: false,
+            sealed: Arc::new(RwLock::new(Vec::new())),
+            doc_locator: HashMap::new(),
+            memtable_max_docs: DEFAULT_MEMTABLE_MAX_DOCS,
+            lsm_manifest: None,
+            current_lsn: 0,
+            memtable_min_lsn: 0,
+            last_hnsw_config: None,
+            last_hnsw_quantization: HnswQuantization::Fp32,
         };
 
         col.replay_wal_if_present()?;
         Ok(col)
+    }
+
+    /// Creates a collection resolving `enable_wal = None` automatically to `true`
+    /// whenever a disk `storage_path` is provided (and `false` for in-memory collections).
+    pub fn with_options(
+        name: String,
+        dimension: usize,
+        metric: Metric,
+        storage_path: Option<PathBuf>,
+        enable_wal: Option<bool>,
+        analyzer: crate::bm25::Analyzer,
+    ) -> Result<Self, SutraError> {
+        let resolved_wal = enable_wal.unwrap_or_else(|| storage_path.is_some());
+        Self::with_analyzer(name, dimension, metric, storage_path, resolved_wal, analyzer)
+    }
+
+    /// Flushes and syncs any buffered WAL records to disk.
+    pub fn flush_wal(&mut self) -> Result<(), SutraError> {
+        if let Some(ref mut wal) = self.wal {
+            wal.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Configures maximum document capacity of the active mutable memtable before auto-flushing to an immutable segment.
+    pub fn set_memtable_max_docs(&mut self, max_docs: usize) {
+        self.memtable_max_docs = max_docs.max(1);
+    }
+
+    pub fn sealed_segment_count(&self) -> usize {
+        self.sealed.read().map(|s| s.len()).unwrap_or(0)
+    }
+
+    fn has_sealed_segments(&self) -> bool {
+        self.sealed.read().map(|s| !s.is_empty()).unwrap_or(false)
+    }
+
+    fn memtable_active_count(&self) -> usize {
+        if self.tombstones.is_empty() {
+            self.documents.len()
+        } else {
+            self.tombstones.iter().filter(|&&t| !t).count()
+        }
+    }
+
+    /// Looks up any live document by ID across both the active memtable and sealed segments in O(1).
+    pub fn get_document_by_id(&self, doc_id: &str) -> Option<Cow<'_, NativeDocument>> {
+        if let Some(loc) = self.doc_locator.get(doc_id).copied() {
+            return match loc {
+                DocLocation::Memtable(idx) => {
+                    if idx < self.tombstones.len() && self.tombstones[idx] {
+                        None
+                    } else {
+                        self.documents.get(idx)
+                    }
+                }
+                DocLocation::Sealed { segment_id, local_idx } => {
+                    let guard = self.sealed.read().ok()?;
+                    let seg = guard.iter().find(|s| s.segment_id == segment_id)?;
+                    seg.get_document(local_idx).ok().flatten().map(Cow::Owned)
+                }
+            };
+        }
+        if let Some(&idx) = self.id_to_index.get(doc_id) {
+            if idx >= self.tombstones.len() || !self.tombstones[idx] {
+                return self.documents.get(idx);
+            }
+        }
+        None
+    }
+
+    /// Looks up a live vector by document ID across memtable and sealed segments in O(1).
+    pub fn get_vector_by_id(&self, doc_id: &str) -> Option<Cow<'_, [f32]>> {
+        if let Some(loc) = self.doc_locator.get(doc_id).copied() {
+            return match loc {
+                DocLocation::Memtable(idx) => {
+                    if idx < self.tombstones.len() && self.tombstones[idx] {
+                        None
+                    } else {
+                        self.get_vector(idx)
+                    }
+                }
+                DocLocation::Sealed { segment_id, local_idx } => {
+                    let guard = self.sealed.read().ok()?;
+                    let seg = guard.iter().find(|s| s.segment_id == segment_id)?;
+                    if seg.is_tombstoned(local_idx) {
+                        None
+                    } else {
+                        seg.get_vector(local_idx).map(|v| Cow::Owned(v.into_owned()))
+                    }
+                }
+            };
+        }
+        if let Some(&idx) = self.id_to_index.get(doc_id) {
+            if idx >= self.tombstones.len() || !self.tombstones[idx] {
+                return self.get_vector(idx);
+            }
+        }
+        None
+    }
+
+    /// Returns `(total_active_count, paginated_documents)` spanning sealed segments + active memtable.
+    pub fn list_active_documents(&self, offset: usize, limit: usize) -> (usize, Vec<NativeDocument>) {
+        let total = self.count();
+        if limit == 0 || offset >= total {
+            return (total, Vec::new());
+        }
+        let mut skipped = 0usize;
+        let mut out = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
+
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                for i in 0..seg.doc_count {
+                    if seg.is_tombstoned(i) {
+                        continue;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Ok(Some(doc)) = seg.get_document_raw(i) {
+                        out.push(doc);
+                        if out.len() >= limit {
+                            return (total, out);
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..self.documents.len() {
+            if i < self.tombstones.len() && self.tombstones[i] {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if let Some(doc) = self.documents.get(i) {
+                out.push(doc.into_owned());
+                if out.len() >= limit {
+                    return (total, out);
+                }
+            }
+        }
+        (total, out)
     }
 
     /// Returns a document by slot index, lazily decoding from mmap only when needed.
@@ -585,27 +786,81 @@ impl NativeCollection {
             }
             None => false,
         };
-        if can_evict_mmap && (self.use_sq8 || self.use_bq || self.use_pq) {
+        let has_quantized_source = self.use_sq8
+            || self.use_bq
+            || self.use_pq
+            || match self.last_hnsw_quantization {
+                HnswQuantization::Sq8 => self.sq8_vectors.len() == self.documents.len(),
+                HnswQuantization::Bq => self.use_bq && self.bq_vectors.len() == self.documents.len(),
+                HnswQuantization::Fp32 => false,
+            };
+        if can_evict_mmap && has_quantized_source {
             self.vectors.clear();
             self.vectors.shrink_to_fit();
             self.vectors_evicted = true;
         }
     }
 
+    fn hnsw_insert_idx(&mut self, idx: usize, vec_slice: &[f32]) -> Result<(), SutraError> {
+        let metric = self.metric;
+        let is_cosine = metric == Metric::Cosine;
+        let quant = match self.hnsw.as_ref() {
+            Some(h) => h.quantization,
+            None => return Ok(()),
+        };
+        match quant {
+            HnswQuantization::Fp32 => {
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.insert(idx as u32, vec_slice, &self.vectors, metric, is_cosine)?;
+                }
+            }
+            HnswQuantization::Sq8 => {
+                let src = Sq8HnswSource {
+                    arena: &self.sq8_vectors,
+                    metric,
+                };
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.insert_with_source(idx as u32, &src)?;
+                }
+            }
+            HnswQuantization::Bq => {
+                let src = BqHnswSource {
+                    arena: &self.bq_vectors,
+                    centroid: self.bq_centroid.as_deref(),
+                    metric,
+                };
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.insert_with_source(idx as u32, &src)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn replay_wal_if_present(&mut self) -> Result<usize, SutraError> {
-        let records = match self.wal.as_mut() {
-            Some(w) => w.replay()?,
+        let flushed_lsn = self.lsm_manifest.as_ref().map(|m| m.flushed_lsn).unwrap_or(0);
+        let lsn_records: Vec<LsnWalRecord> = match self.wal.as_mut() {
+            Some(w) => {
+                if flushed_lsn > 0 {
+                    w.set_min_next_lsn(flushed_lsn.saturating_add(1));
+                }
+                w.replay_with_lsn()?
+            }
             None => return Ok(0),
         };
-        let count = records.len();
-        self.apply_wal_records(records)?;
+        let filtered: Vec<LsnWalRecord> = lsn_records
+            .into_iter()
+            .filter(|r| flushed_lsn == 0 || r.lsn == 0 || r.lsn > flushed_lsn)
+            .collect();
+        let count = filtered.len();
+        self.apply_lsn_wal_records(filtered)?;
         Ok(count)
     }
 
     pub fn replay_wal_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SutraError> {
         let mut temp_wal = WriteAheadLog::open(path)?;
-        let records = temp_wal.replay()?;
-        self.apply_wal_records(records)
+        let records = temp_wal.replay_with_lsn()?;
+        self.apply_lsn_wal_records(records)
     }
 
     fn parse_wal_sparse(v: &Value) -> Result<Option<crate::sparse::SparseVector>, SutraError> {
@@ -642,9 +897,34 @@ impl NativeCollection {
         })
     }
 
-    fn apply_wal_records(&mut self, records: Vec<WalRecord>) -> Result<(), SutraError> {
+    fn sync_manifest_disk(&mut self) -> Result<(), SutraError> {
+        let Some(ref sp) = self.storage_path else {
+            return Ok(());
+        };
+        let Some(ref mut manifest) = self.lsm_manifest else {
+            return Ok(());
+        };
+        if let Ok(guard) = self.sealed.read() {
+            for meta in &mut manifest.segments {
+                if let Some(seg) = guard.iter().find(|s| s.segment_id == meta.segment_id) {
+                    meta.tombstone_count = seg.tombstone_count();
+                }
+            }
+        }
+        let lsm_dir = lsm_dir_for_storage(sp);
+        manifest.save_atomic(manifest_path_for(&lsm_dir))
+    }
+
+    fn apply_lsn_wal_records(&mut self, records: Vec<LsnWalRecord>) -> Result<(), SutraError> {
         let is_cosine = self.metric == Metric::Cosine;
-        for r in records {
+        for entry in records {
+            if entry.lsn > self.current_lsn {
+                self.current_lsn = entry.lsn;
+            }
+            if entry.lsn > 0 && self.memtable_min_lsn == 0 {
+                self.memtable_min_lsn = entry.lsn;
+            }
+            let r = entry.record;
             match r.op.as_str() {
                 "insert" => {
                     let mut docs = Vec::new();
@@ -675,6 +955,33 @@ impl NativeCollection {
                 "update" => {
                     for d_val in r.docs {
                         if let Some(id) = d_val.get("id").and_then(|v| v.as_str()) {
+                            if let Some(DocLocation::Sealed { segment_id, local_idx }) =
+                                self.doc_locator.get(id).copied()
+                            {
+                                // Promote mutated doc from immutable sealed segment into memtable + tombstone sealed slot
+                                let promoted = {
+                                    let guard = self.sealed.read().map_err(|_| {
+                                        SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+                                    })?;
+                                    if let Some(seg) = guard.iter().find(|s| s.segment_id == segment_id) {
+                                        let old_doc = seg.get_document_raw(local_idx)?;
+                                        let old_vec = seg.get_vector(local_idx).map(|v| v.into_owned());
+                                        seg.mark_tombstone(local_idx)?;
+                                        old_doc.zip(old_vec)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((mut doc, vec)) = promoted {
+                                    if let Some(meta_val) = d_val.get("metadata").filter(|v| !v.is_null()) {
+                                        doc.metadata = meta_val.clone();
+                                    }
+                                    self.doc_locator.remove(id);
+                                    self.insert_internal(vec![doc], vec![vec], false)?;
+                                    self.sync_manifest_disk()?;
+                                }
+                                continue;
+                            }
                             if let Some(&idx) = self.id_to_index.get(id) {
                                 if idx < self.tombstones.len() && !self.tombstones[idx] {
                                     if let Some(meta_val) = d_val.get("metadata").filter(|v| !v.is_null()) {
@@ -735,7 +1042,9 @@ impl NativeCollection {
                                         if idx < self.vectors.len() {
                                             self.vectors.set_slice(idx, &vec);
                                         }
-                                        if self.use_sq8 && idx < self.sq8_vectors.len() {
+                                        if (self.use_sq8 || self.last_hnsw_quantization == HnswQuantization::Sq8)
+                                            && idx < self.sq8_vectors.len()
+                                        {
                                             self.sq8_vectors.set_vec(idx, &vec);
                                         }
                                         if self.use_bq && idx < self.bq_vectors.len() {
@@ -755,9 +1064,9 @@ impl NativeCollection {
                                             self.dirty_index = true;
                                         }
                                         if let Some(ref mut hnsw) = self.hnsw {
-                                            hnsw.delete_node(idx as u32, &self.vectors, self.metric, is_cosine);
-                                            hnsw.insert(idx as u32, &vec, &self.vectors, self.metric, is_cosine)?;
+                                            hnsw.delete_node_id(idx as u32);
                                         }
+                                        self.hnsw_insert_idx(idx, &vec)?;
                                     }
                                 }
                             }
@@ -832,6 +1141,26 @@ impl NativeCollection {
                 expected: expected_flat,
                 got: flat_vectors.len(),
             });
+        }
+
+        if log_to_wal
+            && self.storage_path.is_some()
+            && self.memtable_max_docs < usize::MAX
+            && documents.len() > self.memtable_max_docs
+        {
+            let chunk_size = self.memtable_max_docs.max(1);
+            let dim = self.dimension;
+            let mut docs_iter = documents.into_iter();
+            let mut vec_off = 0usize;
+            while docs_iter.len() > 0 {
+                let take = docs_iter.len().min(chunk_size);
+                let chunk_docs: Vec<NativeDocument> = docs_iter.by_ref().take(take).collect();
+                let next_off = vec_off + take * dim;
+                let chunk_vecs = flat_vectors[vec_off..next_off].to_vec();
+                vec_off = next_off;
+                self.insert_flat_internal(chunk_docs, chunk_vecs, true)?;
+            }
+            return Ok(self.count());
         }
 
         // Phase 1: Validate all vector, metadata, sparse, and colbert inputs upfront before mutating state or WAL
@@ -916,27 +1245,55 @@ impl NativeCollection {
                 wal_docs.push(doc_json);
             }
             if let Some(ref mut wal) = self.wal {
-                wal.append(&WalRecord {
+                let lsn = wal.append_lsn(&WalRecord {
                     op: "insert".to_string(),
                     docs: wal_docs,
                     ids: Vec::new(),
                 })?;
+                self.current_lsn = self.current_lsn.max(lsn);
+                if self.memtable_min_lsn == 0 {
+                    self.memtable_min_lsn = lsn;
+                }
             }
         }
 
         // Phase 3: Commit in-memory mutations atomically into contiguous arenas
+        if self.vectors_evicted {
+            self.ensure_vectors_accessible()?;
+        }
+        let track_sq8 = self.use_sq8 || self.last_hnsw_quantization == HnswQuantization::Sq8;
         self.vectors.reserve_delta(n_docs);
-        if self.use_sq8 {
+        if track_sq8 {
             self.sq8_vectors.reserve(n_docs);
         }
+
+        let mut sealed_tombstones_dirty = false;
+
+        let mut batch_hnsw_new_ids: Vec<u32> = Vec::new();
+        let track_hnsw = self.hnsw.is_some();
 
         for (i, doc) in documents.into_iter().enumerate() {
             let vec_slice = &flat_vectors[i * dim..(i + 1) * dim];
             let pq_slice = pq_flat.as_ref().map(|c| &c[i * pq_m..(i + 1) * pq_m]);
 
+            if let Some(DocLocation::Sealed { segment_id, local_idx }) =
+                self.doc_locator.get(&doc.id).copied()
+            {
+                if let Ok(guard) = self.sealed.read() {
+                    if let Some(seg) = guard.iter().find(|s| s.segment_id == segment_id) {
+                        if seg.mark_tombstone(local_idx)? {
+                            sealed_tombstones_dirty = true;
+                        }
+                    }
+                }
+                self.doc_locator.remove(&doc.id);
+            }
+
             if let Some(&existing_idx) = self.id_to_index.get(&doc.id) {
+                self.doc_locator
+                    .insert(doc.id.clone(), DocLocation::Memtable(existing_idx));
                 self.vectors.set_slice(existing_idx, vec_slice);
-                if self.use_sq8 {
+                if track_sq8 && existing_idx < self.sq8_vectors.len() {
                     self.sq8_vectors.set_vec(existing_idx, vec_slice);
                 }
                 if self.use_bq {
@@ -963,9 +1320,11 @@ impl NativeCollection {
                 if existing_idx < self.tombstones.len() {
                     self.tombstones[existing_idx] = false;
                 }
-                if let Some(ref mut hnsw) = self.hnsw {
-                    hnsw.delete_node(existing_idx as u32, &self.vectors, self.metric, is_cosine);
-                    hnsw.insert(existing_idx as u32, vec_slice, &self.vectors, self.metric, is_cosine)?;
+                if track_hnsw {
+                    if let Some(ref mut hnsw) = self.hnsw {
+                        hnsw.delete_node_id(existing_idx as u32);
+                    }
+                    batch_hnsw_new_ids.push(existing_idx as u32);
                     if self.ivf.is_some() {
                         self.dirty_index = true;
                     }
@@ -977,8 +1336,10 @@ impl NativeCollection {
 
             let idx = self.documents.len();
             self.id_to_index.insert(doc.id.clone(), idx);
+            self.doc_locator
+                .insert(doc.id.clone(), DocLocation::Memtable(idx));
 
-            if self.use_sq8 {
+            if track_sq8 {
                 self.sq8_vectors.push_vec(vec_slice);
             }
             if self.use_bq {
@@ -1000,14 +1361,70 @@ impl NativeCollection {
             self.vectors.push_slice(vec_slice);
             self.documents.push(doc);
             self.tombstones.push(false);
-            if let Some(ref mut hnsw) = self.hnsw {
-                hnsw.insert(idx as u32, vec_slice, &self.vectors, self.metric, is_cosine)?;
+            if track_hnsw {
+                batch_hnsw_new_ids.push(idx as u32);
                 if self.ivf.is_some() {
                     self.dirty_index = true;
                 }
             } else {
                 self.dirty_index = true;
             }
+        }
+
+        let will_auto_flush = log_to_wal
+            && self.storage_path.is_some()
+            && self.memtable_active_count() >= self.memtable_max_docs;
+
+        if !batch_hnsw_new_ids.is_empty() && !will_auto_flush {
+            if batch_hnsw_new_ids.len() >= 64 {
+                let metric = self.metric;
+                let quant = self
+                    .hnsw
+                    .as_ref()
+                    .map(|h| h.quantization)
+                    .unwrap_or(HnswQuantization::Fp32);
+                match quant {
+                    HnswQuantization::Fp32 => {
+                        let is_cos = metric == Metric::Cosine;
+                        if let Some(ref mut hnsw) = self.hnsw {
+                            hnsw.build_batch(&batch_hnsw_new_ids, &self.vectors, metric, is_cos)?;
+                        }
+                    }
+                    HnswQuantization::Sq8 => {
+                        let src = Sq8HnswSource {
+                            arena: &self.sq8_vectors,
+                            metric,
+                        };
+                        if let Some(ref mut hnsw) = self.hnsw {
+                            hnsw.build_batch_source(&batch_hnsw_new_ids, &src)?;
+                        }
+                    }
+                    HnswQuantization::Bq => {
+                        let src = BqHnswSource {
+                            arena: &self.bq_vectors,
+                            centroid: self.bq_centroid.as_deref(),
+                            metric,
+                        };
+                        if let Some(ref mut hnsw) = self.hnsw {
+                            hnsw.build_batch_source(&batch_hnsw_new_ids, &src)?;
+                        }
+                    }
+                }
+            } else {
+                for id in batch_hnsw_new_ids {
+                    let idx = id as usize;
+                    let vec_owned = self.vectors[idx].to_vec();
+                    self.hnsw_insert_idx(idx, &vec_owned)?;
+                }
+            }
+        }
+
+        if sealed_tombstones_dirty {
+            self.sync_manifest_disk()?;
+        }
+
+        if will_auto_flush {
+            self.flush_memtable_to_segment()?;
         }
 
         Ok(self.count())
@@ -1028,6 +1445,51 @@ impl NativeCollection {
         doc_id: &str,
         new_metadata: Value,
     ) -> Result<bool, SutraError> {
+        if let Some(DocLocation::Sealed { segment_id, local_idx }) =
+            self.doc_locator.get(doc_id).copied()
+        {
+            let loaded = {
+                let guard = self.sealed.read().map_err(|_| {
+                    SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+                })?;
+                if let Some(seg) = guard.iter().find(|s| s.segment_id == segment_id) {
+                    if seg.is_tombstoned(local_idx) {
+                        None
+                    } else {
+                        let old_doc = seg.get_document_raw(local_idx)?;
+                        let old_vec = seg.get_vector(local_idx).map(|v| v.into_owned());
+                        seg.mark_tombstone(local_idx)?;
+                        old_doc.zip(old_vec)
+                    }
+                } else {
+                    None
+                }
+            };
+            let Some((mut doc, vec)) = loaded else {
+                return Ok(false);
+            };
+            doc.metadata = new_metadata.clone();
+            self.doc_locator.remove(doc_id);
+            self.insert_internal(vec![doc], vec![vec], false)?;
+            self.sync_manifest_disk()?;
+            if let Some(ref mut wal) = self.wal {
+                let record = WalRecord {
+                    op: "update".to_string(),
+                    docs: vec![serde_json::json!({
+                        "id": doc_id,
+                        "metadata": new_metadata
+                    })],
+                    ids: Vec::new(),
+                };
+                let lsn = wal.append_lsn(&record)?;
+                self.current_lsn = self.current_lsn.max(lsn);
+                if self.memtable_min_lsn == 0 {
+                    self.memtable_min_lsn = lsn;
+                }
+            }
+            return Ok(true);
+        }
+
         let idx = match self.id_to_index.get(doc_id) {
             Some(&i) => i,
             None => return Ok(false),
@@ -1052,7 +1514,11 @@ impl NativeCollection {
                 })],
                 ids: Vec::new(),
             };
-            wal.append(&record)?;
+            let lsn = wal.append_lsn(&record)?;
+            self.current_lsn = self.current_lsn.max(lsn);
+            if self.memtable_min_lsn == 0 {
+                self.memtable_min_lsn = lsn;
+            }
         }
 
         Ok(true)
@@ -1065,9 +1531,30 @@ impl NativeCollection {
     fn delete_internal(&mut self, ids: &[String], log_to_wal: bool) -> Result<usize, SutraError> {
         let mut deleted_count = 0;
         let mut deleted_ids = Vec::new();
-        let is_cosine = self.metric == Metric::Cosine;
+        let mut sealed_tombstones_dirty = false;
 
         for id in ids {
+            if let Some(DocLocation::Sealed { segment_id, local_idx }) =
+                self.doc_locator.get(id).copied()
+            {
+                let marked = if let Ok(guard) = self.sealed.read() {
+                    if let Some(seg) = guard.iter().find(|s| s.segment_id == segment_id) {
+                        seg.mark_tombstone(local_idx)?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if marked {
+                    deleted_count += 1;
+                    deleted_ids.push(id.clone());
+                    sealed_tombstones_dirty = true;
+                }
+                self.doc_locator.remove(id);
+                continue;
+            }
+
             if let Some(&idx) = self.id_to_index.get(id) {
                 if idx < self.tombstones.len() && !self.tombstones[idx] {
                     self.tombstones[idx] = true;
@@ -1081,25 +1568,31 @@ impl NativeCollection {
                         self.bm25.remove_document(idx as u32, &old_doc.text);
                     }
 
-                    // Dynamic online HNSW node deletion and edge healing
-                    if self.hnsw.is_some() {
-                        self.ensure_vectors_accessible()?;
-                    }
+                    // Dynamic online HNSW node deletion
                     if let Some(ref mut hnsw) = self.hnsw {
-                        hnsw.delete_node(idx as u32, &self.vectors, self.metric, is_cosine);
+                        hnsw.delete_node_id(idx as u32);
                     }
                 }
                 self.id_to_index.remove(id);
+                self.doc_locator.remove(id);
             }
+        }
+
+        if sealed_tombstones_dirty {
+            self.sync_manifest_disk()?;
         }
 
         if log_to_wal && !deleted_ids.is_empty() {
             if let Some(ref mut wal) = self.wal {
-                wal.append(&WalRecord {
+                let lsn = wal.append_lsn(&WalRecord {
                     op: "delete".to_string(),
                     docs: Vec::new(),
                     ids: deleted_ids,
                 })?;
+                self.current_lsn = self.current_lsn.max(lsn);
+                if self.memtable_min_lsn == 0 {
+                    self.memtable_min_lsn = lsn;
+                }
             }
         }
 
@@ -1107,27 +1600,98 @@ impl NativeCollection {
     }
 
     pub fn count(&self) -> usize {
-        if self.tombstones.is_empty() {
-            self.documents.len()
-        } else {
-            self.tombstones.iter().filter(|&&t| !t).count()
-        }
+        let sealed_active: usize = self
+            .sealed
+            .read()
+            .map(|guard| guard.iter().map(|s| s.active_count()).sum())
+            .unwrap_or(0);
+        self.memtable_active_count().saturating_add(sealed_active)
     }
 
     pub fn build_hnsw(&mut self, config: Option<HNSWConfig>) -> Result<(), SutraError> {
-        self.ensure_vectors_accessible()?;
+        self.build_hnsw_with_quantization(config, HnswQuantization::Fp32)
+    }
+
+    /// Builds an HNSW graph using either `Fp32`, `Sq8` (4x quantized SIMD), or `Bq` (32x 1-bit POPCNT)
+    /// scoring in RAM. When disk-backed FP32 `mmap` is active, quantized modes keep FP32 evicted
+    /// from heap RAM and fetch only `rerank_k` candidates on demand during queries.
+    pub fn build_hnsw_with_quantization(
+        &mut self,
+        config: Option<HNSWConfig>,
+        quantization: HnswQuantization,
+    ) -> Result<(), SutraError> {
+        if quantization == HnswQuantization::Bq && self.metric == Metric::Euclidean {
+            return Err(SutraError::InvalidQuery(
+                "BQ quantized HNSW is not supported for Euclidean metric".into(),
+            ));
+        }
+
         let cfg = config.unwrap_or_default();
-        let mut index = HNSWIndex::new(cfg);
+        self.last_hnsw_config = Some(cfg.clone());
+        self.last_hnsw_quantization = quantization;
         let is_cosine = self.metric == Metric::Cosine;
 
         let active_ids: Vec<u32> = (0..self.documents.len())
             .filter(|&i| i >= self.tombstones.len() || !self.tombstones[i])
             .map(|i| i as u32)
             .collect();
-        index.build_batch(&active_ids, &self.vectors, self.metric, is_cosine)?;
+
+        let mut index = HNSWIndex::new_with_quantization(cfg, quantization);
+        match quantization {
+            HnswQuantization::Fp32 => {
+                self.ensure_vectors_accessible()?;
+                if !active_ids.is_empty() {
+                    index.build_batch(&active_ids, &self.vectors, self.metric, is_cosine)?;
+                }
+            }
+            HnswQuantization::Sq8 => {
+                let doc_len = self.documents.len();
+                if self.sq8_vectors.len() != doc_len || self.sq8_vectors.dim != self.dimension {
+                    if !self.vectors_evicted {
+                        self.sq8_vectors = SQ8Arena::from_store(&self.vectors, self.dimension);
+                    } else {
+                        let mut arena = SQ8Arena::new(self.dimension);
+                        arena.reserve(doc_len);
+                        for i in 0..doc_len {
+                            if let Some(v) = self.get_vector(i) {
+                                arena.push_vec(v.as_ref());
+                            } else {
+                                return Err(SutraError::InvalidHeader(format!(
+                                    "Missing vector at slot {} while building SQ8-HNSW",
+                                    i
+                                )));
+                            }
+                        }
+                        self.sq8_vectors = arena;
+                    }
+                }
+                if !active_ids.is_empty() {
+                    let src = Sq8HnswSource {
+                        arena: &self.sq8_vectors,
+                        metric: self.metric,
+                    };
+                    index.build_batch_source(&active_ids, &src)?;
+                }
+            }
+            HnswQuantization::Bq => {
+                if !self.use_bq || self.bq_vectors.len() != self.documents.len() {
+                    self.use_bq = false;
+                    self.enable_bq();
+                }
+                if !active_ids.is_empty() {
+                    let src = BqHnswSource {
+                        arena: &self.bq_vectors,
+                        centroid: self.bq_centroid.as_deref(),
+                        metric: self.metric,
+                    };
+                    index.build_batch_source(&active_ids, &src)?;
+                }
+            }
+        }
 
         self.hnsw = Some(index);
         self.dirty_index = false;
+        self.maybe_evict_fp32_arena();
         Ok(())
     }
 
@@ -1337,6 +1901,76 @@ impl NativeCollection {
         })
     }
 
+    #[inline]
+    pub fn resolve_use_ann(&self, use_ann: Option<bool>) -> bool {
+        if let Some(explicit) = use_ann {
+            return explicit;
+        }
+        let mem_hnsw = !self.dirty_index
+            && self.hnsw.as_ref().is_some_and(|h| {
+                !self.vectors_evicted || h.quantization != HnswQuantization::Fp32
+            });
+        let mem_ivf = !self.dirty_index
+            && !self.vectors_evicted
+            && self.ivf.as_ref().is_some_and(|iv| iv.is_trained);
+        if mem_hnsw || mem_ivf {
+            return true;
+        }
+        self.sealed
+            .read()
+            .map(|guard| {
+                guard.iter().any(|seg| {
+                    !seg.dirty_index
+                        && (seg.hnsw.as_ref().is_some_and(|h| {
+                            !seg.vectors_evicted || h.quantization != HnswQuantization::Fp32
+                        }) || (!seg.vectors_evicted
+                            && seg.ivf.as_ref().is_some_and(|iv| iv.is_trained)))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_options(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: Option<bool>,
+        rerank_k: Option<usize>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        let effective_ann = self.resolve_use_ann(use_ann);
+        self.query_with_rerank(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+            effective_ann,
+            rerank_k,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,
@@ -1355,6 +1989,109 @@ impl NativeCollection {
         sparse_weight: f32,
         colbert_weight: f32,
         use_ann: bool,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        self.query_with_rerank(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+            use_ann,
+            None,
+        )
+    }
+
+    /// Executes search with optional Stage-1 `rerank_k` over-fetch for Quantized HNSW + Mmap reranking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_rerank(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        self.query_with_rerank_and_idf(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+            use_ann,
+            rerank_k,
+            None,
+            None,
+        )
+    }
+
+    /// Collects active `doc_count`, `total_length`, and query term document frequencies
+    /// across both the active memtable and all sealed LSM segments for Phase-1 global BM25.
+    pub fn collect_bm25_term_stats(&self, query: &str) -> (u64, u64, HashMap<String, u64>) {
+        let (mut total_docs, mut total_len, mut total_dfs) = self.bm25.collect_term_stats(query);
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                let (d, l, dfs) = seg.bm25.collect_term_stats(query);
+                total_docs = total_docs.saturating_add(d);
+                total_len = total_len.saturating_add(l);
+                for (t, df) in dfs {
+                    *total_dfs.entry(t).or_insert(0) += df;
+                }
+            }
+        }
+        (total_docs, total_len, total_dfs)
+    }
+
+    /// Executes search with optional cluster-wide BM25 IDF and avg_doc_length overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_rerank_and_idf(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
         if let Some(q_vec) = vector {
             if q_vec.len() != self.dimension {
@@ -1398,8 +2135,35 @@ impl NativeCollection {
             }
         }
 
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+
+        if self.has_sealed_segments() {
+            return self.query_across_segments(
+                vector,
+                text,
+                sparse_vector,
+                colbert_tokens,
+                namespace,
+                filter,
+                top_k,
+                hybrid,
+                alpha,
+                rrf_constant,
+                dense_weight,
+                bm25_weight,
+                sparse_weight,
+                colbert_weight,
+                use_ann,
+                rerank_k,
+                idf_overrides,
+                avg_dl_override,
+            );
+        }
+
         let n = self.documents.len();
-        if n == 0 || top_k == 0 {
+        if n == 0 {
             return Ok(Vec::new());
         }
 
@@ -1543,8 +2307,24 @@ impl NativeCollection {
         // 3. Cost-Based Query Planning:
         // Bypass HNSW for restrictive candidate pools (<= 2048 or < 3% selectivity up to 4096) where
         // exact SIMD scan over matching docs is sub-millisecond and avoids high-ef HNSW hops.
+        // For unfiltered quantized HNSW (SQ8/BQ) with FP32 evicted to mmap, only bypass when tiny (<= 64)
+        // so Stage-1 quantized HNSW + Stage-2 mmap reranking is always exercised.
         let valid_ratio = (valid_count as f64) / (self.count().max(1) as f64);
-        let should_bypass_hnsw = valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096);
+        let is_filtered = filter.is_some() || namespace.is_some();
+        let hnsw_is_quantized = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
+        let should_bypass_hnsw = if hnsw_is_quantized && !is_filtered {
+            valid_count <= 64
+        } else {
+            valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096)
+        };
+        let can_use_hnsw = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+        let can_use_ivf = !self.vectors_evicted && self.ivf.is_some();
 
         let mut dense_scores = if has_vector {
             vec![f32::NEG_INFINITY; n]
@@ -1562,22 +2342,36 @@ impl NativeCollection {
                 && !has_colbert
                 && !self.dirty_index
                 && !should_bypass_hnsw
-                && !self.vectors_evicted
+                && (can_use_hnsw || can_use_ivf)
             {
-                if let Some(ref hnsw) = self.hnsw {
-                    let ef = hnsw.config.ef_search.max(top_k);
-                    let ann_res = if let Some(ref bm) = exact_filter_bitmap {
-                        hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, Some(bm))?
+                if let Some(hnsw) = self.hnsw.as_ref().filter(|_| can_use_hnsw) {
+                    let owned_bm: Option<roaring::RoaringBitmap> = if exact_filter_bitmap.is_some() {
+                        None
                     } else if filter.is_some() || namespace.is_some() {
-                        let bm: roaring::RoaringBitmap = mask
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
-                            .collect();
-                        hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, Some(&bm))?
+                        Some(
+                            mask.iter()
+                                .enumerate()
+                                .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
+                                .collect(),
+                        )
                     } else {
-                        hnsw.search_with_bitmap(&normalized_q, &self.vectors, top_k, ef, self.metric, is_cosine, None)?
+                        None
                     };
+                    let filter_bm = exact_filter_bitmap.as_ref().or(owned_bm.as_ref());
+                    let ann_res = hnsw.search_two_stage(
+                        &normalized_q,
+                        self.dimension,
+                        top_k,
+                        rerank_k,
+                        self.metric,
+                        is_cosine,
+                        filter_bm,
+                        Some(&self.vectors),
+                        Some(&self.sq8_vectors),
+                        Some(&self.bq_vectors),
+                        self.bq_centroid.as_deref(),
+                        |idx| self.get_vector(idx),
+                    )?;
                     return ann_res
                         .into_iter()
                         .map(|(id, score)| {
@@ -1823,7 +2617,13 @@ impl NativeCollection {
         // Fast-path return for pure BM25 lexical query without allocating O(N) score buffers
         if let Some(q_text) = text.filter(|t| !t.trim().is_empty()) {
             if (!hybrid || num_modalities < 2) && !has_vector && !has_colbert && !has_sparse {
-                let valid = self.bm25.search_top_k(q_text, top_k, Some(&mask));
+                let valid = self.bm25.search_top_k_with_idf(
+                    q_text,
+                    top_k,
+                    Some(&mask),
+                    idf_overrides,
+                    avg_dl_override,
+                );
                 return valid
                     .into_iter()
                     .map(|(idx, score)| {
@@ -1835,7 +2635,8 @@ impl NativeCollection {
 
         // 3. Score BM25
         let bm25_scores = if let Some(q_text) = text.filter(|t| !t.trim().is_empty()) {
-            self.bm25.score_query(q_text, Some(&mask))
+            self.bm25
+                .score_query_with_idf(q_text, Some(&mask), idf_overrides, avg_dl_override)
         } else {
             vec![0.0f32; n]
         };
@@ -1995,26 +2796,356 @@ impl NativeCollection {
         Err(SutraError::InvalidQuery("Query must specify a vector, text, sparse vector, or combination".into()))
     }
 
-    pub fn query_colbert(
+    /// Evaluates each requested modality separately (without shard-local RRF) using optional
+    /// global BM25 IDF overrides so a coordinator can fuse per-modality rankings globally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_raw_modalities_with_idf(
         &self,
-        query_tokens: &[Vec<f32>],
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
         namespace: Option<&str>,
         filter: Option<&Value>,
         top_k: usize,
-    ) -> Result<Vec<NativeSearchResult>, SutraError> {
-        for tok in query_tokens {
-            if tok.len() != self.dimension {
+        hybrid: bool,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Result<SegmentQueryOutput, SutraError> {
+        if top_k == 0 {
+            return Ok(SegmentQueryOutput {
+                direct_hits: Vec::new(),
+                dense_candidates: Vec::new(),
+                bm25_candidates: Vec::new(),
+                sparse_candidates: Vec::new(),
+                colbert_candidates: Vec::new(),
+            });
+        }
+        if let Some(q_vec) = vector {
+            if q_vec.len() != self.dimension {
                 return Err(SutraError::DimensionMismatch {
                     expected: self.dimension,
-                    got: tok.len(),
+                    got: q_vec.len(),
                 });
             }
         }
 
+        let is_cosine = self.metric == Metric::Cosine;
+        if !self.has_sealed_segments() {
+            return self.memtable_query_output(
+                vector,
+                text,
+                sparse_vector,
+                colbert_tokens,
+                namespace,
+                filter,
+                top_k,
+                hybrid,
+                use_ann,
+                rerank_k,
+                idf_overrides,
+                avg_dl_override,
+                true,
+            );
+        }
+
+        let sealed_snapshot: Vec<Arc<SealedSegment>> = self
+            .sealed
+            .read()
+            .map_err(|_| SutraError::InvalidQuery("Sealed segments lock poisoned".into()))?
+            .clone();
+        let normalized_q: Option<Vec<f32>> = vector.map(|q| {
+            if is_cosine {
+                normalize_copy(q)
+            } else {
+                q.to_vec()
+            }
+        });
+        let params = SegmentQueryParams {
+            normalized_q: normalized_q.as_deref(),
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            rerank_k,
+            hybrid,
+            use_ann,
+            idf_overrides,
+            avg_dl_override,
+            return_raw_modalities: true,
+        };
+        let (sealed_results, mem_res) = rayon::join(
+            || {
+                sealed_snapshot
+                    .par_iter()
+                    .map(|seg| seg.query_segment(&params))
+                    .collect::<Result<Vec<SegmentQueryOutput>, SutraError>>()
+            },
+            || {
+                self.memtable_query_output(
+                    vector,
+                    text,
+                    sparse_vector,
+                    colbert_tokens,
+                    namespace,
+                    filter,
+                    top_k,
+                    hybrid,
+                    use_ann,
+                    rerank_k,
+                    idf_overrides,
+                    avg_dl_override,
+                    true,
+                )
+            },
+        );
+        let mut all = sealed_results?;
+        all.push(mem_res?);
+        let mut merged = SegmentQueryOutput {
+            direct_hits: Vec::new(),
+            dense_candidates: Vec::new(),
+            bm25_candidates: Vec::new(),
+            sparse_candidates: Vec::new(),
+            colbert_candidates: Vec::new(),
+        };
+        for out in all {
+            merged.direct_hits.extend(out.direct_hits);
+            merged.dense_candidates.extend(out.dense_candidates);
+            merged.bm25_candidates.extend(out.bm25_candidates);
+            merged.sparse_candidates.extend(out.sparse_candidates);
+            merged.colbert_candidates.extend(out.colbert_candidates);
+        }
+        Ok(merged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn memtable_query_output(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+        return_raw_modalities: bool,
+    ) -> Result<SegmentQueryOutput, SutraError> {
+        let n = self.documents.len();
+        if n == 0 || top_k == 0 {
+            return Ok(SegmentQueryOutput {
+                direct_hits: Vec::new(),
+                dense_candidates: Vec::new(),
+                bm25_candidates: Vec::new(),
+                sparse_candidates: Vec::new(),
+                colbert_candidates: Vec::new(),
+            });
+        }
+
+        let has_vector = vector.is_some();
+        let has_text = text.map(|t| !t.trim().is_empty()).unwrap_or(false);
+        let has_sparse = sparse_vector.map(|sv| !sv.is_empty()).unwrap_or(false);
+        let has_colbert = colbert_tokens.map(|ct| !ct.is_empty()).unwrap_or(false);
+        let num_modalities =
+            (has_vector as usize) + (has_text as usize) + (has_sparse as usize) + (has_colbert as usize);
+
+        if num_modalities <= 1 || !hybrid {
+            let direct_hits = self.query_single_memtable(
+                vector,
+                text,
+                sparse_vector,
+                colbert_tokens,
+                namespace,
+                filter,
+                top_k,
+                hybrid,
+                None,
+                60,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                use_ann,
+                rerank_k,
+                idf_overrides,
+                avg_dl_override,
+            )?;
+            let mut out = SegmentQueryOutput {
+                direct_hits: direct_hits.clone(),
+                dense_candidates: Vec::new(),
+                bm25_candidates: Vec::new(),
+                sparse_candidates: Vec::new(),
+                colbert_candidates: Vec::new(),
+            };
+            if return_raw_modalities {
+                let cands: Vec<(NativeSearchResult, f32)> =
+                    direct_hits.into_iter().map(|r| { let s = r.score; (r, s) }).collect();
+                if has_vector && !has_text && !has_sparse && !has_colbert {
+                    out.dense_candidates = cands;
+                } else if has_text && !has_vector && !has_sparse && !has_colbert {
+                    out.bm25_candidates = cands;
+                } else if has_sparse && !has_vector && !has_text && !has_colbert {
+                    out.sparse_candidates = cands;
+                } else if has_colbert && !has_vector && !has_text && !has_sparse {
+                    out.colbert_candidates = cands;
+                }
+            }
+            return Ok(out);
+        }
+
+        let cand_k = (top_k * 4).max(64).min(n);
+        let mut dense_candidates = Vec::new();
+        if has_vector {
+            for r in self.query_single_memtable(
+                vector,
+                None,
+                None,
+                None,
+                namespace,
+                filter,
+                cand_k,
+                false,
+                None,
+                60,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                use_ann,
+                rerank_k,
+                None,
+                None,
+            )? {
+                let sc = r.dense_score.unwrap_or(r.score);
+                dense_candidates.push((r, sc));
+            }
+        }
+        let mut bm25_candidates = Vec::new();
+        if has_text {
+            for r in self.query_single_memtable(
+                None,
+                text,
+                None,
+                None,
+                namespace,
+                filter,
+                cand_k,
+                false,
+                None,
+                60,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                false,
+                None,
+                idf_overrides,
+                avg_dl_override,
+            )? {
+                let sc = r.bm25_score.unwrap_or(r.score);
+                bm25_candidates.push((r, sc));
+            }
+        }
+        let mut sparse_candidates = Vec::new();
+        if has_sparse {
+            for r in self.query_single_memtable(
+                None,
+                None,
+                sparse_vector,
+                None,
+                namespace,
+                filter,
+                cand_k,
+                false,
+                None,
+                60,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                false,
+                None,
+                None,
+                None,
+            )? {
+                let sc = r.sparse_score.unwrap_or(r.score);
+                sparse_candidates.push((r, sc));
+            }
+        }
+        let mut colbert_candidates = Vec::new();
+        if has_colbert {
+            for r in self.query_single_memtable(
+                None,
+                None,
+                None,
+                colbert_tokens,
+                namespace,
+                filter,
+                cand_k,
+                false,
+                None,
+                60,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                false,
+                None,
+                None,
+                None,
+            )? {
+                let sc = r.colbert_score.unwrap_or(r.score);
+                colbert_candidates.push((r, sc));
+            }
+        }
+        Ok(SegmentQueryOutput {
+            direct_hits: Vec::new(),
+            dense_candidates,
+            bm25_candidates,
+            sparse_candidates,
+            colbert_candidates,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_single_memtable(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
         let n = self.documents.len();
         if n == 0 || top_k == 0 {
             return Ok(Vec::new());
         }
+        let has_vector = vector.is_some();
+        let has_text = text.map(|t| !t.trim().is_empty()).unwrap_or(false);
+        let has_sparse = sparse_vector.map(|sv| !sv.is_empty()).unwrap_or(false);
+        let has_colbert = colbert_tokens.map(|ct| !ct.is_empty()).unwrap_or(false);
+        let is_cosine = self.metric == Metric::Cosine;
 
         let mut mask = vec![true; n];
         let mut index_exact = true;
@@ -2047,13 +3178,859 @@ impl NativeCollection {
                 }
             }
         }
+        let valid_count = mask.iter().filter(|&&m| m).count();
+        if valid_count == 0 {
+            return Ok(Vec::new());
+        }
 
-        let hits = self.colbert_index.try_query_maxsim(query_tokens, Some(&mask), top_k)?;
-        hits.into_iter()
-            .map(|(idx, score)| {
-                self.build_search_result(idx as usize, score, None, None, None, Some(score))
+        if has_vector && !has_text && !has_sparse && !has_colbert {
+            let q_vec = vector.unwrap();
+            let normalized_q = if is_cosine { normalize_copy(q_vec) } else { q_vec.to_vec() };
+            let can_use_hnsw = self
+                .hnsw
+                .as_ref()
+                .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+            if use_ann && !self.dirty_index && can_use_hnsw {
+                if let Some(ref hnsw) = self.hnsw {
+                    let bm: RoaringBitmap = mask
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
+                        .collect();
+                    let ann = hnsw.search_two_stage(
+                        &normalized_q,
+                        self.dimension,
+                        top_k,
+                        rerank_k,
+                        self.metric,
+                        is_cosine,
+                        Some(&bm),
+                        Some(&self.vectors),
+                        Some(&self.sq8_vectors),
+                        Some(&self.bq_vectors),
+                        self.bq_centroid.as_deref(),
+                        |idx| self.get_vector(idx),
+                    )?;
+                    return ann
+                        .into_iter()
+                        .map(|(id, sc)| self.build_search_result(id as usize, sc, Some(sc), None, None, None))
+                        .collect();
+                }
+            }
+            let mut valid: Vec<(usize, f32)> = Vec::with_capacity(valid_count);
+            for (i, &allowed) in mask.iter().enumerate() {
+                if allowed {
+                    if let Some(v) = self.get_vector(i) {
+                        let sc = compute_vector_score(&normalized_q, v.as_ref(), self.metric, is_cosine)?;
+                        if sc.is_finite() {
+                            valid.push((i, sc));
+                        }
+                    }
+                }
+            }
+            valid.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+            valid.truncate(top_k);
+            return valid
+                .into_iter()
+                .map(|(idx, sc)| self.build_search_result(idx, sc, Some(sc), None, None, None))
+                .collect();
+        }
+        if has_text && !has_vector && !has_sparse && !has_colbert {
+            return self
+                .bm25
+                .search_top_k_with_idf(text.unwrap(), top_k, Some(&mask), idf_overrides, avg_dl_override)
+                .into_iter()
+                .map(|(idx, sc)| self.build_search_result(idx, sc, None, Some(sc), None, None))
+                .collect();
+        }
+        if has_sparse && !has_vector && !has_text && !has_colbert {
+            return self
+                .sparse_index
+                .search(sparse_vector.unwrap(), top_k, Some(&mask))
+                .into_iter()
+                .map(|(id, sc)| self.build_search_result(id as usize, sc, None, None, Some(sc), None))
+                .collect();
+        }
+        if has_colbert && !has_vector && !has_text && !has_sparse {
+            return self
+                .colbert_index
+                .try_query_maxsim(colbert_tokens.unwrap(), Some(&mask), top_k)?
+                .into_iter()
+                .map(|(id, sc)| self.build_search_result(id as usize, sc, None, None, None, Some(sc)))
+                .collect();
+        }
+        let _ = (hybrid, alpha, rrf_constant, dense_weight, bm25_weight, sparse_weight, colbert_weight);
+        Ok(Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_across_segments(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: bool,
+        rerank_k: Option<usize>,
+        idf_overrides: Option<&HashMap<String, f32>>,
+        avg_dl_override: Option<f32>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        let sealed_snapshot: Vec<Arc<SealedSegment>> = self
+            .sealed
+            .read()
+            .map_err(|_| SutraError::InvalidQuery("Sealed segments lock poisoned".into()))?
+            .clone();
+
+        let is_cosine = self.metric == Metric::Cosine;
+        let normalized_q: Option<Vec<f32>> = vector.map(|q| {
+            if is_cosine {
+                normalize_copy(q)
+            } else {
+                q.to_vec()
+            }
+        });
+
+        let computed_idf: Option<(HashMap<String, f32>, f32)> = if idf_overrides.is_none() {
+            text.filter(|t| !t.trim().is_empty()).map(|q_text| {
+                let (docs, len, dfs) = self.collect_bm25_term_stats(q_text);
+                let idf = BM25Index::compute_global_idf(docs, &dfs);
+                let avg = (len as f32) / (docs.max(1) as f32);
+                (idf, avg)
             })
-            .collect()
+        } else {
+            None
+        };
+        let eff_idf = idf_overrides.or_else(|| computed_idf.as_ref().map(|(m, _)| m));
+        let eff_avg_dl = avg_dl_override.or_else(|| computed_idf.as_ref().map(|(_, a)| *a));
+
+        let params = SegmentQueryParams {
+            normalized_q: normalized_q.as_deref(),
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            rerank_k,
+            hybrid,
+            use_ann,
+            idf_overrides: eff_idf,
+            avg_dl_override: eff_avg_dl,
+            return_raw_modalities: false,
+        };
+
+        let (sealed_results, mem_res) = rayon::join(
+            || {
+                sealed_snapshot
+                    .par_iter()
+                    .map(|seg| seg.query_segment(&params))
+                    .collect::<Result<Vec<SegmentQueryOutput>, SutraError>>()
+            },
+            || {
+                self.memtable_query_output(
+                    vector,
+                    text,
+                    sparse_vector,
+                    colbert_tokens,
+                    namespace,
+                    filter,
+                    top_k,
+                    hybrid,
+                    use_ann,
+                    rerank_k,
+                    eff_idf,
+                    eff_avg_dl,
+                    false,
+                )
+            },
+        );
+
+        let mut all_outputs = sealed_results?;
+        all_outputs.push(mem_res?);
+
+        let has_vector = vector.is_some();
+        let has_text = text.map(|t| !t.trim().is_empty()).unwrap_or(false);
+        let has_sparse = sparse_vector.map(|sv| !sv.is_empty()).unwrap_or(false);
+        let has_colbert = colbert_tokens.map(|ct| !ct.is_empty()).unwrap_or(false);
+        let num_modalities =
+            (has_vector as usize) + (has_text as usize) + (has_sparse as usize) + (has_colbert as usize);
+
+        if !hybrid || num_modalities < 2 {
+            let mut merged = Vec::new();
+            let mut seen_ids = HashSet::new();
+            for out in all_outputs {
+                for r in out.direct_hits {
+                    if seen_ids.insert(r.id.clone()) {
+                        merged.push(r);
+                    }
+                }
+            }
+            merged.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            merged.truncate(top_k);
+            return Ok(merged);
+        }
+
+        Ok(merge_segment_query_outputs(
+            all_outputs,
+            top_k,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+        ))
+    }
+
+    pub fn query_colbert(
+        &self,
+        query_tokens: &[Vec<f32>],
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        for tok in query_tokens {
+            if tok.len() != self.dimension {
+                return Err(SutraError::DimensionMismatch {
+                    expected: self.dimension,
+                    got: tok.len(),
+                });
+            }
+            if tok.iter().any(|x| !x.is_finite()) {
+                return Err(SutraError::InvalidQuery(
+                    "Query ColBERT token contains non-finite value (NaN or Inf)".into(),
+                ));
+            }
+        }
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+
+        let eval_memtable = || -> Result<Vec<NativeSearchResult>, SutraError> {
+            let n = self.documents.len();
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let mut mask = vec![true; n];
+            let mut index_exact = true;
+            if let Some((bitmap, is_exact)) = self.metadata_index.evaluate_filter_checked(filter) {
+                index_exact = is_exact;
+                for (i, m) in mask.iter_mut().enumerate() {
+                    *m = bitmap.contains(i as u32);
+                }
+            }
+            if !index_exact || filter.is_some_and(crate::filter::has_complex_operators) {
+                for (i, m) in mask.iter_mut().enumerate() {
+                    if *m {
+                        *m = self
+                            .documents
+                            .get(i)
+                            .map(|doc| FilterEngine::evaluate(Some(&doc.metadata), filter))
+                            .unwrap_or(false);
+                    }
+                }
+            }
+            for (i, &t) in self.tombstones.iter().enumerate() {
+                if t && i < mask.len() {
+                    mask[i] = false;
+                }
+            }
+            if let Some(ns) = namespace {
+                for (i, m) in mask.iter_mut().enumerate() {
+                    if *m && self.documents.namespace_at(i) != Some(ns) {
+                        *m = false;
+                    }
+                }
+            }
+            let hits = self
+                .colbert_index
+                .try_query_maxsim(query_tokens, Some(&mask), top_k)?;
+            hits.into_iter()
+                .map(|(idx, score)| {
+                    self.build_search_result(idx as usize, score, None, None, None, Some(score))
+                })
+                .collect()
+        };
+
+        if !self.has_sealed_segments() {
+            return eval_memtable();
+        }
+
+        let sealed_snapshot: Vec<Arc<SealedSegment>> = self
+            .sealed
+            .read()
+            .map_err(|_| SutraError::InvalidQuery("Sealed segments lock poisoned".into()))?
+            .clone();
+
+        let (sealed_res, mem_res) = rayon::join(
+            || {
+                sealed_snapshot
+                    .par_iter()
+                    .map(|seg| -> Result<Vec<NativeSearchResult>, SutraError> {
+                        let n = seg.doc_count;
+                        if n == 0 {
+                            return Ok(Vec::new());
+                        }
+                        let tomb = seg
+                            .tombstones
+                            .read()
+                            .map_err(|_| SutraError::InvalidQuery("Segment tombstone lock poisoned".into()))?
+                            .clone();
+                        let mut mask = vec![true; n];
+                        let mut index_exact = true;
+                        if let Some((bitmap, is_exact)) =
+                            seg.metadata_index.evaluate_filter_checked(filter)
+                        {
+                            index_exact = is_exact;
+                            for (i, m) in mask.iter_mut().enumerate() {
+                                *m = bitmap.contains(i as u32);
+                            }
+                        }
+                        if !index_exact || filter.is_some_and(crate::filter::has_complex_operators) {
+                            for (i, m) in mask.iter_mut().enumerate() {
+                                if *m && !tomb.contains(i as u32) {
+                                    *m = seg
+                                        .get_document_raw(i)?
+                                        .map(|d| FilterEngine::evaluate(Some(&d.metadata), filter))
+                                        .unwrap_or(false);
+                                } else {
+                                    *m = false;
+                                }
+                            }
+                        } else {
+                            for id_u32 in tomb.iter() {
+                                if (id_u32 as usize) < n {
+                                    mask[id_u32 as usize] = false;
+                                }
+                            }
+                        }
+                        if let Some(ns) = namespace {
+                            for (i, m) in mask.iter_mut().enumerate() {
+                                if *m && seg.namespaces.get(&i).map(|s| s.as_str()) != Some(ns) {
+                                    *m = false;
+                                }
+                            }
+                        }
+                        let hits =
+                            seg.colbert_index
+                                .try_query_maxsim(query_tokens, Some(&mask), top_k)?;
+                        hits.into_iter()
+                            .map(|(idx, sc)| {
+                                seg.build_search_result(idx as usize, sc, None, None, None, Some(sc))
+                            })
+                            .collect()
+                    })
+                    .collect::<Result<Vec<Vec<NativeSearchResult>>, SutraError>>()
+            },
+            eval_memtable,
+        );
+
+        let mut merged = mem_res?;
+        let mut seen: HashSet<String> = merged.iter().map(|r| r.id.clone()).collect();
+        for batch in sealed_res? {
+            for r in batch {
+                if seen.insert(r.id.clone()) {
+                    merged.push(r);
+                }
+            }
+        }
+        merged.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        merged.truncate(top_k);
+        Ok(merged)
+    }
+
+    /// Flushes active non-tombstoned memtable documents into a new immutable `SealedSegment`,
+    /// atomically persists `MANIFEST.json`, and truncates WAL entries <= `flushed_lsn`.
+    pub fn flush_memtable_to_segment(&mut self) -> Result<Option<SegmentMeta>, SutraError> {
+        let Some(ref sp) = self.storage_path.clone() else {
+            return Err(SutraError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "In-memory collection cannot flush memtable to disk segments",
+            )));
+        };
+
+        self.ensure_vectors_accessible()?;
+        let mem_active = self.memtable_active_count();
+        if mem_active == 0 {
+            self.sync_manifest_disk()?;
+            return Ok(None);
+        }
+
+        let lsm_dir = lsm_dir_for_storage(sp);
+        let segs_dir = segments_dir_for(&lsm_dir);
+        let mut manifest = self
+            .lsm_manifest
+            .take()
+            .unwrap_or_else(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
+        manifest.dimension = self.dimension;
+        manifest.metric = self.metric.as_str().to_string();
+
+        let seg_id = manifest.next_segment_id;
+        manifest.next_segment_id = seg_id.saturating_add(1);
+
+        let mut docs = Vec::with_capacity(mem_active);
+        let mut flat = Vec::with_capacity(mem_active * self.dimension);
+        for i in 0..self.documents.len() {
+            if i < self.tombstones.len() && self.tombstones[i] {
+                continue;
+            }
+            if let Some(doc) = self.documents.get(i) {
+                let v = self.get_vector(i).ok_or_else(|| {
+                    SutraError::InvalidHeader(format!("Missing vector during memtable flush at {}", i))
+                })?;
+                flat.extend_from_slice(v.as_ref());
+                docs.push(doc.into_owned());
+            }
+        }
+
+        let hnsw_cfg = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.config.clone())
+            .or_else(|| self.last_hnsw_config.clone());
+        let hnsw_quant = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
+        self.last_hnsw_quantization = hnsw_quant;
+        let ivf_cfg = self.ivf.as_ref().map(|iv| iv.config.clone());
+        let pq_m = self.pq_codebook.as_ref().map(|cb| cb.m);
+
+        let min_lsn = if self.memtable_min_lsn > 0 {
+            self.memtable_min_lsn
+        } else {
+            self.current_lsn
+        };
+        let max_lsn = self.current_lsn;
+
+        let cfg = SegmentBuildConfig {
+            segment_id: seg_id,
+            min_lsn,
+            max_lsn,
+            dimension: self.dimension,
+            metric: self.metric,
+            analyzer: self.bm25.analyzer.clone(),
+            hnsw_config: hnsw_cfg.clone(),
+            hnsw_quantization: hnsw_quant,
+            ivf_config: ivf_cfg,
+            enable_bq: self.use_bq,
+            enable_sq8: self.use_sq8,
+            enable_pq: self.use_pq,
+            pq_m,
+        };
+
+        let (seg, seg_meta) = SealedSegment::write_segment(&segs_dir, docs, flat, cfg)?;
+        manifest.flushed_lsn = manifest.flushed_lsn.max(max_lsn);
+        manifest.segments.push(seg_meta.clone());
+        manifest.save_atomic(manifest_path_for(&lsm_dir))?;
+
+        {
+            let mut guard = self.sealed.write().map_err(|_| {
+                SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+            })?;
+            guard.push(Arc::clone(&seg));
+        }
+
+        self.doc_locator
+            .retain(|_, loc| !matches!(loc, DocLocation::Memtable(_)));
+        for (local_idx, id) in seg.ids.iter().enumerate() {
+            self.doc_locator.insert(
+                id.clone(),
+                DocLocation::Sealed {
+                    segment_id: seg_id,
+                    local_idx,
+                },
+            );
+        }
+
+        let saved_analyzer = self.bm25.analyzer.clone();
+        let saved_k1 = self.bm25.k1;
+        let saved_b = self.bm25.b;
+        self.documents.clear();
+        self.vectors = VectorArena::new(self.dimension);
+        self.mmap_storage = None;
+        self.vectors_evicted = false;
+        self.sq8_vectors = SQ8Arena::new(self.dimension);
+        self.bq_vectors = BQArena::new(self.dimension);
+        self.bq_centroid = None;
+        self.pq_vectors = PQArena::new(0);
+        self.id_to_index.clear();
+        self.tombstones.clear();
+        self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer);
+        self.metadata_index.clear();
+        self.sparse_index = crate::sparse::SparseIndex::new();
+        self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
+        self.hnsw = hnsw_cfg.map(|c| HNSWIndex::new_with_quantization(c, hnsw_quant));
+        self.ivf = None;
+        self.dirty_index = false;
+        self.memtable_min_lsn = self.current_lsn.saturating_add(1);
+        self.lsm_manifest = Some(manifest);
+
+        if let Some(ref mut wal) = self.wal {
+            wal.truncate_through_lsn(max_lsn)?;
+        }
+
+        Ok(Some(seg_meta))
+    }
+
+    /// Auto-imports a legacy single-file `.sutra` + `.sutra.idx` snapshot directly into Segment 0 (`seg_000000`).
+    pub fn migrate_legacy_snapshot_to_segment(&mut self) -> Result<Option<SegmentMeta>, SutraError> {
+        let Some(ref sp) = self.storage_path.clone() else {
+            return Ok(None);
+        };
+        if !sp.is_file() {
+            return Ok(None);
+        }
+        let lsm_dir = lsm_dir_for_storage(sp);
+        let manifest_path = manifest_path_for(&lsm_dir);
+        if manifest_path.is_file() {
+            return Ok(None);
+        }
+        let segs_dir = segments_dir_for(&lsm_dir);
+        let seg_id = 0u64;
+        let (seg, seg_meta) = SealedSegment::import_legacy_snapshot(
+            &segs_dir,
+            seg_id,
+            sp,
+            &self.bm25.analyzer,
+            0,
+            0,
+        )?;
+
+        let mut manifest = CollectionManifest::new(seg.dimension, seg.metric.as_str());
+        manifest.next_segment_id = 1;
+        manifest.flushed_lsn = self.current_lsn;
+        manifest.segments.push(seg_meta.clone());
+        manifest.save_atomic(&manifest_path)?;
+
+        {
+            let mut guard = self.sealed.write().map_err(|_| {
+                SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+            })?;
+            guard.insert(0, Arc::clone(&seg));
+        }
+
+        self.doc_locator
+            .retain(|_, loc| !matches!(loc, DocLocation::Memtable(_)));
+        for (local_idx, id) in seg.ids.iter().enumerate() {
+            self.doc_locator.insert(
+                id.clone(),
+                DocLocation::Sealed {
+                    segment_id: seg_id,
+                    local_idx,
+                },
+            );
+        }
+
+        let saved_analyzer = self.bm25.analyzer.clone();
+        let saved_k1 = self.bm25.k1;
+        let saved_b = self.bm25.b;
+        self.last_hnsw_config = seg.hnsw.as_ref().map(|h| h.config.clone()).or(self.last_hnsw_config.take());
+        self.last_hnsw_quantization = seg
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
+        self.documents.clear();
+        self.vectors = VectorArena::new(self.dimension);
+        self.mmap_storage = None;
+        self.vectors_evicted = false;
+        self.sq8_vectors = SQ8Arena::new(self.dimension);
+        self.bq_vectors = BQArena::new(self.dimension);
+        self.bq_centroid = None;
+        self.pq_vectors = PQArena::new(0);
+        self.id_to_index.clear();
+        self.tombstones.clear();
+        self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer);
+        self.metadata_index.clear();
+        self.sparse_index = crate::sparse::SparseIndex::new();
+        self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
+        self.hnsw = self
+            .last_hnsw_config
+            .clone()
+            .map(|c| HNSWIndex::new_with_quantization(c, self.last_hnsw_quantization));
+        self.ivf = None;
+        self.dirty_index = false;
+        self.lsm_manifest = Some(manifest);
+
+        Ok(Some(seg_meta))
+    }
+
+    /// Builds a lock-free compaction plan if any segment exceeds `tombstone_threshold` (default `0.20`)
+    /// or >= 4 small sealed segments can be merged together.
+    pub fn prepare_segment_compaction(&mut self, tombstone_threshold: Option<f64>) -> Option<CompactionPlan> {
+        let sp = self.storage_path.as_ref()?;
+        let threshold = tombstone_threshold.unwrap_or(0.20).clamp(0.0, 1.0);
+        let guard = self.sealed.read().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+
+        let mut selected: Vec<Arc<SealedSegment>> = Vec::new();
+        for seg in guard.iter() {
+            let ratio = if seg.doc_count == 0 {
+                1.0
+            } else {
+                (seg.tombstone_count() as f64) / (seg.doc_count as f64)
+            };
+            if ratio >= threshold && (seg.tombstone_count() > 0 || seg.doc_count == 0) {
+                selected.push(Arc::clone(seg));
+            }
+        }
+        if selected.is_empty() && guard.len() >= 4 {
+            let small: Vec<Arc<SealedSegment>> = guard
+                .iter()
+                .filter(|s| s.active_count() <= 2500)
+                .take(8)
+                .cloned()
+                .collect();
+            if small.len() >= 2 {
+                selected = small;
+            }
+        }
+        drop(guard);
+
+        if selected.is_empty() {
+            return None;
+        }
+
+        let manifest = self
+            .lsm_manifest
+            .get_or_insert_with(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
+        let new_segment_id = manifest.next_segment_id;
+        manifest.next_segment_id = new_segment_id.saturating_add(1);
+
+        let source_metas: Vec<SegmentMeta> = selected.iter().map(|s| s.meta()).collect();
+        let hnsw_config = selected
+            .iter()
+            .find_map(|s| s.hnsw.as_ref().map(|h| h.config.clone()))
+            .or_else(|| self.last_hnsw_config.clone())
+            .or_else(|| self.hnsw.as_ref().map(|h| h.config.clone()));
+        let hnsw_quantization = selected
+            .iter()
+            .find_map(|s| s.hnsw.as_ref().map(|h| h.quantization))
+            .unwrap_or(self.last_hnsw_quantization);
+        let ivf_config = selected.iter().find_map(|s| s.ivf.as_ref().map(|i| i.config.clone()));
+        let enable_bq = self.use_bq || selected.iter().any(|s| s.use_bq);
+        let enable_sq8 = self.use_sq8 || selected.iter().any(|s| s.use_sq8);
+        let enable_pq = self.use_pq || selected.iter().any(|s| s.use_pq);
+        let pq_m = self
+            .pq_codebook
+            .as_ref()
+            .map(|c| c.m)
+            .or_else(|| selected.iter().find_map(|s| s.pq_codebook.as_ref().map(|c| c.m)));
+
+        Some(CompactionPlan {
+            lsm_dir: lsm_dir_for_storage(sp),
+            dimension: self.dimension,
+            metric: self.metric,
+            analyzer: self.bm25.analyzer.clone(),
+            new_segment_id,
+            source_segments: selected,
+            source_metas,
+            hnsw_config,
+            hnsw_quantization,
+            ivf_config,
+            enable_bq,
+            enable_sq8,
+            enable_pq,
+            pq_m,
+        })
+    }
+
+    /// Executes heavy segment merge + index rebuild WITHOUT holding any lock on `NativeCollection`.
+    pub fn execute_segment_compaction(
+        plan: CompactionPlan,
+    ) -> Result<CompactionOutput, SutraError> {
+        let mut live_docs: Vec<NativeDocument> = Vec::new();
+        let mut live_flat: Vec<f32> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut min_lsn = u64::MAX;
+        let mut max_lsn = 0u64;
+
+        for (seg, meta) in plan.source_segments.iter().zip(plan.source_metas.iter()).rev() {
+            min_lsn = min_lsn.min(meta.min_lsn);
+            max_lsn = max_lsn.max(meta.max_lsn);
+            let (docs, flat) = seg.collect_live_entries()?;
+            for (idx, doc) in docs.into_iter().enumerate() {
+                if seen_ids.insert(doc.id.clone()) {
+                    let start = idx * plan.dimension;
+                    let end = start + plan.dimension;
+                    live_flat.extend_from_slice(&flat[start..end]);
+                    live_docs.push(doc);
+                }
+            }
+        }
+        if min_lsn == u64::MAX {
+            min_lsn = 0;
+        }
+        let replaced_ids: Vec<u64> = plan.source_metas.iter().map(|m| m.segment_id).collect();
+        if live_docs.is_empty() {
+            return Ok(CompactionOutput {
+                built: None,
+                replaced_ids,
+                lsm_dir: plan.lsm_dir,
+            });
+        }
+
+        let segs_dir = segments_dir_for(&plan.lsm_dir);
+        let cfg = SegmentBuildConfig {
+            segment_id: plan.new_segment_id,
+            min_lsn,
+            max_lsn,
+            dimension: plan.dimension,
+            metric: plan.metric,
+            analyzer: plan.analyzer,
+            hnsw_config: plan.hnsw_config,
+            hnsw_quantization: plan.hnsw_quantization,
+            ivf_config: plan.ivf_config,
+            enable_bq: plan.enable_bq,
+            enable_sq8: plan.enable_sq8,
+            enable_pq: plan.enable_pq,
+            pq_m: plan.pq_m,
+        };
+        let built = SealedSegment::write_segment(&segs_dir, live_docs, live_flat, cfg)?;
+        Ok(CompactionOutput {
+            built: Some(built),
+            replaced_ids,
+            lsm_dir: plan.lsm_dir,
+        })
+    }
+
+    /// Atomically swaps newly merged segment into `MANIFEST.json` + `sealed`, preserving concurrent
+    /// memtable writes/deletes and deleting superseded segment directories afterwards.
+    pub fn commit_segment_compaction(
+        &mut self,
+        built: Option<(Arc<SealedSegment>, SegmentMeta)>,
+        replaced_ids: &[u64],
+    ) -> Result<usize, SutraError> {
+        let Some(ref sp) = self.storage_path.clone() else {
+            return Ok(0);
+        };
+        let replaced_set: HashSet<u64> = replaced_ids.iter().copied().collect();
+        let mut old_dirs: Vec<PathBuf> = Vec::new();
+        {
+            let mut guard = self.sealed.write().map_err(|_| {
+                SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+            })?;
+            guard.retain(|seg| {
+                if replaced_set.contains(&seg.segment_id) {
+                    old_dirs.push(seg.dir.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some((ref new_seg, _)) = built {
+                guard.push(Arc::clone(new_seg));
+                guard.sort_by_key(|s| s.segment_id);
+            }
+        }
+
+        if let Some((ref new_seg, _)) = built {
+            let new_seg_id = new_seg.segment_id;
+            for (local_idx, id) in new_seg.ids.iter().enumerate() {
+                match self.doc_locator.get(id).copied() {
+                    Some(DocLocation::Sealed { segment_id, .. }) if replaced_set.contains(&segment_id) => {
+                        self.doc_locator.insert(
+                            id.clone(),
+                            DocLocation::Sealed {
+                                segment_id: new_seg_id,
+                                local_idx,
+                            },
+                        );
+                    }
+                    _ => {
+                        let _ = new_seg.mark_tombstone(local_idx);
+                    }
+                }
+            }
+        } else {
+            self.doc_locator.retain(|_, loc| {
+                !matches!(loc, DocLocation::Sealed { segment_id, .. } if replaced_set.contains(segment_id))
+            });
+        }
+
+        let mut final_meta_opt = built.map(|(seg, _)| seg.meta());
+        if let Some(ref mut meta) = final_meta_opt {
+            if let Ok(guard) = self.sealed.read() {
+                if let Some(s) = guard.iter().find(|x| x.segment_id == meta.segment_id) {
+                    meta.tombstone_count = s.tombstone_count();
+                }
+            }
+        }
+
+        let lsm_dir = lsm_dir_for_storage(sp);
+        let manifest = self
+            .lsm_manifest
+            .get_or_insert_with(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
+        manifest.segments.retain(|m| !replaced_set.contains(&m.segment_id));
+        if let Some(meta) = final_meta_opt {
+            manifest.segments.push(meta);
+            manifest.segments.sort_by_key(|m| m.segment_id);
+        }
+        manifest.save_atomic(manifest_path_for(&lsm_dir))?;
+
+        for dir in old_dirs {
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        Ok(replaced_ids.len())
+    }
+
+    /// Synchronously compacts eligible sealed segments using the non-blocking prepare/execute/commit protocol.
+    pub fn compact_segments(&mut self, tombstone_threshold: Option<f64>) -> Result<usize, SutraError> {
+        let Some(plan) = self.prepare_segment_compaction(tombstone_threshold) else {
+            return Ok(0);
+        };
+        let output = Self::execute_segment_compaction(plan)?;
+        self.commit_segment_compaction(output.built, &output.replaced_ids)
+    }
+
+    /// Spawns background segment compaction without holding collection locks during heavy merge + HNSW build.
+    pub fn spawn_background_compaction(
+        collection: Arc<RwLock<NativeCollection>>,
+        tombstone_threshold: Option<f64>,
+    ) -> std::thread::JoinHandle<Result<usize, SutraError>> {
+        std::thread::spawn(move || {
+            let plan = {
+                let mut guard = collection
+                    .write()
+                    .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
+                guard.prepare_segment_compaction(tombstone_threshold)
+            };
+            let Some(plan) = plan else {
+                return Ok(0);
+            };
+            let output = Self::execute_segment_compaction(plan)?;
+            let mut guard = collection
+                .write()
+                .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
+            guard.commit_segment_compaction(output.built, &output.replaced_ids)
+        })
     }
 
     pub fn save<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<u64, SutraError> {
@@ -2065,6 +4042,15 @@ impl NativeCollection {
                 None => return Err(SutraError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "No storage path"))),
             },
         };
+
+        if self.lsm_manifest.is_some() || self.has_sealed_segments() {
+            self.storage_path = Some(p.clone());
+            self.flush_memtable_to_segment()?;
+            let _ = self.compact_segments(None)?;
+            let lsm_dir = lsm_dir_for_storage(&p);
+            let mpath = manifest_path_for(&lsm_dir);
+            return Ok(std::fs::metadata(&mpath).map(|m| m.len()).unwrap_or(0));
+        }
 
         // Compact tombstones before saving
         self.compact()?;
@@ -2248,6 +4234,9 @@ impl NativeCollection {
             parent_crc32,
             &persisted,
         )?;
+        if !self.use_sq8 && self.last_hnsw_quantization != HnswQuantization::Fp32 {
+            self.maybe_evict_fp32_arena();
+        }
 
         Ok(written)
     }
@@ -2261,6 +4250,109 @@ impl NativeCollection {
                 None => return Err(SutraError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "No storage path"))),
             },
         };
+
+        let lsm_dir = lsm_dir_for_storage(&p);
+        let manifest_path = manifest_path_for(&lsm_dir);
+        if manifest_path.is_file() {
+            let manifest = CollectionManifest::load(&manifest_path)?
+                .ok_or_else(|| SutraError::InvalidHeader("Missing LSM manifest".into()))?;
+            if manifest.dimension > 0 {
+                self.dimension = manifest.dimension;
+            }
+            if !manifest.metric.is_empty() {
+                if let Ok(m) = Metric::from_str(&manifest.metric) {
+                    self.metric = m;
+                }
+            }
+            let saved_analyzer = self.bm25.analyzer.clone();
+            let saved_k1 = self.bm25.k1;
+            let saved_b = self.bm25.b;
+
+            self.documents.clear();
+            self.vectors = VectorArena::new(self.dimension);
+            self.mmap_storage = None;
+            self.vectors_evicted = false;
+            self.id_to_index.clear();
+            self.doc_locator.clear();
+            self.tombstones.clear();
+            self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer.clone());
+            self.metadata_index.clear();
+            self.sparse_index = crate::sparse::SparseIndex::new();
+            self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
+            self.sq8_vectors = SQ8Arena::new(self.dimension);
+            self.bq_vectors = BQArena::new(self.dimension);
+            self.bq_centroid = None;
+            self.pq_vectors = PQArena::new(0);
+            self.pq_codebook = None;
+            self.use_sq8 = false;
+            self.use_bq = false;
+            self.use_pq = false;
+            self.hnsw = None;
+            self.ivf = None;
+            self.dirty_index = false;
+
+            let segs_root = segments_dir_for(&lsm_dir);
+            let mut loaded_segs = Vec::with_capacity(manifest.segments.len());
+            for seg_meta in &manifest.segments {
+                let seg_dir = segs_root.join(&seg_meta.dir_name);
+                let seg = SealedSegment::open(&seg_dir, Some(seg_meta.clone()), &saved_analyzer)?;
+                self.dimension = seg.dimension;
+                self.metric = seg.metric;
+                for (local_idx, id) in seg.ids.iter().enumerate() {
+                    if !seg.is_tombstoned(local_idx) {
+                        if let Some(DocLocation::Sealed {
+                            segment_id: prev_sid,
+                            local_idx: prev_idx,
+                        }) = self.doc_locator.insert(
+                            id.clone(),
+                            DocLocation::Sealed {
+                                segment_id: seg.segment_id,
+                                local_idx,
+                            },
+                        ) {
+                            if let Some(prev_seg) = loaded_segs
+                                .iter()
+                                .find(|s: &&Arc<SealedSegment>| s.segment_id == prev_sid)
+                            {
+                                let _ = prev_seg.mark_tombstone(prev_idx);
+                            }
+                        }
+                    }
+                }
+                if let Some(ref h) = seg.hnsw {
+                    self.last_hnsw_config = Some(h.config.clone());
+                    self.last_hnsw_quantization = h.quantization;
+                }
+                if seg.use_bq {
+                    self.use_bq = true;
+                }
+                if seg.use_sq8 {
+                    self.use_sq8 = true;
+                }
+                if seg.use_pq {
+                    self.use_pq = true;
+                }
+                loaded_segs.push(seg);
+            }
+
+            {
+                let mut guard = self.sealed.write().map_err(|_| {
+                    SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+                })?;
+                *guard = loaded_segs;
+            }
+            if let Some(ref cfg) = self.last_hnsw_config {
+                self.hnsw = Some(HNSWIndex::new_with_quantization(
+                    cfg.clone(),
+                    self.last_hnsw_quantization,
+                ));
+            }
+            self.current_lsn = manifest.flushed_lsn;
+            self.memtable_min_lsn = manifest.flushed_lsn.saturating_add(1);
+            self.lsm_manifest = Some(manifest);
+            self.replay_wal_if_present()?;
+            return Ok(self.count());
+        }
 
         let storage = Arc::new(MmapVectorStorage::open_lazy(&p)?);
         let header = storage.header().clone();
@@ -2312,6 +4404,12 @@ impl NativeCollection {
             }
         }
 
+        let hnsw_quant_on_disk = restored_idx
+            .as_ref()
+            .and_then(|s| s.hnsw.as_ref())
+            .map(|h| h.quantization)
+            .unwrap_or(HnswQuantization::Fp32);
+
         let is_v4_sq8 = header.magic == *HEADER_MAGIC_V4 && header.quant_mode == 1;
         if is_v4_sq8 {
             self.sq8_vectors.reserve(doc_count);
@@ -2357,7 +4455,9 @@ impl NativeCollection {
             }
 
             if header.quant_mode == 0 {
-                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                if hnsw_quant_on_disk == HnswQuantization::Fp32 {
+                    self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                }
             } else if is_v4_sq8 {
                 self.vectors.data.reserve(doc_count * self.dimension);
                 for i in 0..doc_count {
@@ -2429,7 +4529,9 @@ impl NativeCollection {
             }
 
             if header.quant_mode == 0 {
-                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                if hnsw_quant_on_disk == HnswQuantization::Fp32 {
+                    self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
+                }
             } else {
                 self.vectors.data.reserve(doc_count * self.dimension);
             }
@@ -2500,14 +4602,54 @@ impl NativeCollection {
             self.dirty_index = sidecar.dirty_index;
         }
 
-        let _wal_applied = self.replay_wal_if_present()?;
+        self.doc_locator.clear();
+        for (id, &idx) in &self.id_to_index {
+            self.doc_locator.insert(id.clone(), DocLocation::Memtable(idx));
+        }
+
+        let wal_applied = self.replay_wal_if_present()?;
         if header.quant_mode == 0 {
-            self.mmap_storage = Some(storage);
+            self.mmap_storage = Some(Arc::clone(&storage));
+        }
+        self.last_hnsw_quantization = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(HnswQuantization::Fp32);
+        if self.last_hnsw_quantization == HnswQuantization::Sq8
+            && self.sq8_vectors.len() != self.documents.len()
+            && header.quant_mode == 0
+        {
+            let mut arena = SQ8Arena::new(self.dimension);
+            arena.reserve(self.documents.len());
+            for i in 0..doc_count {
+                arena.push_vec(storage.try_get_vector_f32(i)?);
+            }
+            if wal_applied > 0 {
+                for i in doc_count..self.documents.len() {
+                    if let Some(v) = self.get_vector(i) {
+                        arena.push_vec(v.as_ref());
+                    }
+                }
+            }
+            self.sq8_vectors = arena;
+        }
+        if wal_applied == 0 && self.last_hnsw_quantization != HnswQuantization::Fp32 {
+            if header.quant_mode == 0 {
+                self.maybe_evict_fp32_arena();
+            } else {
+                self.vectors.clear();
+                self.vectors.shrink_to_fit();
+                self.vectors_evicted = true;
+            }
         }
         Ok(self.count())
     }
 
     pub fn compact(&mut self) -> Result<(), SutraError> {
+        if self.has_sealed_segments() {
+            self.compact_segments(Some(0.0))?;
+        }
         let has_tombstones = self.tombstones.iter().any(|&t| t);
         if !has_tombstones {
             if let Some(ref mut hnsw) = self.hnsw {
@@ -2521,6 +4663,11 @@ impl NativeCollection {
         self.mmap_storage = None;
 
         let prev_hnsw_cfg = self.hnsw.as_ref().map(|h| h.config.clone());
+        let prev_hnsw_quant = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
         let prev_ivf_cfg = self.ivf.as_ref().map(|ivf| ivf.config.clone());
 
         let old_docs = self.documents.drain_all()?;
@@ -2561,7 +4708,11 @@ impl NativeCollection {
 
         self.documents = DocumentStore::Heap(new_docs);
         self.vectors = new_vecs;
-        self.id_to_index = new_id_map;
+        self.id_to_index = new_id_map.clone();
+        self.doc_locator.retain(|_, loc| !matches!(loc, DocLocation::Memtable(_)));
+        for (id, idx) in new_id_map {
+            self.doc_locator.insert(id, DocLocation::Memtable(idx));
+        }
         self.tombstones = vec![false; self.documents.len()];
         self.bm25 = new_bm25;
         self.metadata_index = new_meta_idx;
@@ -2588,7 +4739,7 @@ impl NativeCollection {
         self.ivf = None;
         self.dirty_index = false;
         if let Some(hnsw_cfg) = prev_hnsw_cfg {
-            self.build_hnsw(Some(hnsw_cfg))?;
+            self.build_hnsw_with_quantization(Some(hnsw_cfg), prev_hnsw_quant)?;
         }
         if let Some(ivf_cfg) = prev_ivf_cfg {
             if !self.vectors.is_empty() {
@@ -2599,25 +4750,97 @@ impl NativeCollection {
     }
 
     pub fn stats(&self) -> Value {
-        let active_count = self.count();
-        let vector_bytes = self.vectors.heap_bytes();
-        let vector_mmap_bytes = self.vectors.mmap_count() * self.dimension * 4;
-        let sq8_bytes = if self.use_sq8 { self.sq8_vectors.data.len() } else { 0 };
-        let bq_bytes = if self.use_bq { self.bq_vectors.bits.len() * 8 } else { 0 };
+        let mem_active = self.memtable_active_count();
+        let (
+            sealed_count,
+            sealed_total_docs,
+            sealed_active_docs,
+            sealed_vec_bytes,
+            sealed_mmap_bytes,
+            sealed_quant_bytes,
+            sealed_all_evicted,
+        ) = if let Ok(guard) = self.sealed.read() {
+            let mut tot_docs = 0usize;
+            let mut act_docs = 0usize;
+            let mut vec_b = 0usize;
+            let mut mmap_b = 0usize;
+            let mut quant_b = 0usize;
+            let mut all_evicted = !guard.is_empty();
+            for seg in guard.iter() {
+                tot_docs += seg.doc_count;
+                act_docs += seg.active_count();
+                vec_b += seg.vectors.heap_bytes();
+                if seg.mmap.header().quant_mode == 0 {
+                    mmap_b += seg.doc_count * seg.dimension * 4;
+                }
+                if !seg.sq8_vectors.is_empty() {
+                    quant_b += seg.sq8_vectors.data.len() + seg.sq8_vectors.params.len() * 8;
+                }
+                if !seg.bq_vectors.is_empty() {
+                    quant_b += seg.bq_vectors.bits.len() * 8;
+                }
+                if seg.use_pq {
+                    quant_b += seg.pq_vectors.codes.len();
+                }
+                if !seg.vectors_evicted {
+                    all_evicted = false;
+                }
+            }
+            (
+                guard.len(),
+                tot_docs,
+                act_docs,
+                vec_b,
+                mmap_b,
+                quant_b,
+                all_evicted,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, false)
+        };
+
+        let active_count = mem_active + sealed_active_docs;
+        let total_records = self.documents.len() + sealed_total_docs;
+        let vector_bytes = self.vectors.heap_bytes() + sealed_vec_bytes;
+        let mem_mmap_bytes = self
+            .mmap_storage
+            .as_ref()
+            .filter(|m| m.header().quant_mode == 0)
+            .map(|m| m.doc_count() * self.dimension * 4)
+            .unwrap_or_else(|| self.vectors.mmap_count() * self.dimension * 4);
+        let vector_mmap_bytes = mem_mmap_bytes + sealed_mmap_bytes;
+        let sq8_bytes = if self.use_sq8 || !self.sq8_vectors.is_empty() {
+            self.sq8_vectors.data.len() + self.sq8_vectors.params.len() * 8
+        } else {
+            0
+        };
+        let bq_bytes = if self.use_bq || !self.bq_vectors.is_empty() {
+            self.bq_vectors.bits.len() * 8
+        } else {
+            0
+        };
         let pq_bytes = if self.use_pq { self.pq_vectors.codes.len() } else { 0 };
-        let total_vec_bytes = vector_bytes + sq8_bytes + bq_bytes + pq_bytes;
+        let total_vec_bytes = vector_bytes + sq8_bytes + bq_bytes + pq_bytes + sealed_quant_bytes;
+        let any_evicted = self.vectors_evicted || sealed_all_evicted;
 
         let mut stats = serde_json::json!({
             "name": self.name,
             "count": active_count,
-            "total_records": self.documents.len(),
-            "tombstones": self.documents.len() - active_count,
+            "total_records": total_records,
+            "tombstones": total_records.saturating_sub(active_count),
+            "segments": sealed_count,
+            "sealed_documents": sealed_active_docs,
+            "memtable_documents": mem_active,
+            "memtable_max_docs": self.memtable_max_docs,
+            "flushed_lsn": self.lsm_manifest.as_ref().map(|m| m.flushed_lsn).unwrap_or(0),
+            "current_lsn": self.current_lsn,
             "dimension": self.dimension,
             "metric": self.metric.as_str(),
             "enable_wal": self.wal.is_some(),
             "vector_memory_bytes": total_vec_bytes,
             "vector_memory_mb": ((total_vec_bytes) as f64) / (1024.0 * 1024.0),
             "vector_mmap_bytes": vector_mmap_bytes,
+            "vectors_evicted": any_evicted,
             "lazy_documents": self.documents.is_lazy(),
             "quantized_sq8": self.use_sq8,
             "quantized_bq": self.use_bq,
@@ -2659,6 +4882,7 @@ impl NativeCollection {
                         "m": hnsw.config.m,
                         "ef_construction": hnsw.config.ef_construction,
                         "ef_search": hnsw.config.ef_search,
+                        "quantization": hnsw.quantization.as_str(),
                         "dirty": self.dirty_index,
                         "memory_bytes": hnsw_bytes,
                         "memory_mb": (hnsw_bytes as f64) / (1024.0 * 1024.0),
@@ -2668,4 +4892,193 @@ impl NativeCollection {
         }
         stats
     }
+}
+
+impl Drop for NativeCollection {
+    fn drop(&mut self) {
+        if let Some(ref mut wal) = self.wal {
+            let _ = wal.flush();
+        }
+    }
+}
+
+/// Fuses per-modality top-K lists (`dense`, `bm25`, `sparse`, `colbert`) across multiple shards
+/// or LSM segments in a single global pass using Reciprocal Rank Fusion (or linear score fusion).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_segment_query_outputs(
+    all_outputs: Vec<SegmentQueryOutput>,
+    top_k: usize,
+    alpha: Option<f32>,
+    rrf_constant: usize,
+    dense_weight: f32,
+    bm25_weight: f32,
+    sparse_weight: f32,
+    colbert_weight: f32,
+) -> Vec<NativeSearchResult> {
+    if top_k == 0 {
+        return Vec::new();
+    }
+    struct MergedCand {
+        doc: NativeSearchResult,
+        dense: Option<f32>,
+        bm25: Option<f32>,
+        sparse: Option<f32>,
+        colbert: Option<f32>,
+    }
+    let mut by_id: HashMap<String, MergedCand> = HashMap::new();
+    let mut dense_map: HashMap<String, f32> = HashMap::new();
+    let mut bm25_map: HashMap<String, f32> = HashMap::new();
+    let mut sparse_map: HashMap<String, f32> = HashMap::new();
+    let mut colbert_map: HashMap<String, f32> = HashMap::new();
+
+    for out in all_outputs {
+        for (r, sc) in out.dense_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = dense_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.dense = Some(sc);
+            }
+        }
+        for (r, sc) in out.bm25_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = bm25_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.bm25 = Some(sc);
+            }
+        }
+        for (r, sc) in out.sparse_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = sparse_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.sparse = Some(sc);
+            }
+        }
+        for (r, sc) in out.colbert_candidates {
+            let id = r.id.clone();
+            let entry = by_id.entry(id.clone()).or_insert_with(|| MergedCand {
+                doc: r,
+                dense: None,
+                bm25: None,
+                sparse: None,
+                colbert: None,
+            });
+            let prev = colbert_map.entry(id).or_insert(f32::NEG_INFINITY);
+            if sc > *prev {
+                *prev = sc;
+                entry.colbert = Some(sc);
+            }
+        }
+    }
+
+    let mut dense_list: Vec<(String, f32)> = dense_map.into_iter().collect();
+    let mut bm25_list: Vec<(String, f32)> = bm25_map.into_iter().filter(|&(_, s)| s > 0.0).collect();
+    let mut sparse_list: Vec<(String, f32)> = sparse_map.into_iter().filter(|&(_, s)| s > 0.0).collect();
+    let mut colbert_list: Vec<(String, f32)> = colbert_map.into_iter().filter(|&(_, s)| s > 0.0).collect();
+
+    let m_bound = (top_k * 4).min(200).max(top_k);
+    let sort_desc = |list: &mut Vec<(String, f32)>| {
+        list.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        list.truncate(m_bound);
+    };
+    sort_desc(&mut dense_list);
+    sort_desc(&mut bm25_list);
+    sort_desc(&mut sparse_list);
+    sort_desc(&mut colbert_list);
+
+    let k_const = rrf_constant.max(1) as f32;
+    let mut total_scores: HashMap<String, f32> = HashMap::with_capacity(by_id.len());
+
+    if let Some(a) = alpha {
+        let normalize_minmax = |list: &[(String, f32)]| -> HashMap<String, f32> {
+            if list.is_empty() {
+                return HashMap::new();
+            }
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for &(_, s) in list {
+                lo = lo.min(s);
+                hi = hi.max(s);
+            }
+            let span = (hi - lo).max(1e-9);
+            list.iter()
+                .map(|(id, s)| (id.clone(), (s - lo) / span))
+                .collect()
+        };
+        let dn = normalize_minmax(&dense_list);
+        let bn = normalize_minmax(&bm25_list);
+        for id in by_id.keys() {
+            let ds = dn.get(id).copied().unwrap_or(0.0);
+            let bs = bn.get(id).copied().unwrap_or(0.0);
+            total_scores.insert(id.clone(), a * ds + (1.0 - a) * bs);
+        }
+    } else {
+        let mut apply_rrf_ranks = |list: Vec<(String, f32)>, weight: f32| {
+            if weight <= 0.0 || list.is_empty() {
+                return;
+            }
+            let all_non_pos = list.iter().all(|&(_, s)| s <= 0.0);
+            let mut rank = 0usize;
+            for (id, sc) in list {
+                if sc > 0.0 || all_non_pos {
+                    rank += 1;
+                    *total_scores.entry(id).or_insert(0.0) +=
+                        weight / (k_const + (rank as f32));
+                }
+            }
+        };
+        apply_rrf_ranks(dense_list, dense_weight);
+        apply_rrf_ranks(bm25_list, bm25_weight);
+        apply_rrf_ranks(sparse_list, sparse_weight);
+        apply_rrf_ranks(colbert_list, colbert_weight);
+    }
+
+    let mut ranked: Vec<(String, f32)> = total_scores.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.truncate(top_k);
+
+    let mut out = Vec::with_capacity(ranked.len());
+    for (id, fused_score) in ranked {
+        if let Some(mc) = by_id.remove(&id) {
+            let mut res = mc.doc;
+            res.score = fused_score;
+            res.dense_score = mc.dense;
+            res.bm25_score = mc.bm25;
+            res.sparse_score = mc.sparse;
+            res.colbert_score = mc.colbert;
+            out.push(res);
+        }
+    }
+    out
 }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::SutraError;
 
 const WAL_BIN_MAGIC: [u8; 4] = *b"SWB1";
+const WAL_LSN_MAGIC: [u8; 4] = *b"SWB2";
 
 #[derive(Deserialize)]
 struct WalRecordRaw {
@@ -18,6 +19,15 @@ struct WalRecordRaw {
     ids: Vec<String>,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    lsn: u64,
+}
+
+/// WAL record paired with its monotonic Log Sequence Number (`lsn`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LsnWalRecord {
+    pub lsn: u64,
+    pub record: WalRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,12 +62,7 @@ impl From<WalRecordRaw> for WalRecord {
     }
 }
 
-/// Encodes a `WalRecord` into compact binary format (`SWB1`), storing dense `f32` vectors
-/// as raw little-endian bytes instead of ASCII decimals.
-fn encode_wal_record_binary(record: &WalRecord) -> Result<Vec<u8>, SutraError> {
-    let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(&WAL_BIN_MAGIC);
-
+fn encode_wal_body(buf: &mut Vec<u8>, record: &WalRecord) -> Result<(), SutraError> {
     let op_bytes = record.op.as_bytes();
     let op_len = u16::try_from(op_bytes.len())
         .map_err(|_| SutraError::Serialization("WAL op name too long".into()))?;
@@ -104,6 +109,15 @@ fn encode_wal_record_binary(record: &WalRecord) -> Result<Vec<u8>, SutraError> {
         buf.extend_from_slice(id_bytes);
     }
 
+    Ok(())
+}
+
+/// Encodes a `WalRecord` into compact LSN-tagged binary format (`SWB2`), storing `lsn` + raw LE floats.
+fn encode_wal_record_with_lsn(record: &WalRecord, lsn: u64) -> Result<Vec<u8>, SutraError> {
+    let mut buf = Vec::with_capacity(264);
+    buf.extend_from_slice(&WAL_LSN_MAGIC);
+    buf.extend_from_slice(&lsn.to_le_bytes());
+    encode_wal_body(&mut buf, record)?;
     Ok(buf)
 }
 
@@ -119,11 +133,8 @@ fn read_u32_le(slice: &[u8], off: &mut usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-fn decode_wal_record_binary(payload: &[u8]) -> Option<WalRecord> {
-    if payload.len() < 4 || payload[0..4] != WAL_BIN_MAGIC {
-        return None;
-    }
-    let mut off = 4usize;
+fn decode_wal_body(payload: &[u8], start_off: usize) -> Option<WalRecord> {
+    let mut off = start_off;
 
     let op_len = read_u16_le(payload, &mut off)? as usize;
     let op_bytes = payload.get(off..off.checked_add(op_len)?)?;
@@ -173,13 +184,27 @@ fn decode_wal_record_binary(payload: &[u8]) -> Option<WalRecord> {
     Some(WalRecord { op, docs, ids })
 }
 
+fn decode_wal_record_binary(payload: &[u8]) -> Option<LsnWalRecord> {
+    if payload.len() >= 12 && payload[0..4] == WAL_LSN_MAGIC {
+        let lsn = u64::from_le_bytes(payload[4..12].try_into().ok()?);
+        let record = decode_wal_body(payload, 12)?;
+        return Some(LsnWalRecord { lsn, record });
+    }
+    if payload.len() >= 4 && payload[0..4] == WAL_BIN_MAGIC {
+        let record = decode_wal_body(payload, 4)?;
+        return Some(LsnWalRecord { lsn: 0, record });
+    }
+    None
+}
+
 /// Append-only Write-Ahead Log with buffered writes (`BufWriter`), batched group commit,
-/// compact binary framing (`SWB1`) with JSON replay backward compatibility, CRC32 verification,
-/// and corrupted-tail recovery.
+/// LSN-tagged binary framing (`SWB2`) with backward-compatible `SWB1`/JSON replay,
+/// CRC32 verification, and corrupted-tail recovery.
 pub struct WriteAheadLog {
     path: PathBuf,
     writer: BufWriter<File>,
     pub sync_on_append: bool,
+    next_lsn: u64,
 }
 
 impl WriteAheadLog {
@@ -192,6 +217,7 @@ impl WriteAheadLog {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let max_existing = Self::scan_max_lsn(&path);
         let file = OpenOptions::new()
             .read(true)
             .create(true)
@@ -201,23 +227,91 @@ impl WriteAheadLog {
             path,
             writer: BufWriter::with_capacity(64 * 1024, file),
             sync_on_append,
+            next_lsn: max_existing.saturating_add(1).max(1),
         })
+    }
+
+    fn scan_max_lsn(wal_path: &Path) -> u64 {
+        let mut reader = match File::open(wal_path) {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+        let file_len = match reader.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => return 0,
+        };
+        if file_len == 0 {
+            return 0;
+        }
+        let mut max_lsn = 0u64;
+        let mut offset = 0u64;
+        loop {
+            let mut header = [0u8; 8];
+            if reader.read_exact(&mut header).is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            if offset.saturating_add(8).saturating_add(len as u64) > file_len {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let mut hasher = Hasher::new();
+            hasher.update(&payload);
+            if hasher.finalize() != expected_crc {
+                break;
+            }
+            let Some(rec) = Self::decode_payload_with_lsn(&payload) else {
+                break;
+            };
+            max_lsn = max_lsn.max(rec.lsn);
+            offset += 8 + len as u64;
+        }
+        max_lsn
+    }
+
+    pub fn set_min_next_lsn(&mut self, min_next_lsn: u64) {
+        if min_next_lsn > self.next_lsn {
+            self.next_lsn = min_next_lsn;
+        }
+    }
+
+    pub fn last_lsn(&self) -> u64 {
+        self.next_lsn.saturating_sub(1)
+    }
+
+    pub fn next_lsn(&self) -> u64 {
+        self.next_lsn
     }
 
     pub fn set_sync_on_append(&mut self, sync: bool) {
         self.sync_on_append = sync;
     }
 
-    /// Appends a mutation entry using compact binary framing, syncing immediately if `sync_on_append` is enabled.
+    /// Appends a mutation entry assigning a monotonic LSN, syncing immediately if `sync_on_append` is enabled.
+    pub fn append_lsn(&mut self, record: &WalRecord) -> Result<u64, SutraError> {
+        let lsn = self.next_lsn;
+        let payload = encode_wal_record_with_lsn(record, lsn)?;
+        self.write_framed(&payload, self.sync_on_append)?;
+        self.next_lsn = lsn.saturating_add(1);
+        Ok(lsn)
+    }
+
+    /// Appends a mutation entry using compact LSN-tagged binary framing (`SWB2`).
     pub fn append(&mut self, record: &WalRecord) -> Result<(), SutraError> {
-        let payload = encode_wal_record_binary(record)?;
-        self.write_framed(&payload, self.sync_on_append)
+        self.append_lsn(record).map(|_| ())
     }
 
     /// Buffers a mutation entry in userspace without issuing `fdatasync` until `flush()`.
     pub fn append_buffered(&mut self, record: &WalRecord) -> Result<(), SutraError> {
-        let payload = encode_wal_record_binary(record)?;
-        self.write_framed(&payload, false)
+        let lsn = self.next_lsn;
+        let payload = encode_wal_record_with_lsn(record, lsn)?;
+        self.write_framed(&payload, false)?;
+        self.next_lsn = lsn.saturating_add(1);
+        Ok(())
     }
 
     /// Writes a batch of WAL records into the buffered writer and commits with a single group `flush` + `sync_data`.
@@ -226,8 +320,10 @@ impl WriteAheadLog {
             return Ok(());
         }
         for rec in records {
-            let payload = encode_wal_record_binary(rec)?;
+            let lsn = self.next_lsn;
+            let payload = encode_wal_record_with_lsn(rec, lsn)?;
             self.write_framed(&payload, false)?;
+            self.next_lsn = lsn.saturating_add(1);
         }
         self.flush()
     }
@@ -266,13 +362,23 @@ impl WriteAheadLog {
         Ok(())
     }
 
-    /// Decodes a validated payload buffer supporting both `SWB1` compact binary and JSON frames.
-    pub fn decode_payload(payload: &[u8]) -> Option<WalRecord> {
-        if payload.starts_with(&WAL_BIN_MAGIC) {
+    /// Decodes a validated payload buffer supporting `SWB2`, legacy `SWB1`, and JSON frames with LSN.
+    pub fn decode_payload_with_lsn(payload: &[u8]) -> Option<LsnWalRecord> {
+        if payload.starts_with(&WAL_LSN_MAGIC) || payload.starts_with(&WAL_BIN_MAGIC) {
             decode_wal_record_binary(payload)
         } else {
-            serde_json::from_slice::<WalRecord>(payload).ok()
+            let raw = serde_json::from_slice::<WalRecordRaw>(payload).ok()?;
+            let lsn = raw.lsn;
+            Some(LsnWalRecord {
+                lsn,
+                record: WalRecord::from(raw),
+            })
         }
+    }
+
+    /// Decodes a validated payload buffer supporting `SWB2`, `SWB1`, and legacy JSON frames.
+    pub fn decode_payload(payload: &[u8]) -> Option<WalRecord> {
+        Self::decode_payload_with_lsn(payload).map(|r| r.record)
     }
 
     /// Counts valid WAL frames read-only without truncating or opening a writer.
@@ -319,14 +425,15 @@ impl WriteAheadLog {
         count
     }
 
-    /// Replays all valid binary (`SWB1`) and legacy JSON records from the WAL.
-    /// In case of torn writes or trailing corruption, truncates file to last valid boundary.
-    pub fn replay(&mut self) -> Result<Vec<WalRecord>, SutraError> {
+    /// Replays all valid `SWB2`, legacy `SWB1`, and JSON records with their LSNs.
+    /// Truncates trailing corrupted bytes to last valid boundary and updates `next_lsn`.
+    pub fn replay_with_lsn(&mut self) -> Result<Vec<LsnWalRecord>, SutraError> {
         self.writer.flush()?;
         let mut reader = File::open(&self.path)?;
         let file_len = reader.metadata()?.len();
         let mut records = Vec::new();
         let mut valid_offset: u64 = 0;
+        let mut max_lsn: u64 = 0;
 
         loop {
             let mut header = [0u8; 8];
@@ -359,8 +466,9 @@ impl WriteAheadLog {
                 break;
             }
 
-            match Self::decode_payload(&payload) {
+            match Self::decode_payload_with_lsn(&payload) {
                 Some(rec) => {
+                    max_lsn = max_lsn.max(rec.lsn);
                     records.push(rec);
                     valid_offset += 8 + len as u64;
                 }
@@ -373,7 +481,69 @@ impl WriteAheadLog {
             file.set_len(valid_offset)?;
         }
 
+        if max_lsn >= self.next_lsn {
+            self.next_lsn = max_lsn.saturating_add(1);
+        }
+
         Ok(records)
+    }
+
+    /// Replays all valid binary (`SWB2` / `SWB1`) and legacy JSON records from the WAL.
+    /// In case of torn writes or trailing corruption, truncates file to last valid boundary.
+    pub fn replay(&mut self) -> Result<Vec<WalRecord>, SutraError> {
+        Ok(self
+            .replay_with_lsn()?
+            .into_iter()
+            .map(|r| r.record)
+            .collect())
+    }
+
+    /// Atomically rotates the WAL keeping only records with `lsn > flushed_lsn`.
+    pub fn truncate_through_lsn(&mut self, flushed_lsn: u64) -> Result<(), SutraError> {
+        let records = self.replay_with_lsn()?;
+        let surviving: Vec<LsnWalRecord> = records
+            .into_iter()
+            .filter(|r| r.lsn > flushed_lsn)
+            .collect();
+        if surviving.is_empty() {
+            self.clear()?;
+            self.set_min_next_lsn(flushed_lsn.saturating_add(1));
+            return Ok(());
+        }
+
+        let tmp_path = self.path.with_extension("wal.tmp");
+        {
+            let tmp_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            let mut tmp_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+            for item in &surviving {
+                let payload = encode_wal_record_with_lsn(&item.record, item.lsn)?;
+                let len = u32::try_from(payload.len())
+                    .map_err(|_| SutraError::Serialization("WAL record exceeds u32::MAX".into()))?;
+                let mut hasher = Hasher::new();
+                hasher.update(&payload);
+                let crc = hasher.finalize();
+                let mut hdr = [0u8; 8];
+                hdr[0..4].copy_from_slice(&len.to_le_bytes());
+                hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+                tmp_writer.write_all(&hdr)?;
+                tmp_writer.write_all(&payload)?;
+            }
+            tmp_writer.flush()?;
+            tmp_writer.get_ref().sync_data()?;
+        }
+        std::fs::rename(&tmp_path, &self.path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.writer = BufWriter::with_capacity(64 * 1024, file);
+        self.set_min_next_lsn(flushed_lsn.saturating_add(1));
+        Ok(())
     }
 
     /// Truncates the WAL to 0 bytes after a full snapshot is persisted,

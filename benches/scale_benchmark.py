@@ -102,12 +102,24 @@ def compute_exact_topk(
             truth.append({f"doc_{int(idx):06d}" for idx in global_idx})
         return truth
 
-    sims = query_vectors @ doc_vectors.T
-    truth = []
-    for row in sims:
-        top_idx = np.argpartition(row, -top_k)[-top_k:]
-        truth.append({f"doc_{int(idx):06d}" for idx in top_idx})
-    return truth
+    # Batched exact top-k computation keeping peak RAM <= ~25 MiB even at 250K-500K x 768d
+    n_q = len(query_vectors)
+    best_scores = np.full((n_q, top_k), -np.inf, dtype=np.float32)
+    best_indices = np.zeros((n_q, top_k), dtype=np.int64)
+    chunk_sz = 25_000
+    for start in range(0, len(doc_vectors), chunk_sz):
+        end = min(start + chunk_sz, len(doc_vectors))
+        sims = query_vectors @ doc_vectors[start:end].T
+        local_k = min(top_k, end - start)
+        top_local = np.argpartition(sims, -local_k, axis=1)[:, -local_k:]
+        top_vals = np.take_along_axis(sims, top_local, axis=1)
+        comb_scores = np.concatenate([best_scores, top_vals], axis=1)
+        comb_idx = np.concatenate([best_indices, top_local + start], axis=1)
+        keep_local = np.argpartition(comb_scores, -top_k, axis=1)[:, -top_k:]
+        best_scores = np.take_along_axis(comb_scores, keep_local, axis=1)
+        best_indices = np.take_along_axis(comb_idx, keep_local, axis=1)
+
+    return [{f"doc_{int(idx):06d}" for idx in row} for row in best_indices]
 
 
 def eval_queries(
@@ -573,11 +585,173 @@ Generated: `{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}`
         json_path.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
 
 
+def run_quantized_hnsw_lsm_benchmark(
+    n_docs: int,
+    dim: int,
+    n_queries: int,
+    seed: int,
+    mode: str,
+    segment_docs: int,
+    hnsw_m: int,
+    hnsw_efc: int,
+    hnsw_efs: int,
+    noise_std: float = 0.035,
+    top_k: int = 10,
+    rerank_k: Optional[int] = None,
+    work_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    wall_t0 = time.perf_counter()
+    quants = ["bq", "sq8"] if mode == "quantized-hnsw-lsm" else ["bq" if mode == "bq-hnsw" else "sq8"]
+    print(f"Generating {n_docs:,} x {dim}d clustered corpus (mode={mode}, segment_docs={segment_docs:,}, seed={seed})...")
+    vectors, query_vectors, ids, texts, metadatas, _ = generate_clustered_corpus(
+        n_docs=n_docs,
+        dim=dim,
+        n_queries=n_queries,
+        seed=seed,
+        noise_std=noise_std,
+    )
+    print("Computing batched exact ground-truth top-10...")
+    t_gt = time.perf_counter()
+    gt_unfiltered = compute_exact_topk(vectors, query_vectors, top_k=top_k)
+    print(f"Ground truth computed in {time.perf_counter() - t_gt:.2f}s")
+
+    rows: List[ScaleRow] = []
+    raw_f32_mb = (n_docs * dim * 4.0) / (1024.0 * 1024.0)
+    last_build_t = 0.0
+    last_hnsw_mb = 0.0
+    last_save_ms = 0.0
+    last_load_ms = 0.0
+    last_sutra_bytes = 0
+    last_idx_bytes = 0
+    last_parity = True
+
+    base_tmp = Path(work_dir) if work_dir else Path(tempfile.gettempdir())
+    for quant in quants:
+        with tempfile.TemporaryDirectory(dir=base_tmp, prefix=f"sutra_{quant}_lsm_") as tmp_dir:
+            snap_path = Path(tmp_dir) / f"lsm_{quant}.sutra"
+            rss0 = measure_rss_mb()
+            col = Collection(f"lsm_{quant}", dimension=dim, metric=Metric.COSINE, storage_path=snap_path, enable_wal=False)
+            col.set_memtable_max_docs(segment_docs)
+            col.build_hnsw(m=hnsw_m, ef_construction=hnsw_efc, ef_search=hnsw_efs, quantization=quant)
+
+            t_ingest0 = time.perf_counter()
+            for start in range(0, n_docs, segment_docs):
+                end = min(start + segment_docs, n_docs)
+                col._native.insert_numpy(
+                    vectors=vectors[start:end],
+                    ids=ids[start:end],
+                    texts=texts[start:end],
+                    metadatas=metadatas[start:end],
+                )
+            col.flush()
+            total_ingest_t = time.perf_counter() - t_ingest0
+            last_build_t = total_ingest_t
+            rss1 = measure_rss_mb()
+
+            st = col.stats()
+            assert st["segments"] >= 1
+            assert st["vectors_evicted"] is True, f"Expected evicted FP32 in {quant}-HNSW LSM mode"
+            vec_ram_mb = float(st["vector_memory_mb"])
+            hnsw_ram_mb = float(st.get("hnsw", {}).get("memory_mb", 0.0))
+            last_hnsw_mb = hnsw_ram_mb
+            ratio_str = f"{raw_f32_mb / max(vec_ram_mb, 1e-6):.1f}x"
+
+            pre_top10: List[List[str]] = []
+
+            def q_fn(qv):
+                res = [
+                    r.id
+                    for r in col.query(
+                        vector=qv,
+                        top_k=top_k,
+                        hybrid=False,
+                        use_ann=True,
+                        rerank_k=rerank_k,
+                    )
+                ]
+                if len(pre_top10) < 5:
+                    pre_top10.append(res)
+                return res
+
+            p50, p99, qps, rec = eval_queries(q_fn, query_vectors, gt_unfiltered, top_k=top_k)
+            rows.append(
+                ScaleRow(
+                    engine="SutraDB",
+                    variant=f"Multi-Segment LSM {quant.upper()}-HNSW ({st['segments']} segs, Mmap-Evicted)",
+                    docs_count=n_docs,
+                    dimension=dim,
+                    ingest_time_sec=total_ingest_t,
+                    ingest_docs_per_sec=n_docs / max(total_ingest_t, 1e-6),
+                    build_only_docs_per_sec=None,
+                    ram_mb=vec_ram_mb,
+                    rss_delta_mb=max(rss1 - rss0, vec_ram_mb),
+                    compression=ratio_str,
+                    p50_ms=p50,
+                    p99_ms=p99,
+                    qps=qps,
+                    recall_at_10=rec,
+                )
+            )
+            print(
+                f"  [{quant.upper()}-HNSW LSM] segs={st['segments']} | heap_vec_ram={vec_ram_mb:.2f} MiB ({ratio_str} vs {raw_f32_mb:.1f} MiB FP32) "
+                f"| P50={p50:.3f} ms | P99={p99:.3f} ms | Serial QPS={qps:,.1f} | Recall@10={rec * 100:.2f}%"
+            )
+
+            del col
+            gc.collect()
+            reloaded = Collection(f"lsm_{quant}", dimension=dim, metric=Metric.COSINE, storage_path=snap_path, enable_wal=False)
+            t_load0 = time.perf_counter()
+            loaded_n = reloaded.load()
+            last_load_ms = (time.perf_counter() - t_load0) * 1000.0
+            assert loaded_n == n_docs
+            assert reloaded.stats()["vectors_evicted"] is True
+            post_top10 = [
+                [r.id for r in reloaded.query(vector=query_vectors[i], top_k=top_k, hybrid=False, use_ann=True, rerank_k=rerank_k)]
+                for i in range(min(5, len(query_vectors)))
+            ]
+            last_parity = post_top10 == pre_top10
+            lsm_root = snap_path.with_suffix(".lsm") / "segments"
+            last_sutra_bytes = sum(p.stat().st_size for p in lsm_root.rglob("segment.sutra"))
+            last_idx_bytes = sum(p.stat().st_size for p in lsm_root.rglob("segment.sutra.idx"))
+            del reloaded
+            gc.collect()
+
+    return {
+        "docs": n_docs,
+        "dim": dim,
+        "queries": n_queries,
+        "seed": seed,
+        "raw_f32_mb": raw_f32_mb,
+        "hnsw_m": hnsw_m,
+        "hnsw_efc": hnsw_efc,
+        "hnsw_efs": hnsw_efs,
+        "hnsw_build_time_sec": last_build_t,
+        "hnsw_graph_mb": last_hnsw_mb,
+        "save_ms": last_save_ms,
+        "cold_load_ms": last_load_ms,
+        "saved_sutra_mb": last_sutra_bytes / (1024.0 * 1024.0),
+        "saved_idx_mb": last_idx_bytes / (1024.0 * 1024.0),
+        "post_reload_parity": last_parity,
+        "total_wall_sec": time.perf_counter() - wall_t0,
+        "rows": rows,
+        "competitor_notes": [],
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SutraDB v6 100K x 768d Scale Benchmark")
+    parser = argparse.ArgumentParser(description="SutraDB v6 100K-250K x 768d Scale Benchmark")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="full",
+        choices=["full", "bq-hnsw", "sq8-hnsw", "quantized-hnsw-lsm"],
+    )
     parser.add_argument("--docs", type=int, default=100000)
     parser.add_argument("--dim", type=int, default=768)
     parser.add_argument("--queries", type=int, default=100)
+    parser.add_argument("--segment-docs", type=int, default=50000)
+    parser.add_argument("--rerank-k", type=int, default=None)
+    parser.add_argument("--work-dir", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hnsw-m", type=int, default=16)
     parser.add_argument("--hnsw-efc", type=int, default=100)
@@ -588,17 +762,34 @@ def main() -> None:
     parser.add_argument("--json-out", type=str, default="benches/scale_benchmark_results.json")
     args = parser.parse_args()
 
-    summary = run_scale_benchmark(
-        n_docs=args.docs,
-        dim=args.dim,
-        n_queries=args.queries,
-        seed=args.seed,
-        hnsw_m=args.hnsw_m,
-        hnsw_efc=args.hnsw_efc,
-        hnsw_efs=args.hnsw_efs,
-        noise_std=args.noise_std,
-        top_k=args.top_k,
-    )
+    if args.mode == "full":
+        summary = run_scale_benchmark(
+            n_docs=args.docs,
+            dim=args.dim,
+            n_queries=args.queries,
+            seed=args.seed,
+            hnsw_m=args.hnsw_m,
+            hnsw_efc=args.hnsw_efc,
+            hnsw_efs=args.hnsw_efs,
+            noise_std=args.noise_std,
+            top_k=args.top_k,
+        )
+    else:
+        summary = run_quantized_hnsw_lsm_benchmark(
+            n_docs=args.docs,
+            dim=args.dim,
+            n_queries=args.queries,
+            seed=args.seed,
+            mode=args.mode,
+            segment_docs=args.segment_docs,
+            hnsw_m=args.hnsw_m,
+            hnsw_efc=args.hnsw_efc,
+            hnsw_efs=args.hnsw_efs,
+            noise_std=args.noise_std,
+            top_k=args.top_k,
+            rerank_k=args.rerank_k,
+            work_dir=args.work_dir,
+        )
     write_scale_report(summary, Path(args.report), Path(args.json_out))
 
 

@@ -24,7 +24,7 @@ def test_ann_exports():
     assert callable(auto_n_lists)
     assert auto_n_lists(100) == 16
     assert auto_n_lists(10_000) == 100
-    assert __version__ in ("1.0.0", "2.0.0", "2.2.0", "2.2.1", "3.0.0", "3.1.0", "3.2.0", "3.3.0", "3.4.0", "5.0.0", "5.1.0", "5.5.0", "5.6.0", "5.6.1")
+    assert __version__ in ("1.0.0", "2.0.0", "2.2.0", "2.2.1", "3.0.0", "3.1.0", "3.2.0", "3.3.0", "3.4.0", "5.0.0", "5.1.0", "5.5.0", "5.6.0", "5.6.1", "6.0.0")
 
 
 def test_ivf_index_direct():
@@ -150,3 +150,35 @@ def test_collection_concurrent_thread_safety():
 
     assert len(errors) == 0, f"Concurrent thread errors encountered: {errors}"
     assert col.count() == 20 + (3 * 15)
+
+
+def test_query_auto_uses_hnsw_without_use_ann_flag_and_honors_explicit_false():
+    """query() and search() auto-enable HNSW when built (use_ann=None), while use_ann=False runs exact scan."""
+    rng = np.random.default_rng(77)
+    n, dim = 240, 16
+    vecs = rng.normal(size=(n, dim)).astype(np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+
+    col = Collection("auto_hnsw", dimension=dim, metric="cosine")
+    col.insert(
+        [
+            Document(id=f"d_{i}", vector=vecs[i], text=f"hnsw auto route doc {i}", metadata={"i": i})
+            for i in range(n)
+        ]
+    )
+
+    # Before HNSW is built, default query (use_ann=None) falls back to exact SIMD scan
+    pre_hits = col.query(vector=vecs[42], top_k=5, hybrid=False)
+    assert pre_hits[0].id == "d_42"
+
+    # Build HNSW and spy on use_ann forwarding + compare against explicit use_ann=True and False
+    col.build_hnsw(m=16, ef_construction=100, ef_search=64)
+    auto_hits = col.query(vector=vecs[42], top_k=5, hybrid=False)
+    ann_hits = col.query(vector=vecs[42], top_k=5, hybrid=False, use_ann=True)
+    exact_hits = col.query(vector=vecs[42], top_k=5, hybrid=False, use_ann=False)
+
+    assert [h.id for h in auto_hits] == [h.id for h in ann_hits]
+    assert exact_hits[0].id == "d_42"
+
+    search_hits = col.search("hnsw auto route doc 42", top_k=5)
+    assert len(search_hits) == 5

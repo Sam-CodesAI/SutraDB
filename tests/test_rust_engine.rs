@@ -3505,3 +3505,977 @@ fn test_legacy_sutra_without_v2_sidecar_and_v1_sidecar_compat() {
     assert!(!v1_loader.documents.is_lazy());
     assert!(v1_loader.vectors.has_mmap_backing());
 }
+
+// ============================================================================
+// Phase 6A Multi-Segment LSM Storage Engine Tests
+// ============================================================================
+
+#[test]
+fn test_lsm_multi_segment_flush_cross_segment_queries_and_upsert_delete_no_ghosts() {
+    use _sutradb::index::hnsw::HNSWConfig;
+    use _sutradb::storage::{lsm_dir_for_storage, manifest_path_for, CollectionManifest};
+
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("lsm_multi.sutra");
+    let dim = 16;
+
+    let mut col = NativeCollection::new(
+        "lsm_multi".into(),
+        dim,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        true,
+    )
+    .unwrap();
+    col.set_memtable_max_docs(500);
+    col.build_hnsw(Some(HNSWConfig {
+        m: 8,
+        m0: 16,
+        ef_construction: 32,
+        ef_search: 32,
+        ..HNSWConfig::default()
+    }))
+    .unwrap();
+
+    // Insert 1,550 docs -> 3 flushed immutable sealed segments (500 each) + 50 live memtable docs
+    let total = 1550;
+    let mut docs = Vec::with_capacity(total);
+    let mut vecs = Vec::with_capacity(total);
+    for i in 0..total {
+        let mut v = vec![0.05f32; dim];
+        v[i % dim] = 1.0;
+        let bucket = i % 100; // 1% selectivity per bucket across all 4 tiers (3 sealed + memtable)
+        docs.push(NativeDocument {
+            id: format!("lsm_{:04}", i),
+            namespace: None,
+            text: format!("segment doc {} rare_marker_{}", i, bucket),
+            metadata: json!({
+                "bucket": bucket,
+                "seg_hint": i / 500,
+                "generation": 1
+            }),
+            sparse_vector: None,
+            colbert_tokens: None,
+        });
+        vecs.push(v);
+    }
+
+    let after_ins = col.insert(docs, vecs.clone()).unwrap();
+    assert_eq!(after_ins, 1550);
+    assert_eq!(col.sealed_segment_count(), 3);
+    assert_eq!(col.count(), 1550);
+
+    // 1. Cross-segment unfiltered HNSW query
+    let mut qv = vec![0.05f32; dim];
+    qv[7] = 1.0;
+    let hnsw_hits = col
+        .query(
+            Some(&qv),
+            None,
+            None,
+            None,
+            None,
+            None,
+            10,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(hnsw_hits.len(), 10);
+
+    // 2. Cross-segment 1%-filtered Roaring query hits sealed segments + memtable cleanly
+    let filtered = col
+        .query(
+            Some(&qv),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 7})),
+            32,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(filtered.len(), 16); // indices 7, 107, ..., 1507 (last one is in memtable!)
+    assert!(filtered.iter().any(|r| r.id == "lsm_1507"));
+    assert!(filtered.iter().any(|r| r.id == "lsm_0007"));
+
+    // 3. Cross-segment hybrid RRF query (vector + BM25 + filter)
+    let hybrid_hits = col
+        .query(
+            Some(&qv),
+            Some("rare_marker_7"),
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 7})),
+            10,
+            true,
+            None,
+            60,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(hybrid_hits.len(), 10);
+
+    // 4. Delete across sealed Segment 1 and Segment 2 + Upsert in Segment 1 -> 0 ghost results
+    assert_eq!(
+        col.delete(&["lsm_0007".into(), "lsm_0507".into(), "lsm_1507".into()])
+            .unwrap(),
+        3
+    );
+    let mut up_vec = vec![0.05f32; dim];
+    up_vec[7] = 1.0;
+    col.upsert(
+        vec![NativeDocument {
+            id: "lsm_0107".into(),
+            namespace: None,
+            text: "updated version in memtable rare_marker_7".into(),
+            metadata: json!({"bucket": 7, "generation": 2}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        }],
+        vec![up_vec],
+    )
+    .unwrap();
+
+    let after_mut = col
+        .query(
+            Some(&qv),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"bucket": 7})),
+            32,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+    let ids: Vec<&str> = after_mut.iter().map(|r| r.id.as_str()).collect();
+    assert!(!ids.contains(&"lsm_0007"));
+    assert!(!ids.contains(&"lsm_0507"));
+    assert!(!ids.contains(&"lsm_1507"));
+    let u = after_mut.iter().find(|r| r.id == "lsm_0107").unwrap();
+    assert_eq!(u.metadata["generation"], 2);
+    assert_eq!(after_mut.iter().filter(|r| r.id == "lsm_0107").count(), 1);
+
+    let lsm_dir = lsm_dir_for_storage(&col_path);
+    let manifest = CollectionManifest::load(manifest_path_for(&lsm_dir)).unwrap().unwrap();
+    assert_eq!(manifest.format_version, 6);
+    assert_eq!(manifest.segments.len(), 3);
+}
+
+#[test]
+fn test_lsm_non_blocking_background_compaction_reclaims_tombstones_cleanly() {
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("lsm_compact.sutra");
+    let dim = 8;
+
+    let col_arc = std::sync::Arc::new(std::sync::RwLock::new({
+        let mut c = NativeCollection::new(
+            "lsm_compact".into(),
+            dim,
+            Metric::Cosine,
+            Some(col_path.clone()),
+            true,
+        )
+        .unwrap();
+        c.set_memtable_max_docs(200);
+        c
+    }));
+
+    // Insert 400 docs -> 2 sealed segments of 200 docs each
+    {
+        let mut guard = col_arc.write().unwrap();
+        let docs: Vec<NativeDocument> = (0..400)
+            .map(|i| NativeDocument {
+                id: format!("c_{:04}", i),
+                namespace: None,
+                text: format!("compactable doc {}", i),
+                metadata: json!({"keep": i >= 120}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..400)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[i % dim] = 1.0;
+                v
+            })
+            .collect();
+        guard.insert(docs, vecs).unwrap();
+        assert_eq!(guard.sealed_segment_count(), 2);
+
+        // Delete 100 docs from Segment 1 (50% tombstone ratio >= 0.20)
+        let del_ids: Vec<String> = (0..100).map(|i| format!("c_{:04}", i)).collect();
+        assert_eq!(guard.delete(&del_ids).unwrap(), 100);
+        assert_eq!(guard.count(), 300);
+    }
+
+    // Spawn non-blocking background compaction and concurrently query + write to memtable
+    let handle = NativeCollection::spawn_background_compaction(std::sync::Arc::clone(&col_arc), Some(0.20));
+
+    // Concurrent read must succeed without blocking during heavy segment compaction
+    {
+        let rguard = col_arc.read().unwrap();
+        let hits = rguard
+            .query(
+                Some(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                5,
+                false,
+                None,
+                60,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 5);
+    }
+
+    let compacted_segs = handle.join().unwrap().unwrap();
+    assert_eq!(compacted_segs, 1);
+
+    {
+        let guard = col_arc.read().unwrap();
+        assert_eq!(guard.count(), 300);
+        // Tombstones reclaimed cleanly on compacted segment
+        assert_eq!(guard.stats()["tombstones"].as_u64().unwrap(), 0);
+        assert!(guard.get_document_by_id("c_0050").is_none());
+        assert!(guard.get_document_by_id("c_0150").is_some());
+    }
+
+    // Superseded seg_000001 directory was removed after MANIFEST.json swap
+    let segs_dir = _sutradb::storage::segments_dir_for(&_sutradb::storage::lsm_dir_for_storage(&col_path));
+    assert!(!segs_dir.join("seg_000001").exists());
+}
+
+#[test]
+fn test_lsm_legacy_v56_auto_migration_and_wal_lsn_crash_recovery() {
+    use _sutradb::storage::{lsm_dir_for_storage, manifest_path_for, CollectionManifest};
+
+    let tmp = tempdir().unwrap();
+    let legacy_path = tmp.path().join("legacy_auto.sutra");
+    let dim = 4;
+
+    // 1. Create a legacy v5.6 single-file .sutra + .sutra.idx snapshot
+    {
+        let mut legacy = NativeCollection::new(
+            "legacy_auto".into(),
+            dim,
+            Metric::Cosine,
+            Some(legacy_path.clone()),
+            false,
+        )
+        .unwrap();
+        let docs: Vec<NativeDocument> = (0..10)
+            .map(|i| NativeDocument {
+                id: format!("leg_{}", i),
+                namespace: None,
+                text: format!("legacy entry {}", i),
+                metadata: json!({"origin": "v5.6"}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs = vec![vec![1.0, 0.0, 0.0, 0.0]; 10];
+        legacy.insert(docs, vecs).unwrap();
+        legacy.build_hnsw(None).unwrap();
+        legacy.save::<PathBuf>(None).unwrap();
+    }
+
+    // 2. Open and auto-import into Segment 0 (seg_000000) without copying/rebuilding
+    let lsm_dir = lsm_dir_for_storage(&legacy_path);
+    assert!(!manifest_path_for(&lsm_dir).exists());
+
+    {
+        let mut col = NativeCollection::new(
+            "legacy_auto".into(),
+            dim,
+            Metric::Cosine,
+            Some(legacy_path.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(col.load::<PathBuf>(None).unwrap(), 10);
+        let imported_meta = col.migrate_legacy_snapshot_to_segment().unwrap().unwrap();
+        assert_eq!(imported_meta.segment_id, 0);
+        assert_eq!(imported_meta.doc_count, 10);
+        assert_eq!(col.sealed_segment_count(), 1);
+
+        // Now flush a new memtable batch to seg_000001 + leave un-flushed LSN entries in WAL (crash sim!)
+        col.set_memtable_max_docs(5);
+        for batch in 0..2 {
+            let docs: Vec<NativeDocument> = (0..5)
+                .map(|j| NativeDocument {
+                    id: format!("new_{}_{}", batch, j),
+                    namespace: None,
+                    text: format!("new entry {} {}", batch, j),
+                    metadata: json!({"batch": batch}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                })
+                .collect();
+            let vecs = vec![vec![0.0, 1.0, 0.0, 0.0]; 5];
+            col.insert(docs, vecs).unwrap();
+        }
+        // Memtable auto-flushed twice (batches 0 and 1); now insert 2 un-flushed docs + 1 delete in WAL only
+        col.insert(
+            vec![
+                NativeDocument {
+                    id: "crash_u1".into(),
+                    namespace: None,
+                    text: "unflushed crash survivors".into(),
+                    metadata: json!({"wal": true}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "crash_u2".into(),
+                    namespace: None,
+                    text: "unflushed second".into(),
+                    metadata: json!({"wal": true}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![vec![0.0, 0.0, 1.0, 0.0], vec![0.0, 0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        col.delete(&["leg_0".into()]).unwrap();
+    }
+
+    // 3. Simulate cold restart after crash: load() restores sealed segments from MANIFEST.json
+    // and replays ONLY WAL entries with lsn > manifest.flushed_lsn!
+    {
+        let mut recovered = NativeCollection::new(
+            "legacy_auto".into(),
+            dim,
+            Metric::Cosine,
+            Some(legacy_path),
+            true,
+        )
+        .unwrap();
+        assert_eq!(recovered.load::<PathBuf>(None).unwrap(), 21); // 10 (seg_0) - 1 (leg_0 deleted) + 10 (seg_1, seg_2) + 2 (WAL)
+        assert_eq!(recovered.sealed_segment_count(), 3);
+        assert!(recovered.get_document_by_id("leg_0").is_none());
+        assert!(recovered.get_document_by_id("leg_9").is_some());
+        assert!(recovered.get_document_by_id("new_1_4").is_some());
+        assert!(recovered.get_document_by_id("crash_u1").is_some());
+        assert!(recovered.get_document_by_id("crash_u2").is_some());
+
+        let m = CollectionManifest::load(manifest_path_for(&lsm_dir)).unwrap().unwrap();
+        assert!(m.flushed_lsn >= 2);
+    }
+}
+
+fn gen_clustered_unit_dataset(
+    n_docs: usize,
+    dim: usize,
+    n_clusters: usize,
+    seed: u64,
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_f32 = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32);
+        u * 2.0 - 1.0
+    };
+
+    let mut centroids = Vec::with_capacity(n_clusters);
+    for _ in 0..n_clusters {
+        let mut c: Vec<f32> = (0..dim).map(|_| next_f32()).collect();
+        let norm: f32 = c.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut c {
+            *x /= norm;
+        }
+        centroids.push(c);
+    }
+
+    // Scale perturbation with 1/sqrt(dim) so intra-cluster cosine (~0.85) stays dimension-invariant.
+    let doc_noise = 0.65 / (dim as f32).sqrt();
+    let mut docs = Vec::with_capacity(n_docs);
+    for i in 0..n_docs {
+        let c = &centroids[i % n_clusters];
+        let mut v: Vec<f32> = c
+            .iter()
+            .map(|&cv| cv + doc_noise * next_f32())
+            .collect();
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut v {
+            *x /= norm;
+        }
+        docs.push(v);
+    }
+
+    let q_noise = 0.55 / (dim as f32).sqrt();
+    let mut queries = Vec::with_capacity(25);
+    for q in 0..25 {
+        let c = &centroids[(q * 7) % n_clusters];
+        let mut qv: Vec<f32> = c.iter().map(|&cv| cv + q_noise * next_f32()).collect();
+        let norm: f32 = qv.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut qv {
+            *x /= norm;
+        }
+        queries.push(qv);
+    }
+
+    (docs, queries)
+}
+
+fn build_docs_for_vectors(n: usize, prefix: &str) -> Vec<NativeDocument> {
+    (0..n)
+        .map(|i| NativeDocument {
+            id: format!("{}_{:04}", prefix, i),
+            namespace: None,
+            text: format!("quantized vector doc {}", i),
+            metadata: json!({"idx": i}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        })
+        .collect()
+}
+
+fn recall_at_k(exact_ids: &[Vec<String>], approx_ids: &[Vec<String>], k: usize) -> f64 {
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for (ex, ap) in exact_ids.iter().zip(approx_ids.iter()) {
+        let ex_set: std::collections::HashSet<&str> = ex.iter().take(k).map(|s| s.as_str()).collect();
+        let ap_set: std::collections::HashSet<&str> = ap.iter().take(k).map(|s| s.as_str()).collect();
+        hits += ex_set.intersection(&ap_set).count();
+        total += ex_set.len();
+    }
+    (hits as f64) / (total.max(1) as f64)
+}
+
+#[test]
+fn test_sq8_hnsw_evicted_single_and_cold_load_recall_at_10() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("sq8_hnsw.sutra");
+    let dim = 128;
+    let n_docs = 1500;
+    let (vecs, queries) = gen_clustered_unit_dataset(n_docs, dim, 30, 101);
+    let docs = build_docs_for_vectors(n_docs, "sq8");
+
+    let mut exact_ids = Vec::with_capacity(queries.len());
+    let pre_save_ids: Vec<Vec<String>>;
+    {
+        let mut col = NativeCollection::new(
+            "sq8_hnsw".into(),
+            dim,
+            Metric::Cosine,
+            Some(path.clone()),
+            false,
+        )
+        .unwrap();
+        col.insert(docs, vecs).unwrap();
+
+        let fp32_vec_bytes = col.vectors.heap_bytes();
+        assert_eq!(fp32_vec_bytes, n_docs * dim * 4);
+
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+                .unwrap();
+            exact_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+
+        let cfg = HNSWConfig {
+            m: 16,
+            m0: 32,
+            ef_construction: 200,
+            ef_search: 128,
+            ..HNSWConfig::default()
+        };
+        col.build_hnsw_with_quantization(Some(cfg), HnswQuantization::Sq8)
+            .unwrap();
+        col.save::<PathBuf>(None).unwrap();
+
+        assert!(col.vectors_evicted, "SQ8-HNSW must evict FP32 vectors after save()");
+        assert_eq!(col.vectors.heap_bytes(), 0);
+        let stats = col.stats();
+        assert_eq!(stats["vectors_evicted"], json!(true));
+        assert_eq!(stats["hnsw"]["quantization"], json!("sq8"));
+        let sq8_mem = stats["vector_memory_bytes"].as_u64().unwrap();
+        println!(
+            "SQ8-HNSW single-segment: fp32_bytes={}, sq8_vec_mem_bytes={}, ratio={:.2}x",
+            fp32_vec_bytes,
+            sq8_mem,
+            (fp32_vec_bytes as f64) / (sq8_mem as f64)
+        );
+        assert!(sq8_mem < (fp32_vec_bytes as u64) / 3);
+
+        let mut ap_ids = Vec::with_capacity(queries.len());
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                .unwrap();
+            ap_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+        let recall = recall_at_k(&exact_ids, &ap_ids, 10);
+        println!("SQ8-HNSW evicted single-segment Recall@10: {:.2}%", recall * 100.0);
+        assert!(recall >= 0.97, "SQ8-HNSW Recall@10 must be >= 97%, got {:.2}%", recall * 100.0);
+        pre_save_ids = ap_ids;
+    }
+
+    // Cold load must restore SQ8-HNSW with FP32 evicted from RAM and identical top-10 search results
+    let mut loaded = NativeCollection::new(
+        "sq8_hnsw".into(),
+        dim,
+        Metric::Cosine,
+        Some(path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(loaded.load::<PathBuf>(None).unwrap(), n_docs);
+    assert!(loaded.vectors_evicted, "Cold load must keep FP32 vectors evicted for SQ8-HNSW");
+    assert_eq!(loaded.vectors.heap_bytes(), 0);
+    assert_eq!(loaded.hnsw.as_ref().unwrap().quantization, HnswQuantization::Sq8);
+
+    let mut post_load_ids: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+    for q in &queries {
+        let res = loaded
+            .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+            .unwrap();
+        post_load_ids.push(res.into_iter().map(|r| r.id).collect());
+    }
+    assert_eq!(pre_save_ids, post_load_ids);
+}
+
+#[test]
+fn test_bq_hnsw_evicted_single_and_cold_load_recall_at_10() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("bq_hnsw.sutra");
+    let dim = 384;
+    let n_docs = 1500;
+    let (vecs, queries) = gen_clustered_unit_dataset(n_docs, dim, 30, 202);
+    let docs = build_docs_for_vectors(n_docs, "bq");
+
+    // Verify BQ-HNSW rejects Metric::Euclidean explicitly
+    {
+        let mut euc = NativeCollection::new("euc".into(), 8, Metric::Euclidean, None, false).unwrap();
+        assert!(euc.build_hnsw_with_quantization(None, HnswQuantization::Bq).is_err());
+    }
+
+    let mut exact_ids = Vec::with_capacity(queries.len());
+    let pre_save_ids: Vec<Vec<String>>;
+    {
+        let mut col = NativeCollection::new(
+            "bq_hnsw".into(),
+            dim,
+            Metric::Cosine,
+            Some(path.clone()),
+            false,
+        )
+        .unwrap();
+        col.insert(docs, vecs).unwrap();
+
+        let fp32_vec_bytes = col.vectors.heap_bytes();
+        assert_eq!(fp32_vec_bytes, n_docs * dim * 4);
+
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+                .unwrap();
+            exact_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+
+        let cfg = HNSWConfig {
+            m: 16,
+            m0: 32,
+            ef_construction: 200,
+            ef_search: 256,
+            ..HNSWConfig::default()
+        };
+        col.build_hnsw_with_quantization(Some(cfg), HnswQuantization::Bq)
+            .unwrap();
+        col.save::<PathBuf>(None).unwrap();
+
+        assert!(col.vectors_evicted, "BQ-HNSW must evict FP32 vectors after save()");
+        assert_eq!(col.vectors.heap_bytes(), 0);
+        let stats = col.stats();
+        assert_eq!(stats["vectors_evicted"], json!(true));
+        assert_eq!(stats["hnsw"]["quantization"], json!("bq"));
+        let bq_mem = stats["vector_memory_bytes"].as_u64().unwrap();
+        println!(
+            "BQ-HNSW single-segment: fp32_bytes={}, bq_vec_mem_bytes={}, ratio={:.2}x",
+            fp32_vec_bytes,
+            bq_mem,
+            (fp32_vec_bytes as f64) / (bq_mem as f64)
+        );
+        assert!(bq_mem <= (fp32_vec_bytes as u64) / 20);
+
+        let mut ap_ids = Vec::with_capacity(queries.len());
+        for q in &queries {
+            let res = col
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                .unwrap();
+            ap_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+        let recall = recall_at_k(&exact_ids, &ap_ids, 10);
+        println!("BQ-HNSW evicted single-segment Recall@10: {:.2}%", recall * 100.0);
+        assert!(recall >= 0.94, "BQ-HNSW Recall@10 must be >= 94%, got {:.2}%", recall * 100.0);
+        pre_save_ids = ap_ids;
+    }
+
+    let mut loaded = NativeCollection::new(
+        "bq_hnsw".into(),
+        dim,
+        Metric::Cosine,
+        Some(path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(loaded.load::<PathBuf>(None).unwrap(), n_docs);
+    assert!(loaded.vectors_evicted, "Cold load must keep FP32 vectors evicted for BQ-HNSW");
+    assert_eq!(loaded.vectors.heap_bytes(), 0);
+    assert_eq!(loaded.hnsw.as_ref().unwrap().quantization, HnswQuantization::Bq);
+
+    let mut post_load_ids: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+    for q in &queries {
+        let res = loaded
+            .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+            .unwrap();
+        post_load_ids.push(res.into_iter().map(|r| r.id).collect());
+    }
+    assert_eq!(pre_save_ids, post_load_ids);
+}
+
+#[test]
+fn test_quantized_hnsw_multi_segment_lsm_sq8_and_bq() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    for (quant, dim, ef_search, min_recall) in [
+        (HnswQuantization::Sq8, 128usize, 128usize, 0.97f64),
+        (HnswQuantization::Bq, 384usize, 256usize, 0.94f64),
+    ] {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join(format!("lsm_{}.sutra", quant.as_str()));
+        let n_docs = 1200;
+        let (vecs, queries) = gen_clustered_unit_dataset(n_docs, dim, 24, 303 + (dim as u64));
+        let docs = build_docs_for_vectors(n_docs, "lsmq");
+
+        let mut exact_ids = Vec::with_capacity(queries.len());
+        let pre_load_ids: Vec<Vec<String>>;
+        {
+            let mut col = NativeCollection::new(
+                "lsm_q".into(),
+                dim,
+                Metric::Cosine,
+                Some(path.clone()),
+                true,
+            )
+            .unwrap();
+            col.set_memtable_max_docs(400);
+            let cfg = HNSWConfig {
+                m: 16,
+                m0: 32,
+                ef_construction: 200,
+                ef_search,
+                ..HNSWConfig::default()
+            };
+            col.build_hnsw_with_quantization(Some(cfg), quant).unwrap();
+            col.insert(docs, vecs).unwrap();
+            assert_eq!(col.sealed_segment_count(), 3);
+
+            {
+                let sealed_guard = col.sealed.read().unwrap();
+                for seg in sealed_guard.iter() {
+                    assert!(seg.vectors_evicted, "Segment must evict FP32 vectors in {:?}", quant);
+                    assert_eq!(seg.vectors.heap_bytes(), 0);
+                    assert_eq!(seg.hnsw.as_ref().unwrap().quantization, quant);
+                }
+            }
+            let stats = col.stats();
+            assert_eq!(stats["vectors_evicted"], json!(true));
+            let fp32_total = (n_docs * dim * 4) as f64;
+            let q_mem = stats["vector_memory_bytes"].as_u64().unwrap() as f64;
+            println!(
+                "LSM multi-segment {}-HNSW (dim={}): fp32_bytes={}, q_vec_mem_bytes={}, compression={:.2}x",
+                quant.as_str(),
+                dim,
+                fp32_total as u64,
+                q_mem as u64,
+                fp32_total / q_mem.max(1.0)
+            );
+
+            for q in &queries {
+                let res = col
+                    .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+                    .unwrap();
+                exact_ids.push(res.into_iter().map(|r| r.id).collect());
+            }
+
+            let mut ap_ids = Vec::with_capacity(queries.len());
+            for q in &queries {
+                let res = col
+                    .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                    .unwrap();
+                ap_ids.push(res.into_iter().map(|r| r.id).collect());
+            }
+            let recall = recall_at_k(&exact_ids, &ap_ids, 10);
+            println!("LSM multi-segment {}-HNSW Recall@10: {:.2}%", quant.as_str(), recall * 100.0);
+            assert!(
+                recall >= min_recall,
+                "LSM {}-HNSW Recall@10 {:.2}% < {:.2}%",
+                quant.as_str(),
+                recall * 100.0,
+                min_recall * 100.0
+            );
+            pre_load_ids = ap_ids;
+        }
+
+        // Cold load LSM MANIFEST.json and verify evicted quantized HNSW + identical top-10 results
+        let mut loaded = NativeCollection::new(
+            "lsm_q".into(),
+            dim,
+            Metric::Cosine,
+            Some(path),
+            true,
+        )
+        .unwrap();
+        assert_eq!(loaded.load::<PathBuf>(None).unwrap(), n_docs);
+        assert_eq!(loaded.sealed_segment_count(), 3);
+        assert_eq!(loaded.stats()["vectors_evicted"], json!(true));
+        {
+            let sealed_guard = loaded.sealed.read().unwrap();
+            for seg in sealed_guard.iter() {
+                assert!(seg.vectors_evicted);
+                assert_eq!(seg.vectors.heap_bytes(), 0);
+                assert_eq!(seg.hnsw.as_ref().unwrap().quantization, quant);
+            }
+        }
+        let mut post_load_ids: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+        for q in &queries {
+            let res = loaded
+                .query(Some(q), None, None, None, None, None, 10, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+                .unwrap();
+            post_load_ids.push(res.into_iter().map(|r| r.id).collect());
+        }
+        assert_eq!(pre_load_ids, post_load_ids);
+    }
+}
+
+#[test]
+fn test_with_options_auto_wal_on_disk_recovers_without_save_and_honors_explicit_false() {
+    use _sutradb::bm25::Analyzer;
+
+    let tmp = tempdir().unwrap();
+    let auto_path = tmp.path().join("auto_wal.sutra");
+    {
+        let mut col = NativeCollection::with_options(
+            "auto_wal".to_string(),
+            8,
+            Metric::Cosine,
+            Some(auto_path.clone()),
+            None,
+            Analyzer::default(),
+        )
+        .unwrap();
+        assert_eq!(col.stats()["enable_wal"], json!(true));
+        let docs: Vec<NativeDocument> = (0..12)
+            .map(|i| NativeDocument {
+                id: format!("d_{i}"),
+                namespace: None,
+                text: format!("durable doc {i}"),
+                metadata: json!({"idx": i}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..12)
+            .map(|i| {
+                let mut v = vec![0.0f32; 8];
+                v[i % 8] = 1.0;
+                v
+            })
+            .collect();
+        assert_eq!(col.insert(docs, vecs).unwrap(), 12);
+        // Drop without calling save(): Drop flushes WAL and fresh open recovers 100% of docs.
+    }
+
+    let reopened = NativeCollection::with_options(
+        "auto_wal".to_string(),
+        8,
+        Metric::Cosine,
+        Some(auto_path),
+        None,
+        Analyzer::default(),
+    )
+    .unwrap();
+    assert_eq!(reopened.stats()["enable_wal"], json!(true));
+    assert_eq!(reopened.count(), 12);
+    assert!(reopened.doc_locator.contains_key("d_11"));
+
+    let explicit_off = NativeCollection::with_options(
+        "wal_off_disk".to_string(),
+        8,
+        Metric::Cosine,
+        Some(tmp.path().join("wal_off.sutra")),
+        Some(false),
+        Analyzer::default(),
+    )
+    .unwrap();
+    assert_eq!(explicit_off.stats()["enable_wal"], json!(false));
+
+    let in_mem = NativeCollection::with_options(
+        "mem_auto".to_string(),
+        8,
+        Metric::Cosine,
+        None,
+        None,
+        Analyzer::default(),
+    )
+    .unwrap();
+    assert_eq!(in_mem.stats()["enable_wal"], json!(false));
+}
+
+#[test]
+fn test_query_with_options_auto_ann_and_explicit_false() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    let dim = 16;
+    let n = 120;
+    let mut col =
+        NativeCollection::new("auto_ann".into(), dim, Metric::Cosine, None, false).unwrap();
+
+    let mut docs = Vec::with_capacity(n);
+    let mut vecs = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut v = vec![0.0f32; dim];
+        v[i % dim] = 1.0;
+        v[(i * 5 + 1) % dim] += 0.25;
+        v[(i + 7) % dim] += (i as f32 + 1.0) * 0.01;
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        docs.push(NativeDocument {
+            id: format!("a_{i}"),
+            namespace: None,
+            text: format!("ann document {i}"),
+            metadata: json!({"i": i}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        });
+        vecs.push(v);
+    }
+    col.insert(docs, vecs.clone()).unwrap();
+
+    // No index built yet -> resolve_use_ann(None) is false (brute force fallback)
+    assert!(!col.resolve_use_ann(None));
+    let before = col
+        .query_with_options(
+            Some(&vecs[42]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(before[0].id, "a_42");
+
+    // Once HNSW is built, None automatically routes through ANN while Some(false) keeps brute force
+    col.build_hnsw_with_quantization(
+        Some(HNSWConfig {
+            m: 16,
+            ef_construction: 100,
+            ef_search: 64,
+            ..Default::default()
+        }),
+        HnswQuantization::Fp32,
+    )
+    .unwrap();
+    assert!(col.resolve_use_ann(None));
+    assert!(!col.resolve_use_ann(Some(false)));
+
+    let auto_hits = col
+        .query_with_options(
+            Some(&vecs[42]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    let exact_hits = col
+        .query_with_options(
+            Some(&vecs[42]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            Some(false),
+            None,
+        )
+        .unwrap();
+    assert_eq!(auto_hits[0].id, "a_42");
+    assert_eq!(exact_hits[0].id, "a_42");
+}

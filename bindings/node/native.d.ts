@@ -42,6 +42,7 @@ export interface QueryOptions {
   colbertWeight?: number
   alpha?: number
   useAnn?: boolean
+  rerankK?: number
 }
 export interface SearchResult {
   id: string
@@ -67,6 +68,7 @@ export interface HnswOptions {
   m?: number
   efConstruction?: number
   efSearch?: number
+  quantization?: string
 }
 export interface IvfOptions {
   nLists?: number

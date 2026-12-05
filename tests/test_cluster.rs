@@ -192,3 +192,287 @@ fn test_distributed_scatter_gather_query_execution() {
         assert_eq!(r.namespace.as_deref(), Some("tenant-1"));
     }
 }
+
+async fn spawn_shard_server(
+    collection_name: &str,
+    dim: usize,
+    bearer_token: Option<&str>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    use _sutradb::grpc::auth::AuthConfig;
+    use _sutradb::grpc::{SutraGrpcService, SutraServiceServer};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let auth = AuthConfig::from_parts(bearer_token, None).unwrap();
+
+    let service = SutraGrpcService::with_auth(None, auth);
+    let col = NativeCollection::new(collection_name.to_string(), dim, Metric::Cosine, None, false)
+        .unwrap();
+    service
+        .add_collection(collection_name.to_string(), col)
+        .await;
+
+    let server = SutraServiceServer::new(service);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(server)
+            .serve_with_shutdown(addr, async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    (addr, shutdown_tx, handle)
+}
+
+#[tokio::test]
+async fn test_networked_grpc_shards_global_bm25_and_global_rrf_parity() {
+    let col_name = "dist_parity";
+    let dim = 4;
+
+    // Spin up 3 live Tonic gRPC shard nodes (shard-0 guarded with Bearer token)
+    let (addr0, tx0, h0) = spawn_shard_server(col_name, dim, Some("shard0-secret")).await;
+    let (addr1, tx1, h1) = spawn_shard_server(col_name, dim, None).await;
+    let (addr2, tx2, h2) = spawn_shard_server(col_name, dim, None).await;
+
+    let coord = ClusterCoordinator::new("coord-net", 64);
+    coord.register_remote_shard(
+        "shard-0",
+        col_name,
+        &format!("http://{}", addr0),
+        Some("shard0-secret"),
+        None,
+    );
+    coord.register_remote_shard(
+        "shard-1",
+        col_name,
+        &format!("http://{}", addr1),
+        None,
+        None,
+    );
+    coord.register_remote_shard(
+        "shard-2",
+        col_name,
+        &format!("http://{}", addr2),
+        None,
+        None,
+    );
+
+    // Corpus with skewed rare/common terms to test global 2-phase IDF vs local IDF distortion
+    let docs = vec![
+        NativeDocument { id: "d0".into(), namespace: Some("ns_a".into()), text: "rust simd vector index engine".into(), metadata: serde_json::json!({"g": 1}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d1".into(), namespace: Some("ns_b".into()), text: "raft consensus storage log compaction".into(), metadata: serde_json::json!({"g": 2}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d2".into(), namespace: Some("ns_c".into()), text: "rust raft quantum distributed shard".into(), metadata: serde_json::json!({"g": 1}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d3".into(), namespace: Some("ns_a".into()), text: "python neural sparse wand retrieval".into(), metadata: serde_json::json!({"g": 3}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d4".into(), namespace: Some("ns_b".into()), text: "rust mmap binary quantization popcnt".into(), metadata: serde_json::json!({"g": 1}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d5".into(), namespace: Some("ns_c".into()), text: "grpc tonic scatter gather global".into(), metadata: serde_json::json!({"g": 2}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d6".into(), namespace: Some("ns_d".into()), text: "rust storage segment lsm".into(), metadata: serde_json::json!({"g": 1}), sparse_vector: None, colbert_tokens: None },
+        NativeDocument { id: "d7".into(), namespace: Some("ns_e".into()), text: "quantum quantum simd vector".into(), metadata: serde_json::json!({"g": 3}), sparse_vector: None, colbert_tokens: None },
+    ];
+    let vecs = vec![
+        vec![0.95, 0.05, 0.0, 0.0],
+        vec![0.20, 0.80, 0.0, 0.0],
+        vec![0.70, 0.30, 0.0, 0.0],
+        vec![0.0, 0.10, 0.90, 0.0],
+        vec![0.60, 0.0, 0.40, 0.0],
+        vec![0.10, 0.20, 0.70, 0.0],
+        vec![0.50, 0.50, 0.0, 0.0],
+        vec![0.85, 0.0, 0.0, 0.15],
+    ];
+
+    // Upsert/delete lifecycle over Tonic gRPC
+    let mut single = NativeCollection::new(col_name.into(), dim, Metric::Cosine, None, false).unwrap();
+    single.insert(docs.clone(), vecs.clone()).unwrap();
+    single.delete(&["d6".into()]).unwrap();
+
+    let extra_doc = vec![NativeDocument {
+        id: "d4".into(),
+        namespace: Some("ns_b".into()),
+        text: "rust mmap binary quantization quantum".into(),
+        metadata: serde_json::json!({"g": 1}),
+        sparse_vector: None,
+        colbert_tokens: None,
+    }];
+    let extra_vec = vec![vec![0.75, 0.05, 0.20, 0.0]];
+    single.upsert(extra_doc.clone(), extra_vec.clone()).unwrap();
+
+    assert_eq!(coord.insert_partitioned_async(col_name, docs, vecs).await.unwrap(), 8);
+    assert_eq!(coord.cluster_count_async(col_name).await.unwrap(), 8);
+    coord.delete_partitioned_async(col_name, &["d6".into()]).await.unwrap();
+    coord.upsert_partitioned_async(col_name, extra_doc, extra_vec).await.unwrap();
+    assert_eq!(coord.cluster_count_async(col_name).await.unwrap(), single.count());
+
+    // 1. Phase 1 TermStats + Phase 2 Global BM25 parity
+    let q_text = "rust quantum";
+    let net_bm25 = coord
+        .scatter_gather_query_async(col_name, None, Some(q_text), None, None, None, None, 5, false, false)
+        .await
+        .unwrap();
+    let single_bm25 = single
+        .query(None, Some(q_text), None, None, None, None, 5, false, None, 60, 1.0, 1.0, 1.0, 1.0, false)
+        .unwrap();
+
+    let net_ids: Vec<&str> = net_bm25.iter().map(|r| r.id.as_str()).collect();
+    let single_ids: Vec<&str> = single_bm25.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(net_ids, single_ids);
+    for (a, b) in net_bm25.iter().zip(single_bm25.iter()) {
+        assert!(
+            (a.score - b.score).abs() < 1e-4,
+            "Global BM25 score mismatch for {}: net={} vs single={}",
+            a.id,
+            a.score,
+            b.score
+        );
+    }
+
+    // 2. Global Coordinator-level RRF parity (Vector + BM25)
+    let q_vec = [0.80f32, 0.15, 0.05, 0.0];
+    let net_rrf = coord
+        .scatter_gather_query_async(
+            col_name,
+            Some(&q_vec),
+            Some(q_text),
+            None,
+            None,
+            None,
+            None,
+            5,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let single_rrf = single
+        .query(Some(&q_vec), Some(q_text), None, None, None, None, 5, true, None, 60, 1.0, 1.0, 1.0, 1.0, false)
+        .unwrap();
+
+    let net_rrf_ids: Vec<&str> = net_rrf.iter().map(|r| r.id.as_str()).collect();
+    let single_rrf_ids: Vec<&str> = single_rrf.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(net_rrf_ids, single_rrf_ids);
+    for (a, b) in net_rrf.iter().zip(single_rrf.iter()) {
+        assert!(
+            (a.score - b.score).abs() < 1e-4,
+            "Global RRF score mismatch for {}: net={} vs single={}",
+            a.id,
+            a.score,
+            b.score
+        );
+    }
+
+    let _ = tx0.send(true);
+    let _ = tx1.send(true);
+    let _ = tx2.send(true);
+    let _ = h0.await;
+    let _ = h1.await;
+    let _ = h2.await;
+}
+
+#[tokio::test]
+async fn test_persisted_raft_state_and_snapshot_recovery_across_restart() {
+    use _sutradb::cluster::raft::{spawn_raft_loop, RaftNode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let raft_dir = tmp.path().join("raft_node_1");
+
+    {
+        let mut node = RaftNode::open_persistent("node-1", vec![], &raft_dir).unwrap();
+        node.start_election();
+        node.become_leader();
+        assert_eq!(node.current_term, 1);
+
+        node.propose(ClusterCommand::CreateCollection {
+            name: "durable_kb".into(),
+            dimension: 4,
+            metric: "cosine".into(),
+        })
+        .unwrap();
+
+        node.propose(ClusterCommand::Insert {
+            collection: "durable_kb".into(),
+            documents: vec![NativeDocument {
+                id: "r1".into(),
+                namespace: None,
+                text: "snapshot persisted doc".into(),
+                metadata: serde_json::json!({"v": 1}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
+        })
+        .unwrap();
+
+        // Compact entries 1..=2 into snapshot
+        node.compact_snapshot(2).unwrap();
+        assert_eq!(node.snapshot_index, 2);
+        assert!(node.log.is_empty());
+
+        // Propose one more entry AFTER snapshot compaction
+        node.propose(ClusterCommand::Insert {
+            collection: "durable_kb".into(),
+            documents: vec![NativeDocument {
+                id: "r2".into(),
+                namespace: None,
+                text: "post snapshot log doc".into(),
+                metadata: serde_json::json!({"v": 2}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vectors: vec![vec![0.0, 1.0, 0.0, 0.0]],
+        })
+        .unwrap();
+        assert_eq!(node.commit_index, 3);
+        assert_eq!(node.log.len(), 1);
+
+        // Verify async Tokio heartbeat loop driver runs cleanly and exits on shutdown signal
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_c = Arc::clone(&ticks);
+        let shared = Arc::new(tokio::sync::Mutex::new(node));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let loop_handle = spawn_raft_loop(
+            Arc::clone(&shared),
+            Duration::from_millis(15),
+            Duration::from_millis(80),
+            move |_n, _role| {
+                let c = Arc::clone(&ticks_c);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(ticks.load(Ordering::Relaxed) >= 2);
+        let _ = tx.send(true);
+        let _ = loop_handle.await;
+    }
+
+    // Restart from disk and verify term, vote, snapshot, log tail, and state machine collections
+    let recovered = RaftNode::open_persistent("node-1", vec![], &raft_dir).unwrap();
+    assert_eq!(recovered.current_term, 1);
+    assert_eq!(recovered.voted_for.as_deref(), Some("node-1"));
+    assert_eq!(recovered.snapshot_index, 2);
+    assert_eq!(recovered.commit_index, 3);
+    assert_eq!(recovered.last_applied, 3);
+    assert_eq!(recovered.log.len(), 1);
+    let col = recovered.collections.get("durable_kb").unwrap();
+    assert_eq!(col.count(), 2);
+    assert!(col.get_document_by_id("r1").is_some());
+    assert!(col.get_document_by_id("r2").is_some());
+}

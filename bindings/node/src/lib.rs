@@ -14,7 +14,7 @@ use _sutradb::collection::{NativeCollection, NativeDocument, NativeSearchResult}
 use _sutradb::distance::simd::detect_simd_capabilities;
 use _sutradb::distance::Metric;
 use _sutradb::error::SutraError;
-use _sutradb::index::hnsw::HNSWConfig;
+use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
 use _sutradb::index::ivf::IVFConfig;
 use _sutradb::sparse::SparseVector;
 use _sutradb::storage::{index_sidecar_path, validate_collection_name, MmapVectorStorage, WriteAheadLog};
@@ -26,6 +26,8 @@ struct CollectionManifest {
     metric: String,
     enable_wal: bool,
 }
+
+const INSERT_CHUNK_SIZE: usize = 2048;
 
 fn sutra_err_to_napi(err: SutraError) -> Error {
     let status = match &err {
@@ -289,6 +291,7 @@ pub struct QueryOptions {
     pub colbert_weight: Option<f64>,
     pub alpha: Option<f64>,
     pub use_ann: Option<bool>,
+    pub rerank_k: Option<u32>,
 }
 
 #[napi(object)]
@@ -321,6 +324,7 @@ pub struct HnswOptions {
     pub m: Option<u32>,
     pub ef_construction: Option<u32>,
     pub ef_search: Option<u32>,
+    pub quantization: Option<String>,
 }
 
 #[napi(object)]
@@ -374,16 +378,15 @@ impl Collection {
         let opts = options.unwrap_or_default();
         let metric_str = opts.metric.as_deref().unwrap_or("cosine");
         let metric = Metric::from_str(metric_str).map_err(sutra_err_to_napi)?;
-        let enable_wal = opts.enable_wal.unwrap_or(false);
         let storage_path = opts.storage_path.map(PathBuf::from);
         let analyzer = build_analyzer(opts.analyzer);
 
-        let col = NativeCollection::with_analyzer(
+        let col = NativeCollection::with_options(
             name,
             dimension as usize,
             metric,
             storage_path,
-            enable_wal,
+            opts.enable_wal,
             analyzer,
         )
         .map_err(sutra_err_to_napi)?;
@@ -454,118 +457,156 @@ impl Collection {
             ));
         }
 
-        let mut native_docs = Vec::with_capacity(rows);
-        for i in 0..rows {
-            if ids[i].trim().is_empty() {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    format!("Document id at batch index {} cannot be empty", i),
-                ));
-            }
-            let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
-                Some(Some(val)) => {
-                    if !val.is_object() && !val.is_null() {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            format!("Document '{}' metadata must be an object", ids[i]),
-                        ));
-                    }
-                    if val.is_null() {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        val.clone()
-                    }
-                }
-                _ => Value::Object(serde_json::Map::new()),
-            };
-            let namespace = namespaces.as_ref().and_then(|n| n.get(i)).cloned().flatten();
-            let sparse_vector = match sparse_vectors.as_ref().and_then(|s| s.get(i)) {
-                Some(Some(sp_map)) => sparse_map_to_native(Some(sp_map.clone()))?,
-                _ => None,
-            };
-            let cb_toks = match colbert_tokens.as_ref().and_then(|c| c.get(i)) {
-                Some(Some(toks)) => colbert_f64_to_f32(Some(toks.clone()))?,
-                _ => None,
-            };
-
-            native_docs.push(NativeDocument {
-                id: ids[i].clone(),
-                namespace,
-                text: texts[i].clone(),
-                metadata,
-                sparse_vector,
-                colbert_tokens: cb_toks,
-            });
+        if rows == 0 {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            return Ok(guard.count() as u32);
         }
 
-        let flat_vecs = flat_slice.to_vec();
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let count = guard
-            .insert_flat(native_docs, flat_vecs)
-            .map_err(sutra_err_to_napi)?;
-        Ok(count as u32)
+        if !flat_slice.len().is_multiple_of(rows) {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "Flat vector buffer length {} is not divisible by batch size {}",
+                    flat_slice.len(),
+                    rows
+                ),
+            ));
+        }
+        let cols = flat_slice.len() / rows;
+
+        let mut final_count = 0usize;
+        for start in (0..rows).step_by(INSERT_CHUNK_SIZE) {
+            let end = (start + INSERT_CHUNK_SIZE).min(rows);
+            let chunk_len = end - start;
+            let mut native_docs = Vec::with_capacity(chunk_len);
+            for i in start..end {
+                if ids[i].trim().is_empty() {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        format!("Document id at batch index {} cannot be empty", i),
+                    ));
+                }
+                let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
+                    Some(Some(val)) => {
+                        if !val.is_object() && !val.is_null() {
+                            return Err(Error::new(
+                                Status::InvalidArg,
+                                format!("Document '{}' metadata must be an object", ids[i]),
+                            ));
+                        }
+                        if val.is_null() {
+                            Value::Object(serde_json::Map::new())
+                        } else {
+                            val.clone()
+                        }
+                    }
+                    _ => Value::Object(serde_json::Map::new()),
+                };
+                let namespace = namespaces.as_ref().and_then(|n| n.get(i)).cloned().flatten();
+                let sparse_vector = match sparse_vectors.as_ref().and_then(|s| s.get(i)) {
+                    Some(Some(sp_map)) => sparse_map_to_native(Some(sp_map.clone()))?,
+                    _ => None,
+                };
+                let cb_toks = match colbert_tokens.as_ref().and_then(|c| c.get(i)) {
+                    Some(Some(toks)) => colbert_f64_to_f32(Some(toks.clone()))?,
+                    _ => None,
+                };
+
+                native_docs.push(NativeDocument {
+                    id: ids[i].clone(),
+                    namespace,
+                    text: texts[i].clone(),
+                    metadata,
+                    sparse_vector,
+                    colbert_tokens: cb_toks,
+                });
+            }
+
+            let chunk_flat = flat_slice[start * cols..end * cols].to_vec();
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            final_count = guard
+                .insert_flat(native_docs, chunk_flat)
+                .map_err(sutra_err_to_napi)?;
+        }
+        Ok(final_count as u32)
     }
 
     #[napi]
     pub fn insert(&self, documents: Vec<DocumentInput>) -> Result<u32> {
-        let mut native_docs = Vec::with_capacity(documents.len());
-        let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(documents.len());
-
-        for doc in documents {
-            let id = doc
-                .id
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let vec_f32 = match doc.vector {
-                Either::A(arr) => {
-                    let s: &[f32] = arr.as_ref();
-                    if s.iter().any(|x| !x.is_finite()) {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            "Vector contains non-finite value (NaN or Inf)",
-                        ));
-                    }
-                    s.to_vec()
-                }
-                Either::B(vals) => f64_vec_to_f32(vals)?,
-            };
-            let metadata = match doc.metadata {
-                Some(v) if !v.is_null() => {
-                    if !v.is_object() {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            format!("Document '{}' metadata must be an object", id),
-                        ));
-                    }
-                    v
-                }
-                _ => Value::Object(serde_json::Map::new()),
-            };
-            let sparse_vector = sparse_map_to_native(doc.sparse_vector)?;
-            let colbert_tokens = colbert_f64_to_f32(doc.colbert_tokens)?;
-
-            native_docs.push(NativeDocument {
-                id,
-                namespace: doc.namespace,
-                text: doc.text.unwrap_or_default(),
-                metadata,
-                sparse_vector,
-                colbert_tokens,
-            });
-            vecs.push(vec_f32);
+        if documents.is_empty() {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            return Ok(guard.count() as u32);
         }
 
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let count = guard
-            .insert(native_docs, vecs)
-            .map_err(sutra_err_to_napi)?;
-        Ok(count as u32)
+        let mut iter = documents.into_iter();
+        let mut final_count = 0usize;
+        while iter.len() > 0 {
+            let take = iter.len().min(INSERT_CHUNK_SIZE);
+            let mut native_docs = Vec::with_capacity(take);
+            let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(take);
+
+            for doc in iter.by_ref().take(take) {
+                let id = doc
+                    .id
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let vec_f32 = match doc.vector {
+                    Either::A(arr) => {
+                        let s: &[f32] = arr.as_ref();
+                        if s.iter().any(|x| !x.is_finite()) {
+                            return Err(Error::new(
+                                Status::InvalidArg,
+                                "Vector contains non-finite value (NaN or Inf)",
+                            ));
+                        }
+                        s.to_vec()
+                    }
+                    Either::B(vals) => f64_vec_to_f32(vals)?,
+                };
+                let metadata = match doc.metadata {
+                    Some(v) if !v.is_null() => {
+                        if !v.is_object() {
+                            return Err(Error::new(
+                                Status::InvalidArg,
+                                format!("Document '{}' metadata must be an object", id),
+                            ));
+                        }
+                        v
+                    }
+                    _ => Value::Object(serde_json::Map::new()),
+                };
+                let sparse_vector = sparse_map_to_native(doc.sparse_vector)?;
+                let colbert_tokens = colbert_f64_to_f32(doc.colbert_tokens)?;
+
+                native_docs.push(NativeDocument {
+                    id,
+                    namespace: doc.namespace,
+                    text: doc.text.unwrap_or_default(),
+                    metadata,
+                    sparse_vector,
+                    colbert_tokens,
+                });
+                vecs.push(vec_f32);
+            }
+
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            final_count = guard
+                .insert(native_docs, vecs)
+                .map_err(sutra_err_to_napi)?;
+        }
+        Ok(final_count as u32)
     }
 
     #[napi]
@@ -579,16 +620,10 @@ impl Collection {
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let Some(&idx) = guard.id_to_index.get(&doc_id) else {
+        let Some(doc) = guard.get_document_by_id(&doc_id) else {
             return Ok(None);
         };
-        if idx < guard.tombstones.len() && guard.tombstones[idx] {
-            return Ok(None);
-        }
-        let Some(doc) = guard.get_document(idx) else {
-            return Ok(None);
-        };
-        let vec = guard.get_vector(idx);
+        let vec = guard.get_vector_by_id(&doc_id);
         Ok(Some(native_doc_to_js(&doc, vec.as_deref())))
     }
 
@@ -599,16 +634,11 @@ impl Collection {
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let mut out = Vec::new();
-        for i in 0..guard.documents.len() {
-            if i < guard.tombstones.len() && guard.tombstones[i] {
-                continue;
-            }
-            let Some(doc) = guard.get_document(i) else {
-                continue;
-            };
+        let (_, active_docs) = guard.list_active_documents(0, usize::MAX);
+        let mut out = Vec::with_capacity(active_docs.len());
+        for doc in active_docs {
             let vec = if include_vecs {
-                guard.get_vector(i)
+                guard.get_vector_by_id(&doc.id)
             } else {
                 None
             };
@@ -676,14 +706,14 @@ impl Collection {
         let sparse_weight = options.sparse_weight.unwrap_or(1.0) as f32;
         let colbert_weight = options.colbert_weight.unwrap_or(1.0) as f32;
         let alpha = options.alpha.map(|a| a as f32);
-        let use_ann = options.use_ann.unwrap_or(false);
+        let rerank_k = options.rerank_k.map(|k| k.max(1) as usize);
 
         let guard = self
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
         let results = guard
-            .query(
+            .query_with_options(
                 q_vec_slice,
                 options.text.as_deref(),
                 sparse_vec.as_ref(),
@@ -698,7 +728,8 @@ impl Collection {
                 bm25_weight,
                 sparse_weight,
                 colbert_weight,
-                use_ann,
+                options.use_ann,
+                rerank_k,
             )
             .map_err(sutra_err_to_napi)?;
         Ok(search_results_to_js(results))
@@ -732,6 +763,8 @@ impl Collection {
     #[napi]
     pub fn build_hnsw(&self, options: Option<HnswOptions>) -> Result<()> {
         let opts = options.unwrap_or_default();
+        let quant = HnswQuantization::from_str_opt(opts.quantization.as_deref())
+            .map_err(sutra_err_to_napi)?;
         let m = opts.m.unwrap_or(16).max(2) as usize;
         let ef_construction = opts.ef_construction.unwrap_or(200).max(4) as usize;
         let ef_search = opts.ef_search.unwrap_or(64).max(1) as usize;
@@ -748,7 +781,9 @@ impl Collection {
             .inner
             .write()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        guard.build_hnsw(Some(cfg)).map_err(sutra_err_to_napi)
+        guard
+            .build_hnsw_with_quantization(Some(cfg), quant)
+            .map_err(sutra_err_to_napi)
     }
 
     #[napi]
@@ -919,7 +954,6 @@ impl SutraDB {
         let opts = options.unwrap_or_default();
         let metric_str = opts.metric.as_deref().unwrap_or("cosine");
         let metric = Metric::from_str(metric_str).map_err(sutra_err_to_napi)?;
-        let enable_wal = opts.enable_wal.unwrap_or(false);
         let analyzer = build_analyzer(opts.analyzer);
 
         let mut map = self
@@ -930,23 +964,26 @@ impl SutraDB {
             return Err(sutra_err_to_napi(SutraError::CollectionAlreadyExists(name)));
         }
 
-        let storage_path = if let Some(ref dir) = self.persist_dir {
+        let (storage_path, enable_wal) = if let Some(ref dir) = self.persist_dir {
             let (sutra_path, wal_path, meta_path) = resolve_storage_paths(dir, &name)?;
             if sutra_path.is_file() || wal_path.is_file() || meta_path.is_file() {
                 return Err(sutra_err_to_napi(SutraError::CollectionAlreadyExists(name)));
             }
-            write_manifest(&meta_path, &name, dim as usize, metric_str, enable_wal)?;
-            Some(sutra_path)
+            let ew = opts.enable_wal.unwrap_or(true);
+            write_manifest(&meta_path, &name, dim as usize, metric_str, ew)?;
+            (Some(sutra_path), ew)
         } else {
-            opts.storage_path.map(PathBuf::from)
+            let sp = opts.storage_path.map(PathBuf::from);
+            let ew = opts.enable_wal.unwrap_or_else(|| sp.is_some());
+            (sp, ew)
         };
 
-        let col = NativeCollection::with_analyzer(
+        let col = NativeCollection::with_options(
             name.clone(),
             dim as usize,
             metric,
             storage_path,
-            enable_wal,
+            Some(enable_wal),
             analyzer,
         )
         .map_err(sutra_err_to_napi)?;
@@ -983,7 +1020,39 @@ impl SutraDB {
             None
         };
 
-        let loaded_col = if sutra_path.is_file() {
+        let lsm_dir = _sutradb::storage::lsm_dir_for_storage(&sutra_path);
+        let lsm_manifest_path = _sutradb::storage::manifest_path_for(&lsm_dir);
+
+        let loaded_col = if lsm_manifest_path.is_file() {
+            let lsm_m = _sutradb::storage::CollectionManifest::load(&lsm_manifest_path)
+                .map_err(sutra_err_to_napi)?
+                .ok_or_else(|| sutra_err_to_napi(SutraError::CollectionNotFound(name.clone())))?;
+            let dim = if lsm_m.dimension > 0 {
+                lsm_m.dimension
+            } else {
+                manifest.as_ref().map(|m| m.dimension).unwrap_or(1)
+            };
+            let metric_str = if !lsm_m.metric.is_empty() {
+                lsm_m.metric.as_str()
+            } else {
+                manifest.as_ref().map(|m| m.metric.as_str()).unwrap_or("cosine")
+            };
+            let metric = Metric::from_str(metric_str).map_err(sutra_err_to_napi)?;
+            let enable_wal = manifest
+                .as_ref()
+                .map(|m| m.enable_wal)
+                .unwrap_or_else(|| wal_path.is_file());
+            let mut col = NativeCollection::new(
+                name.clone(),
+                dim,
+                metric,
+                Some(sutra_path.clone()),
+                enable_wal,
+            )
+            .map_err(sutra_err_to_napi)?;
+            col.load(Some(&sutra_path)).map_err(sutra_err_to_napi)?;
+            col
+        } else if sutra_path.is_file() {
             let storage = MmapVectorStorage::open_lazy(&sutra_path).map_err(sutra_err_to_napi)?;
             let header = storage.header().clone();
             let dim = header.dimension as usize;
@@ -1086,16 +1155,19 @@ impl SutraDB {
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if !path.is_file() {
-                            continue;
-                        }
                         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                             continue;
                         };
-                        let candidate = fname
-                            .strip_suffix(".sutra")
-                            .or_else(|| fname.strip_suffix(".wal"))
-                            .or_else(|| fname.strip_suffix(".meta.json"));
+                        let candidate = if path.is_dir() {
+                            fname.strip_suffix(".lsm")
+                        } else if path.is_file() {
+                            fname
+                                .strip_suffix(".sutra")
+                                .or_else(|| fname.strip_suffix(".wal"))
+                                .or_else(|| fname.strip_suffix(".meta.json"))
+                        } else {
+                            None
+                        };
                         if let Some(stem) = candidate {
                             if validate_collection_name(stem).is_ok() {
                                 names.insert(stem.to_string());
@@ -1129,6 +1201,12 @@ impl SutraDB {
                         .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
                     dropped = true;
                 }
+            }
+            let lsm_dir = _sutradb::storage::lsm_dir_for_storage(&sutra_path);
+            if lsm_dir.is_dir() {
+                std::fs::remove_dir_all(&lsm_dir)
+                    .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+                dropped = true;
             }
         }
 

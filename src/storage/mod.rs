@@ -1,14 +1,21 @@
 pub mod header;
 pub mod index_file;
+pub mod manifest;
 pub mod wal;
 pub mod mmap;
+pub mod segment;
 
 pub use header::{SutraHeader, HEADER_MAGIC_V2, HEADER_MAGIC_V3, HEADER_MAGIC_V4, HEADER_SIZE};
 pub use index_file::{
     index_sidecar_path, DocDirectory, IndexStorage, PersistedDocDirectory, PersistedIndexes,
     RestoredIndexes,
 };
-pub use wal::{WriteAheadLog, WalRecord};
+pub use manifest::{
+    lsm_dir_for_storage, manifest_path_for, segments_dir_for, CollectionManifest, SegmentMeta,
+    LSM_FORMAT_VERSION,
+};
+pub use segment::{SealedSegment, SegmentBuildConfig, SegmentQueryOutput, SegmentQueryParams};
+pub use wal::{LsnWalRecord, WalRecord, WriteAheadLog};
 pub use mmap::MmapVectorStorage;
 
 use std::fs::File;
