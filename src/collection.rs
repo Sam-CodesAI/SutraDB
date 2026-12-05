@@ -565,6 +565,28 @@ impl NativeCollection {
         Ok(col)
     }
 
+    /// Creates a collection resolving `enable_wal = None` automatically to `true`
+    /// whenever a disk `storage_path` is provided (and `false` for in-memory collections).
+    pub fn with_options(
+        name: String,
+        dimension: usize,
+        metric: Metric,
+        storage_path: Option<PathBuf>,
+        enable_wal: Option<bool>,
+        analyzer: crate::bm25::Analyzer,
+    ) -> Result<Self, SutraError> {
+        let resolved_wal = enable_wal.unwrap_or_else(|| storage_path.is_some());
+        Self::with_analyzer(name, dimension, metric, storage_path, resolved_wal, analyzer)
+    }
+
+    /// Flushes and syncs any buffered WAL records to disk.
+    pub fn flush_wal(&mut self) -> Result<(), SutraError> {
+        if let Some(ref mut wal) = self.wal {
+            wal.flush()?;
+        }
+        Ok(())
+    }
+
     /// Configures maximum document capacity of the active mutable memtable before auto-flushing to an immutable segment.
     pub fn set_memtable_max_docs(&mut self, max_docs: usize) {
         self.memtable_max_docs = max_docs.max(1);
@@ -1877,6 +1899,76 @@ impl NativeCollection {
             colbert_score,
             namespace: doc.namespace.clone(),
         })
+    }
+
+    #[inline]
+    pub fn resolve_use_ann(&self, use_ann: Option<bool>) -> bool {
+        if let Some(explicit) = use_ann {
+            return explicit;
+        }
+        let mem_hnsw = !self.dirty_index
+            && self.hnsw.as_ref().is_some_and(|h| {
+                !self.vectors_evicted || h.quantization != HnswQuantization::Fp32
+            });
+        let mem_ivf = !self.dirty_index
+            && !self.vectors_evicted
+            && self.ivf.as_ref().is_some_and(|iv| iv.is_trained);
+        if mem_hnsw || mem_ivf {
+            return true;
+        }
+        self.sealed
+            .read()
+            .map(|guard| {
+                guard.iter().any(|seg| {
+                    !seg.dirty_index
+                        && (seg.hnsw.as_ref().is_some_and(|h| {
+                            !seg.vectors_evicted || h.quantization != HnswQuantization::Fp32
+                        }) || (!seg.vectors_evicted
+                            && seg.ivf.as_ref().is_some_and(|iv| iv.is_trained)))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_options(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: Option<bool>,
+        rerank_k: Option<usize>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        let effective_ann = self.resolve_use_ann(use_ann);
+        self.query_with_rerank(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            top_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
+            effective_ann,
+            rerank_k,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4799,6 +4891,14 @@ impl NativeCollection {
             }
         }
         stats
+    }
+}
+
+impl Drop for NativeCollection {
+    fn drop(&mut self) {
+        if let Some(ref mut wal) = self.wal {
+            let _ = wal.flush();
+        }
     }
 }
 

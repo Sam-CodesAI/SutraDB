@@ -3,6 +3,8 @@ Tests for persistence, binary serialization, and Write-Ahead Log (WAL).
 """
 
 from pathlib import Path
+import subprocess
+import sys
 import numpy as np
 import pytest
 from sutradb.core import SutraDB, Collection, Document
@@ -101,3 +103,71 @@ def test_snapshot_plus_wal_reload(tmp_path: Path):
     assert col_reloaded.count() == 7
     assert col_reloaded.get("base_0") is not None
     assert col_reloaded.get("wal_1") is not None
+
+
+def test_default_auto_wal_recovers_on_subprocess_exit_without_save(tmp_path: Path):
+    """Disk-backed collections enable WAL by default and survive exit without calling save()."""
+    db_dir = tmp_path / "auto_wal_db"
+    script = f"""
+import numpy as np
+from sutradb.core import SutraDB, Document
+
+db = SutraDB(persist_directory={str(db_dir)!r})
+col = db.create_collection("auto_wal_col", dimension=8)
+assert col.stats()["enable_wal"] is True
+
+col_off = db.create_collection("explicit_off", dimension=8, enable_wal=False)
+assert col_off.stats()["enable_wal"] is False
+
+docs = [
+    Document(
+        id=f"doc_{{i}}",
+        vector=np.array([1.0 if j == (i % 8) else 0.0 for j in range(8)], dtype=np.float32),
+        text=f"auto wal entry {{i}}",
+        metadata={{"idx": i}},
+    )
+    for i in range(15)
+]
+assert col.insert(docs) == 15
+# Exit deliberately without calling col.save()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+
+    db_reopened = SutraDB(persist_directory=db_dir)
+    col_reopened = db_reopened.get_collection("auto_wal_col")
+    assert col_reopened.stats()["enable_wal"] is True
+    assert col_reopened.count() == 15
+    assert col_reopened.get("doc_0") is not None
+    assert col_reopened.get("doc_14") is not None
+
+
+def test_chunked_large_batch_insert_over_5k_docs():
+    """Single-call insert of >5,000 docs chunks internally in 2,048-doc slices without OOM."""
+    n = 5_500
+    dim = 16
+    rng = np.random.default_rng(123)
+    vecs = rng.normal(size=(n, dim)).astype(np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    docs = [
+        {"id": f"chunk_{i}", "text": f"batch item {i}", "metadata": {"idx": i}}
+        for i in range(n)
+    ]
+
+    col = Collection("chunked_5500", dimension=dim, metric="cosine")
+    assert col.insert(docs, vectors=vecs) == n
+    assert col.count() == n
+
+    hits = col.query(vector=vecs[-1], top_k=3, hybrid=False)
+    assert hits[0].id == f"chunk_{n - 1}"
+
+    # Also exercise NativeCollection.insert directly with >2,048 documents
+    col_direct = Collection("chunked_native_direct", dimension=dim, metric="cosine")
+    small_n = 2_500
+    assert col_direct._native.insert(docs[:small_n], vecs[:small_n].tolist()) == small_n
+    assert col_direct.count() == small_n

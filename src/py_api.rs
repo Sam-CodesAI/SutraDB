@@ -273,16 +273,18 @@ pub struct PyNativeCollection {
     inner: Arc<RwLock<NativeCollection>>,
 }
 
+const INSERT_CHUNK_SIZE: usize = 2048;
+
 #[pymethods]
 impl PyNativeCollection {
     #[new]
-    #[pyo3(signature = (name, dimension, metric="cosine", storage_path=None, enable_wal=false, analyzer=None))]
+    #[pyo3(signature = (name, dimension, metric="cosine", storage_path=None, enable_wal=None, analyzer=None))]
     fn new(
         name: String,
         dimension: usize,
         metric: &str,
         storage_path: Option<String>,
-        enable_wal: bool,
+        enable_wal: Option<bool>,
         analyzer: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let m = Metric::from_str(metric)?;
@@ -310,10 +312,21 @@ impl PyNativeCollection {
             }
         }
         let anz = crate::bm25::Analyzer::new(config);
-        let col = NativeCollection::with_analyzer(name, dimension, m, path, enable_wal, anz)?;
+        let col = NativeCollection::with_options(name, dimension, m, path, enable_wal, anz)?;
         Ok(Self {
             inner: Arc::new(RwLock::new(col)),
         })
+    }
+
+    fn flush_wal(&self, py: Python) -> PyResult<()> {
+        py.allow_threads(|| -> Result<(), SutraError> {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| SutraError::Lock(e.to_string()))?;
+            guard.flush_wal()
+        })
+        .map_err(Into::into)
     }
 
     #[pyo3(signature = (documents, vectors))]
@@ -389,12 +402,41 @@ impl PyNativeCollection {
             }
         }
 
+        if native_docs.len() != vecs.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Batch length mismatch: documents={}, vectors={}",
+                native_docs.len(),
+                vecs.len()
+            )));
+        }
+        if native_docs.len() <= INSERT_CHUNK_SIZE {
+            return py
+                .allow_threads(|| -> Result<usize, SutraError> {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|e| SutraError::Lock(e.to_string()))?;
+                    guard.insert(native_docs, vecs)
+                })
+                .map_err(Into::into);
+        }
+
         py.allow_threads(|| -> Result<usize, SutraError> {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.insert(native_docs, vecs)
+            let mut docs_iter = native_docs.into_iter();
+            let mut vecs_iter = vecs.into_iter();
+            let mut count = 0usize;
+            while docs_iter.len() > 0 {
+                let chunk_docs: Vec<NativeDocument> =
+                    docs_iter.by_ref().take(INSERT_CHUNK_SIZE).collect();
+                let chunk_vecs: Vec<Vec<f32>> =
+                    vecs_iter.by_ref().take(INSERT_CHUNK_SIZE).collect();
+                let mut guard = self
+                    .inner
+                    .write()
+                    .map_err(|e| SutraError::Lock(e.to_string()))?;
+                count = guard.insert(chunk_docs, chunk_vecs)?;
+            }
+            Ok(count)
         })
         .map_err(Into::into)
     }
@@ -424,53 +466,76 @@ impl PyNativeCollection {
                 texts.len()
             )));
         }
-
-        let flat_vecs: Vec<f32> = if cols == 0 {
-            Vec::new()
-        } else if let Ok(slice) = vectors.as_slice() {
-            slice.to_vec()
-        } else {
-            let mut buf = Vec::with_capacity(rows * cols);
-            for r in view.rows() {
-                buf.extend(r.iter().copied());
-            }
-            buf
-        };
-
-        let mut native_docs = Vec::with_capacity(rows);
-        for i in 0..rows {
-            let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
-                Some(obj) => py_any_to_json(py, obj)?,
-                None => Value::Object(serde_json::Map::new()),
-            };
-            let namespace = namespaces.as_ref().and_then(|n| n.get(i).cloned()).flatten();
-            let sparse_vector = match sparse_vectors.as_ref().and_then(|s| s.get(i)) {
-                Some(Some(sp_obj)) => parse_sparse_py(sp_obj)?,
-                _ => None,
-            };
-            let cb_toks = colbert_tokens
-                .as_ref()
-                .and_then(|c| c.get(i).cloned())
-                .flatten();
-
-            native_docs.push(NativeDocument {
-                id: ids[i].clone(),
-                namespace,
-                text: texts[i].clone(),
-                metadata,
-                sparse_vector,
-                colbert_tokens: cb_toks,
-            });
+        if view.iter().any(|x| !x.is_finite()) {
+            return Err(SutraError::InvalidQuery(
+                "Vector contains non-finite value (NaN or Inf)".into(),
+            )
+            .into());
         }
 
-        py.allow_threads(|| -> Result<usize, SutraError> {
-            let mut guard = self
+        let flat_slice = vectors.as_slice().ok();
+        let mut final_count = 0usize;
+        for start in (0..rows).step_by(INSERT_CHUNK_SIZE) {
+            let end = (start + INSERT_CHUNK_SIZE).min(rows);
+            let chunk_len = end - start;
+            let chunk_flat: Vec<f32> = if cols == 0 {
+                Vec::new()
+            } else if let Some(slice) = flat_slice {
+                slice[start * cols..end * cols].to_vec()
+            } else {
+                let mut buf = Vec::with_capacity(chunk_len * cols);
+                for i in start..end {
+                    let row = view.row(i);
+                    buf.extend(row.iter().copied());
+                }
+                buf
+            };
+
+            let mut native_docs = Vec::with_capacity(chunk_len);
+            for i in start..end {
+                let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
+                    Some(obj) => py_any_to_json(py, obj)?,
+                    None => Value::Object(serde_json::Map::new()),
+                };
+                let namespace = namespaces.as_ref().and_then(|n| n.get(i).cloned()).flatten();
+                let sparse_vector = match sparse_vectors.as_ref().and_then(|s| s.get(i)) {
+                    Some(Some(sp_obj)) => parse_sparse_py(sp_obj)?,
+                    _ => None,
+                };
+                let cb_toks = colbert_tokens
+                    .as_ref()
+                    .and_then(|c| c.get(i).cloned())
+                    .flatten();
+
+                native_docs.push(NativeDocument {
+                    id: ids[i].clone(),
+                    namespace,
+                    text: texts[i].clone(),
+                    metadata,
+                    sparse_vector,
+                    colbert_tokens: cb_toks,
+                });
+            }
+
+            final_count = py
+                .allow_threads(|| -> Result<usize, SutraError> {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|e| SutraError::Lock(e.to_string()))?;
+                    guard.insert_flat(native_docs, chunk_flat)
+                })
+                .map_err(PyErr::from)?;
+        }
+
+        if rows == 0 {
+            let guard = self
                 .inner
-                .write()
-                .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.insert_flat(native_docs, flat_vecs)
-        })
-        .map_err(Into::into)
+                .read()
+                .map_err(|e| PyErr::from(SutraError::Lock(e.to_string())))?;
+            final_count = guard.count();
+        }
+        Ok(final_count)
     }
 
     #[pyo3(signature = (documents, vectors))]
@@ -705,7 +770,7 @@ impl PyNativeCollection {
         sparse_weight=1.0,
         colbert_weight=1.0,
         alpha=None,
-        use_ann=false,
+        use_ann=None,
         rerank_k=None
     ))]
     fn query(
@@ -725,7 +790,7 @@ impl PyNativeCollection {
         sparse_weight: f32,
         colbert_weight: f32,
         alpha: Option<f32>,
-        use_ann: bool,
+        use_ann: Option<bool>,
         rerank_k: Option<usize>,
     ) -> PyResult<Vec<PyObject>> {
         let vector_vec = vector.map(|v| extract_vector_1d(&v)).transpose()?;
@@ -743,7 +808,7 @@ impl PyNativeCollection {
                 .inner
                 .read()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.query_with_rerank(
+            guard.query_with_options(
                 vector_vec.as_deref(),
                 text,
                 sparse_vec.as_ref(),

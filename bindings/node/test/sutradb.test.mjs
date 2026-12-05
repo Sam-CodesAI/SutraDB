@@ -478,3 +478,82 @@ test("Quantized HNSW (SQ8 and BQ) with evicted FP32 + rerankK + cold restart par
     );
   }
 });
+
+test("Auto-WAL recovery without save(), auto-ANN query routing, and 5k+ chunked inserts", (t) => {
+  const dir = makeTempDir("sutradb-node-ux-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Auto-WAL on disk without calling save() + explicit enableWal: false honored
+  {
+    const db1 = new SutraDB(dir);
+    const col1 = db1.createCollection("node_auto_wal", 8, { metric: "cosine" });
+    assert.equal(col1.stats().enable_wal, true);
+
+    const colOff = db1.createCollection("node_wal_off", 8, { enableWal: false });
+    assert.equal(colOff.stats().enable_wal, false);
+
+    col1.insertBatch(
+      new Float32Array([
+        1, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 0, 0, 0, 0, 0,
+      ]),
+      ["w1", "w2"],
+      ["wal durable one", "wal durable two"]
+    );
+    // Drop without calling col1.save()
+  }
+
+  {
+    const db2 = new SutraDB(dir);
+    const recovered = db2.getCollection("node_auto_wal");
+    assert.equal(recovered.count(), 2);
+    assert.ok(recovered.get("w1"));
+    assert.ok(recovered.get("w2"));
+  }
+
+  // 2. Chunked 5,500-doc insertBatch + 2,500-doc insert + auto-ANN without useAnn flag
+  const memDb = new SutraDB(null);
+  const col = memDb.createCollection("node_chunked_ann", 8, { metric: "cosine" });
+  assert.equal(col.stats().enable_wal, false);
+
+  const n = 5500;
+  const dim = 8;
+  const flat = new Float32Array(n * dim);
+  const ids = [];
+  const texts = [];
+  for (let i = 0; i < n; i++) {
+    const raw = new Float32Array(dim);
+    raw[i % dim] = 1.0;
+    raw[(i * 3 + 1) % dim] += (i + 1) * 0.0001;
+    const unit = l2Normalize(raw);
+    flat.set(unit, i * dim);
+    ids.push(`c_${i}`);
+    texts.push(`chunked node doc ${i}`);
+  }
+  assert.equal(col.insertBatch(flat, ids, texts), n);
+  assert.equal(col.count(), n);
+
+  col.buildHnsw({ m: 16, efConstruction: 80, efSearch: 64 });
+  const qVec = flat.slice((n - 1) * dim, n * dim);
+  const autoHits = col.query({ vector: qVec, topK: 5, hybrid: false });
+  const annHits = col.query({ vector: qVec, topK: 5, hybrid: false, useAnn: true });
+  const exactHits = col.query({ vector: qVec, topK: 5, hybrid: false, useAnn: false });
+  assert.deepEqual(
+    autoHits.map((h) => h.id),
+    annHits.map((h) => h.id)
+  );
+  assert.equal(exactHits[0].id, `c_${n - 1}`);
+
+  // Also test >2,048 objects via insert()
+  const colObj = memDb.createCollection("node_chunk_obj", 4, { metric: "cosine" });
+  const objDocs = [];
+  for (let i = 0; i < 2500; i++) {
+    objDocs.push({
+      id: `o_${i}`,
+      vector: [1, 0, 0, i * 0.001],
+      text: `obj doc ${i}`,
+    });
+  }
+  assert.equal(colObj.insert(objDocs), 2500);
+  assert.equal(colObj.count(), 2500);
+});

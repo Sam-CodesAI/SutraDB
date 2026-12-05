@@ -432,6 +432,7 @@ def scenario_2_sigkill_torture() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="sutra_stress_s2_") as tmp:
         data_dir = Path(tmp)
         acked_alive: Set[str] = set()
+        inflight_bg: Set[str] = set()
         deleted_ids: Set[str] = set()
         total_acked_batches = 0
 
@@ -446,19 +447,29 @@ def scenario_2_sigkill_torture() -> Dict[str, Any]:
                         )
                         assert rc.status_code in (200, 201), rc.text
                     else:
-                        # Verify everything acknowledged before prior SIGKILL survived!
-                        st = client.get(f"{srv.bridge_url}/collections/wal_torture/stats").json()
-                        assert st["count"] == len(acked_alive), (
-                            f"Cycle {cycle} recovery count mismatch: got {st['count']}, expected {len(acked_alive)}"
-                        )
-                        # Verify every single surviving doc ID + absence of deleted IDs
+                        # Verify 100% of prior HTTP-200 acked docs survived and 0 deleted docs resurrected.
+                        # Any single un-acked in-flight bg_c* request that synced to WAL before SIGKILL
+                        # is also a valid durable commit (and gets promoted into acked_alive for next cycle).
                         r_docs = client.get(
                             f"{srv.bridge_url}/collections/wal_torture/documents?limit=10000&offset=0"
                         )
                         assert r_docs.status_code == 200
                         recovered_ids = {d["id"] for d in r_docs.json()["documents"]}
-                        assert recovered_ids == acked_alive, (
-                            f"Cycle {cycle} missing={len(acked_alive - recovered_ids)} extra={len(recovered_ids - acked_alive)}"
+                        missing = acked_alive - recovered_ids
+                        extra = recovered_ids - acked_alive
+                        assert not missing, f"Cycle {cycle} LOST acked docs: {sorted(missing)}"
+                        assert extra <= inflight_bg, (
+                            f"Cycle {cycle} unexpected extra docs (not in-flight bg): {sorted(extra - inflight_bg)}"
+                        )
+                        assert not (recovered_ids & deleted_ids), (
+                            f"Cycle {cycle} GHOST deleted docs resurrected: {sorted(recovered_ids & deleted_ids)}"
+                        )
+                        acked_alive.update(extra)
+                        inflight_bg.clear()
+
+                        st = client.get(f"{srv.bridge_url}/collections/wal_torture/stats").json()
+                        assert st["count"] == len(acked_alive), (
+                            f"Cycle {cycle} recovery count mismatch: got {st['count']}, expected {len(acked_alive)}"
                         )
 
                     # Stream synchronous acked inserts + deletes while background writer runs
@@ -500,6 +511,7 @@ def scenario_2_sigkill_torture() -> Dict[str, Any]:
                             while not stop_bg:
                                 did = f"bg_c{cycle}_{idx}"
                                 vec = (rng.normal(size=dim).astype(np.float32)).tolist()
+                                inflight_bg.add(did)
                                 try:
                                     resp = bgc.post(
                                         f"{srv.bridge_url}/collections/wal_torture/insert",
@@ -525,19 +537,24 @@ def scenario_2_sigkill_torture() -> Dict[str, Any]:
         final_srv = start_server(data_dir)
         try:
             with httpx.Client(timeout=10.0) as client:
+                r_all = client.get(
+                    f"{final_srv.bridge_url}/collections/wal_torture/documents?limit=10000&offset=0"
+                )
+                assert r_all.status_code == 200
+                recovered_ids = {d["id"] for d in r_all.json()["documents"]}
+                missing = acked_alive - recovered_ids
+                extra = recovered_ids - acked_alive
+                assert not missing, f"Final cycle LOST acked docs: {sorted(missing)}"
+                assert extra <= inflight_bg, f"Final cycle unexpected extra docs: {sorted(extra - inflight_bg)}"
+                assert not (recovered_ids & deleted_ids)
+                acked_alive.update(extra)
+
                 r_st = client.get(f"{final_srv.bridge_url}/collections/wal_torture/stats")
                 assert r_st.status_code == 200
                 final_count = r_st.json()["count"]
                 assert final_count == len(acked_alive), (
                     f"Final count {final_count} != acked {len(acked_alive)}"
                 )
-                r_all = client.get(
-                    f"{final_srv.bridge_url}/collections/wal_torture/documents?limit=10000&offset=0"
-                )
-                assert r_all.status_code == 200
-                recovered_ids = {d["id"] for d in r_all.json()["documents"]}
-                assert recovered_ids == acked_alive
-                assert not (recovered_ids & deleted_ids)
                 # Ensure queries work post-recovery
                 qv = rng.normal(size=dim).astype(np.float32)
                 qv /= np.linalg.norm(qv) + 1e-12

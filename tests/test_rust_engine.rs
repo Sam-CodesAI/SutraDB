@@ -4291,3 +4291,191 @@ fn test_quantized_hnsw_multi_segment_lsm_sq8_and_bq() {
         assert_eq!(pre_load_ids, post_load_ids);
     }
 }
+
+#[test]
+fn test_with_options_auto_wal_on_disk_recovers_without_save_and_honors_explicit_false() {
+    use _sutradb::bm25::Analyzer;
+
+    let tmp = tempdir().unwrap();
+    let auto_path = tmp.path().join("auto_wal.sutra");
+    {
+        let mut col = NativeCollection::with_options(
+            "auto_wal".to_string(),
+            8,
+            Metric::Cosine,
+            Some(auto_path.clone()),
+            None,
+            Analyzer::default(),
+        )
+        .unwrap();
+        assert_eq!(col.stats()["enable_wal"], json!(true));
+        let docs: Vec<NativeDocument> = (0..12)
+            .map(|i| NativeDocument {
+                id: format!("d_{i}"),
+                namespace: None,
+                text: format!("durable doc {i}"),
+                metadata: json!({"idx": i}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..12)
+            .map(|i| {
+                let mut v = vec![0.0f32; 8];
+                v[i % 8] = 1.0;
+                v
+            })
+            .collect();
+        assert_eq!(col.insert(docs, vecs).unwrap(), 12);
+        // Drop without calling save(): Drop flushes WAL and fresh open recovers 100% of docs.
+    }
+
+    let reopened = NativeCollection::with_options(
+        "auto_wal".to_string(),
+        8,
+        Metric::Cosine,
+        Some(auto_path),
+        None,
+        Analyzer::default(),
+    )
+    .unwrap();
+    assert_eq!(reopened.stats()["enable_wal"], json!(true));
+    assert_eq!(reopened.count(), 12);
+    assert!(reopened.doc_locator.contains_key("d_11"));
+
+    let explicit_off = NativeCollection::with_options(
+        "wal_off_disk".to_string(),
+        8,
+        Metric::Cosine,
+        Some(tmp.path().join("wal_off.sutra")),
+        Some(false),
+        Analyzer::default(),
+    )
+    .unwrap();
+    assert_eq!(explicit_off.stats()["enable_wal"], json!(false));
+
+    let in_mem = NativeCollection::with_options(
+        "mem_auto".to_string(),
+        8,
+        Metric::Cosine,
+        None,
+        None,
+        Analyzer::default(),
+    )
+    .unwrap();
+    assert_eq!(in_mem.stats()["enable_wal"], json!(false));
+}
+
+#[test]
+fn test_query_with_options_auto_ann_and_explicit_false() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    let dim = 16;
+    let n = 120;
+    let mut col =
+        NativeCollection::new("auto_ann".into(), dim, Metric::Cosine, None, false).unwrap();
+
+    let mut docs = Vec::with_capacity(n);
+    let mut vecs = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut v = vec![0.0f32; dim];
+        v[i % dim] = 1.0;
+        v[(i * 5 + 1) % dim] += 0.25;
+        v[(i + 7) % dim] += (i as f32 + 1.0) * 0.01;
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        docs.push(NativeDocument {
+            id: format!("a_{i}"),
+            namespace: None,
+            text: format!("ann document {i}"),
+            metadata: json!({"i": i}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        });
+        vecs.push(v);
+    }
+    col.insert(docs, vecs.clone()).unwrap();
+
+    // No index built yet -> resolve_use_ann(None) is false (brute force fallback)
+    assert!(!col.resolve_use_ann(None));
+    let before = col
+        .query_with_options(
+            Some(&vecs[42]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(before[0].id, "a_42");
+
+    // Once HNSW is built, None automatically routes through ANN while Some(false) keeps brute force
+    col.build_hnsw_with_quantization(
+        Some(HNSWConfig {
+            m: 16,
+            ef_construction: 100,
+            ef_search: 64,
+            ..Default::default()
+        }),
+        HnswQuantization::Fp32,
+    )
+    .unwrap();
+    assert!(col.resolve_use_ann(None));
+    assert!(!col.resolve_use_ann(Some(false)));
+
+    let auto_hits = col
+        .query_with_options(
+            Some(&vecs[42]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    let exact_hits = col
+        .query_with_options(
+            Some(&vecs[42]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            Some(false),
+            None,
+        )
+        .unwrap();
+    assert_eq!(auto_hits[0].id, "a_42");
+    assert_eq!(exact_hits[0].id, "a_42");
+}
