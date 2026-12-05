@@ -7,7 +7,7 @@ Native `napi-rs` bindings for **SutraDB** (embedded Rust SIMD vector + BM25 + WA
 ## Install
 
 ```bash
-npm install sutradb-core@6.0.0
+npm install sutradb-core@6.0.1
 ```
 
 ---
