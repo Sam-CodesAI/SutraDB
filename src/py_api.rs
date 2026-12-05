@@ -35,6 +35,11 @@ fn py_any_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if obj.is_instance_of::<PyFloat>() {
         let f = obj.extract::<f64>()?;
+        if !f.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Metadata float value must be finite (NaN/Inf not allowed)",
+            ));
+        }
         return Ok(serde_json::Number::from_f64(f)
             .map(Value::Number)
             .unwrap_or(Value::Null));
@@ -85,6 +90,11 @@ fn py_any_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Value> {
             }
         } else if name.starts_with("float") {
             if let Ok(f) = obj.extract::<f64>() {
+                if !f.is_finite() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "Metadata float value must be finite (NaN/Inf not allowed)",
+                    ));
+                }
                 return Ok(serde_json::Number::from_f64(f)
                     .map(Value::Number)
                     .unwrap_or(Value::Null));
@@ -92,12 +102,14 @@ fn py_any_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         }
     }
 
-    if let Ok(json_str) = py.import("json")?.call_method1("dumps", (obj,))?.extract::<String>() {
-        if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
-            return Ok(v);
-        }
-    }
-    Ok(Value::Null)
+    let json_mod = py.import("json")?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("allow_nan", false)?;
+    let json_str = json_mod
+        .call_method("dumps", (obj,), Some(&kwargs))?
+        .extract::<String>()?;
+    serde_json::from_str::<Value>(&json_str)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON metadata: {}", e)))
 }
 
 fn json_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
@@ -147,41 +159,85 @@ fn sparse_key_to_u32(key: &str) -> u32 {
     h | 0x8000_0000
 }
 
-fn parse_sparse_py(item: &Bound<'_, PyAny>) -> PyResult<Option<crate::sparse::SparseVector>> {
+fn parse_sparse_entry(k: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<(u32, f32)> {
+    if v.is_instance_of::<PyBool>() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "sparse_vector value must be a finite number, not bool",
+        ));
+    }
+    let val = v.extract::<f32>()?;
+    if !val.is_finite() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "sparse_vector value must be a finite number",
+        ));
+    }
+    if k.is_instance_of::<PyBool>() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "sparse_vector key must be int or str, not bool",
+        ));
+    }
+    let idx = if let Ok(i) = k.extract::<i64>() {
+        if i < 0 || i > u32::MAX as i64 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "sparse_vector index out of range",
+            ));
+        }
+        i as u32
+    } else if let Ok(s) = k.extract::<String>() {
+        sparse_key_to_u32(&s)
+    } else {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "sparse_vector key must be int or str",
+        ));
+    };
+    Ok((idx, val))
+}
+
+fn parse_sparse_py(py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<Option<crate::sparse::SparseVector>> {
     if item.is_none() {
         return Ok(None);
     }
+    let mut pairs: Vec<(u32, f32)>;
     if let Ok(dict) = item.downcast::<PyDict>() {
-        let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(dict.len());
+        pairs = Vec::with_capacity(dict.len());
         for (k, v) in dict.iter() {
-            let val = v.extract::<f32>()?;
-            if !val.is_finite() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "sparse_vector value must be a finite number",
-                ));
-            }
-            let idx = if let Ok(i) = k.extract::<i64>() {
-                if i < 0 || i > u32::MAX as i64 {
+            pairs.push(parse_sparse_entry(&k, &v)?);
+        }
+    } else {
+        let abc_mapping = py.import("collections.abc")?.getattr("Mapping")?;
+        if !item.is_instance(&abc_mapping)? {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "sparse_vector must be a mapping or None",
+            ));
+        }
+        let items_obj = item.call_method0("items")?;
+        pairs = Vec::new();
+        for entry in items_obj.try_iter()? {
+            let pair = entry?;
+            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair.extract()?;
+            pairs.push(parse_sparse_entry(&k, &v)?);
+        }
+    }
+    pairs.sort_by_key(|p| p.0);
+    // Merge duplicate indices (e.g. mixed int/str keys like 1 and "1") deterministically
+    let mut idxs: Vec<u32> = Vec::with_capacity(pairs.len());
+    let mut vals: Vec<f32> = Vec::with_capacity(pairs.len());
+    for (idx, val) in pairs {
+        if idxs.last().copied() == Some(idx) {
+            if let Some(last_v) = vals.last_mut() {
+                *last_v += val;
+                if !last_v.is_finite() {
                     return Err(pyo3::exceptions::PyValueError::new_err(
-                        "sparse_vector index out of range",
+                        "sparse_vector merged value overflows f32",
                     ));
                 }
-                i as u32
-            } else if let Ok(s) = k.extract::<String>() {
-                sparse_key_to_u32(&s)
-            } else {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "sparse_vector key must be int or str",
-                ));
-            };
-            pairs.push((idx, val));
+            }
+        } else {
+            idxs.push(idx);
+            vals.push(val);
         }
-        pairs.sort_by_key(|p| p.0);
-        let idxs = pairs.iter().map(|p| p.0).collect();
-        let vals = pairs.iter().map(|p| p.1).collect();
-        return Ok(Some(crate::sparse::SparseVector::try_new(idxs, vals)?));
     }
-    Ok(None)
+    Ok(Some(crate::sparse::SparseVector::try_new(idxs, vals)?))
 }
 
 fn extract_vectors_2d(vectors: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f32>>> {
@@ -287,6 +343,11 @@ impl PyNativeCollection {
         enable_wal: Option<bool>,
         analyzer: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        if dimension == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Collection dimension must be > 0",
+            ));
+        }
         let m = Metric::from_str(metric)?;
         let path = storage_path.map(PathBuf::from);
 
@@ -341,28 +402,42 @@ impl PyNativeCollection {
 
         for item in documents {
             if let Ok(d) = item.downcast::<PyDict>() {
-                let id = d
-                    .get_item("id")?
-                    .map(|v| v.extract::<String>())
-                    .transpose()?
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let text = d
-                    .get_item("text")?
-                    .map(|v| v.extract::<String>())
-                    .transpose()?
-                    .unwrap_or_default();
+                let id = match d.get_item("id")? {
+                    Some(v) if !v.is_none() => {
+                        let s = v.extract::<String>()?;
+                        if s.trim().is_empty() {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "Document id must be a non-empty string",
+                            ));
+                        }
+                        s
+                    }
+                    _ => uuid::Uuid::new_v4().to_string(),
+                };
+                let text = match d.get_item("text")? {
+                    Some(v) if !v.is_none() => v.extract::<String>()?,
+                    _ => String::new(),
+                };
                 let namespace = d
                     .get_item("namespace")?
                     .map(|v| v.extract::<Option<String>>())
                     .transpose()?
                     .flatten();
-                let metadata_val = if let Some(meta_item) = d.get_item("metadata")? {
-                    py_any_to_json(py, &meta_item)?
-                } else {
-                    Value::Object(serde_json::Map::new())
+                let metadata_val = match d.get_item("metadata")? {
+                    Some(meta_item) if !meta_item.is_none() => {
+                        let val = py_any_to_json(py, &meta_item)?;
+                        if !val.is_object() {
+                            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                                "Document '{}' metadata must be a mapping/dict",
+                                id
+                            )));
+                        }
+                        val
+                    }
+                    _ => Value::Object(serde_json::Map::new()),
                 };
                 let sparse_vec = if let Some(sp_item) = d.get_item("sparse_vector")? {
-                    parse_sparse_py(&sp_item)?
+                    parse_sparse_py(py, &sp_item)?
                 } else {
                     None
                 };
@@ -383,12 +458,33 @@ impl PyNativeCollection {
             } else {
                 // Support Python Document dataclass / objects directly without building intermediate PyDicts
                 let id = item.getattr("id")?.extract::<String>()?;
-                let text = item.getattr("text")?.extract::<String>()?;
+                if id.trim().is_empty() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "Document id must be a non-empty string",
+                    ));
+                }
+                let text_obj = item.getattr("text")?;
+                let text = if text_obj.is_none() {
+                    String::new()
+                } else {
+                    text_obj.extract::<String>()?
+                };
                 let namespace = item.getattr("namespace")?.extract::<Option<String>>()?;
                 let meta_obj = item.getattr("metadata")?;
-                let metadata_val = py_any_to_json(py, &meta_obj)?;
+                let metadata_val = if meta_obj.is_none() {
+                    Value::Object(serde_json::Map::new())
+                } else {
+                    let val = py_any_to_json(py, &meta_obj)?;
+                    if !val.is_object() {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "Document '{}' metadata must be a mapping/dict",
+                            id
+                        )));
+                    }
+                    val
+                };
                 let sp_obj = item.getattr("sparse_vector")?;
-                let sparse_vec = parse_sparse_py(&sp_obj)?;
+                let sparse_vec = parse_sparse_py(py, &sp_obj)?;
                 let cb_obj = item.getattr("colbert_tokens")?;
                 let colbert_tokens = cb_obj.extract::<Option<Vec<Vec<f32>>>>()?;
                 native_docs.push(NativeDocument {
@@ -409,31 +505,82 @@ impl PyNativeCollection {
                 vecs.len()
             )));
         }
-        if native_docs.len() <= INSERT_CHUNK_SIZE {
-            return py
-                .allow_threads(|| -> Result<usize, SutraError> {
-                    let mut guard = self
-                        .inner
-                        .write()
-                        .map_err(|e| SutraError::Lock(e.to_string()))?;
-                    guard.insert(native_docs, vecs)
-                })
-                .map_err(Into::into);
-        }
 
         py.allow_threads(|| -> Result<usize, SutraError> {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| SutraError::Lock(e.to_string()))?;
+            if native_docs.is_empty() {
+                return Ok(guard.count());
+            }
+
+            // Upfront validation across ALL docs & vectors before chunk 0 mutates state or WAL.
+            let expected_dim = guard.dimension;
+            for (doc, vec) in native_docs.iter().zip(vecs.iter()) {
+                if vec.len() != expected_dim {
+                    return Err(SutraError::DimensionMismatch {
+                        expected: expected_dim,
+                        got: vec.len(),
+                    });
+                }
+                if vec.iter().any(|x| !x.is_finite()) {
+                    return Err(SutraError::InvalidQuery(
+                        "Vector contains non-finite value (NaN or Inf)".into(),
+                    ));
+                }
+                if let Some(ref sv) = doc.sparse_vector {
+                    if sv.indices.len() != sv.values.len() {
+                        return Err(SutraError::DimensionMismatch {
+                            expected: sv.indices.len(),
+                            got: sv.values.len(),
+                        });
+                    }
+                    if sv.values.iter().any(|x| !x.is_finite()) {
+                        return Err(SutraError::InvalidQuery(
+                            "Sparse vector contains non-finite value (NaN or Inf)".into(),
+                        ));
+                    }
+                }
+                if let Some(ref tokens) = doc.colbert_tokens {
+                    for tok in tokens {
+                        if tok.len() != expected_dim {
+                            return Err(SutraError::DimensionMismatch {
+                                expected: expected_dim,
+                                got: tok.len(),
+                            });
+                        }
+                        if tok.iter().any(|x| !x.is_finite()) {
+                            return Err(SutraError::InvalidQuery(
+                                "ColBERT token vector contains non-finite value (NaN or Inf)".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if guard.use_pq {
+                if let Some(ref cb) = guard.pq_codebook {
+                    if cb.dimension != expected_dim {
+                        return Err(SutraError::DimensionMismatch {
+                            expected: cb.dimension,
+                            got: expected_dim,
+                        });
+                    }
+                }
+            }
+
+            if native_docs.len() <= INSERT_CHUNK_SIZE {
+                return guard.insert(native_docs, vecs);
+            }
+
             let mut docs_iter = native_docs.into_iter();
             let mut vecs_iter = vecs.into_iter();
-            let mut count = 0usize;
+            let mut count = guard.count();
             while docs_iter.len() > 0 {
                 let chunk_docs: Vec<NativeDocument> =
                     docs_iter.by_ref().take(INSERT_CHUNK_SIZE).collect();
                 let chunk_vecs: Vec<Vec<f32>> =
                     vecs_iter.by_ref().take(INSERT_CHUNK_SIZE).collect();
-                let mut guard = self
-                    .inner
-                    .write()
-                    .map_err(|e| SutraError::Lock(e.to_string()))?;
                 count = guard.insert(chunk_docs, chunk_vecs)?;
             }
             Ok(count)
@@ -466,6 +613,43 @@ impl PyNativeCollection {
                 texts.len()
             )));
         }
+        if let Some(ref m) = metadatas {
+            if m.len() != rows {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Batch length mismatch: vectors={}, metadatas={}",
+                    rows,
+                    m.len()
+                )));
+            }
+        }
+        if let Some(ref ns) = namespaces {
+            if ns.len() != rows {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Batch length mismatch: vectors={}, namespaces={}",
+                    rows,
+                    ns.len()
+                )));
+            }
+        }
+        if let Some(ref sp) = sparse_vectors {
+            if sp.len() != rows {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Batch length mismatch: vectors={}, sparse_vectors={}",
+                    rows,
+                    sp.len()
+                )));
+            }
+        }
+        if let Some(ref cb) = colbert_tokens {
+            if cb.len() != rows {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Batch length mismatch: vectors={}, colbert_tokens={}",
+                    rows,
+                    cb.len()
+                )));
+            }
+        }
+
         if view.iter().any(|x| !x.is_finite()) {
             return Err(SutraError::InvalidQuery(
                 "Vector contains non-finite value (NaN or Inf)".into(),
@@ -473,14 +657,114 @@ impl PyNativeCollection {
             .into());
         }
 
+        if rows == 0 {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|e| PyErr::from(SutraError::Lock(e.to_string())))?;
+            if cols != 0 && cols != guard.dimension {
+                return Err(SutraError::DimensionMismatch {
+                    expected: guard.dimension,
+                    got: cols,
+                }
+                .into());
+            }
+            return Ok(guard.count());
+        }
+
+        let expected_dim = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|e| PyErr::from(SutraError::Lock(e.to_string())))?;
+            if cols != guard.dimension {
+                return Err(SutraError::DimensionMismatch {
+                    expected: guard.dimension,
+                    got: cols,
+                }
+                .into());
+            }
+            if guard.use_pq {
+                if let Some(ref cb) = guard.pq_codebook {
+                    if cb.dimension != guard.dimension {
+                        return Err(SutraError::DimensionMismatch {
+                            expected: cb.dimension,
+                            got: guard.dimension,
+                        }
+                        .into());
+                    }
+                }
+            }
+            guard.dimension
+        };
+
+        // Parse and validate ALL documents BEFORE mutating chunk 0 so any error in chunk > 0 is atomic.
+        let mut all_docs = Vec::with_capacity(rows);
+        for i in 0..rows {
+            if ids[i].trim().is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Document id at batch index {} cannot be empty",
+                    i
+                )));
+            }
+            let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
+                Some(obj) if !obj.is_none() => {
+                    let val = py_any_to_json(py, obj)?;
+                    if !val.is_object() {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "Document '{}' metadata must be a mapping/dict",
+                            ids[i]
+                        )));
+                    }
+                    val
+                }
+                _ => Value::Object(serde_json::Map::new()),
+            };
+            let namespace = namespaces.as_ref().and_then(|n| n.get(i).cloned()).flatten();
+            let sparse_vector = match sparse_vectors.as_ref().and_then(|s| s.get(i)) {
+                Some(Some(sp_obj)) => parse_sparse_py(py, sp_obj)?,
+                _ => None,
+            };
+            let cb_toks = colbert_tokens
+                .as_ref()
+                .and_then(|c| c.get(i).cloned())
+                .flatten();
+            if let Some(ref tokens) = cb_toks {
+                for tok in tokens {
+                    if tok.len() != expected_dim {
+                        return Err(SutraError::DimensionMismatch {
+                            expected: expected_dim,
+                            got: tok.len(),
+                        }
+                        .into());
+                    }
+                    if tok.iter().any(|x| !x.is_finite()) {
+                        return Err(SutraError::InvalidQuery(
+                            "ColBERT token vector contains non-finite value (NaN or Inf)".into(),
+                        )
+                        .into());
+                    }
+                }
+            }
+
+            all_docs.push(NativeDocument {
+                id: ids[i].clone(),
+                namespace,
+                text: texts[i].clone(),
+                metadata,
+                sparse_vector,
+                colbert_tokens: cb_toks,
+            });
+        }
+
         let flat_slice = vectors.as_slice().ok();
+        let mut docs_iter = all_docs.into_iter();
         let mut final_count = 0usize;
         for start in (0..rows).step_by(INSERT_CHUNK_SIZE) {
             let end = (start + INSERT_CHUNK_SIZE).min(rows);
             let chunk_len = end - start;
-            let chunk_flat: Vec<f32> = if cols == 0 {
-                Vec::new()
-            } else if let Some(slice) = flat_slice {
+            let chunk_docs: Vec<NativeDocument> = docs_iter.by_ref().take(chunk_len).collect();
+            let chunk_flat: Vec<f32> = if let Some(slice) = flat_slice {
                 slice[start * cols..end * cols].to_vec()
             } else {
                 let mut buf = Vec::with_capacity(chunk_len * cols);
@@ -490,50 +774,15 @@ impl PyNativeCollection {
                 }
                 buf
             };
-
-            let mut native_docs = Vec::with_capacity(chunk_len);
-            for i in start..end {
-                let metadata = match metadatas.as_ref().and_then(|m| m.get(i)) {
-                    Some(obj) => py_any_to_json(py, obj)?,
-                    None => Value::Object(serde_json::Map::new()),
-                };
-                let namespace = namespaces.as_ref().and_then(|n| n.get(i).cloned()).flatten();
-                let sparse_vector = match sparse_vectors.as_ref().and_then(|s| s.get(i)) {
-                    Some(Some(sp_obj)) => parse_sparse_py(sp_obj)?,
-                    _ => None,
-                };
-                let cb_toks = colbert_tokens
-                    .as_ref()
-                    .and_then(|c| c.get(i).cloned())
-                    .flatten();
-
-                native_docs.push(NativeDocument {
-                    id: ids[i].clone(),
-                    namespace,
-                    text: texts[i].clone(),
-                    metadata,
-                    sparse_vector,
-                    colbert_tokens: cb_toks,
-                });
-            }
-
             final_count = py
                 .allow_threads(|| -> Result<usize, SutraError> {
                     let mut guard = self
                         .inner
                         .write()
                         .map_err(|e| SutraError::Lock(e.to_string()))?;
-                    guard.insert_flat(native_docs, chunk_flat)
+                    guard.insert_flat(chunk_docs, chunk_flat)
                 })
                 .map_err(PyErr::from)?;
-        }
-
-        if rows == 0 {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|e| PyErr::from(SutraError::Lock(e.to_string())))?;
-            final_count = guard.count();
         }
         Ok(final_count)
     }
@@ -556,6 +805,11 @@ impl PyNativeCollection {
         metadata: Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let meta_val = py_any_to_json(py, &metadata)?;
+        if !meta_val.is_object() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "metadata must be a mapping/dict",
+            ));
+        }
         py.allow_threads(|| -> Result<bool, SutraError> {
             let mut guard = self
                 .inner
@@ -793,13 +1047,29 @@ impl PyNativeCollection {
         use_ann: Option<bool>,
         rerank_k: Option<usize>,
     ) -> PyResult<Vec<PyObject>> {
+        for (label, val) in [
+            ("dense_weight", Some(dense_weight)),
+            ("bm25_weight", Some(bm25_weight)),
+            ("sparse_weight", Some(sparse_weight)),
+            ("colbert_weight", Some(colbert_weight)),
+            ("alpha", alpha),
+        ] {
+            if let Some(v) = val {
+                if !v.is_finite() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "Query parameter '{}' must be a finite number",
+                        label
+                    )));
+                }
+            }
+        }
         let vector_vec = vector.map(|v| extract_vector_1d(&v)).transpose()?;
         let filter_val: Option<Value> = match filter {
             Some(f_obj) if !f_obj.is_none() => Some(py_any_to_json(py, &f_obj)?),
             _ => None,
         };
         let sparse_vec = match sparse_vector {
-            Some(sp_dict) => parse_sparse_py(sp_dict.as_any())?,
+            Some(sp_dict) => parse_sparse_py(py, sp_dict.as_any())?,
             None => None,
         };
 
@@ -1180,6 +1450,9 @@ impl PyNativeCollection {
                 .inner
                 .write()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
+            if let Some(ref mut wal) = guard.wal {
+                wal.flush()?;
+            }
             guard.wal = None;
             Ok(())
         })

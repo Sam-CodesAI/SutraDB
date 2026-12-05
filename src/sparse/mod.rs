@@ -276,12 +276,12 @@ impl SparseIndex {
         let mut active_lists: Vec<(&PostingList, f32)> = Vec::new();
         let mut has_negative = false;
         for (&dim, &q_val) in query.indices.iter().zip(query.values.iter()) {
-            if q_val == 0.0 {
+            if !q_val.is_finite() || q_val == 0.0 {
                 continue;
             }
             if let Some(list) = self.postings.get(&dim) {
                 if !list.doc_ids.is_empty() {
-                    if q_val < 0.0 || list.weights.iter().any(|&w| w < 0.0) {
+                    if q_val < 0.0 || list.weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
                         has_negative = true;
                     }
                     active_lists.push((list, q_val));
@@ -299,7 +299,7 @@ impl SparseIndex {
         let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(active_lists.len());
         for (list, q_weight) in active_lists {
             let ub = q_weight * list.max_weight;
-            if ub <= 0.0 {
+            if !ub.is_finite() || ub <= 0.0 {
                 continue;
             }
             let mut cur = WandCursor {
@@ -379,15 +379,23 @@ impl SparseIndex {
                     }
                 }
             } else {
-                // Pick the preceding cursor with the longest remaining list to jump past non-candidates
+                // Pick a preceding cursor strictly behind `pivot_doc` with the longest remaining list
+                // so every step makes strict forward progress (never re-picking a cursor already at `pivot_doc`).
                 let mut jump_idx = 0usize;
                 let mut max_rem = 0usize;
+                let mut found = false;
                 for (i, c) in cursors.iter().enumerate().take(p_idx) {
-                    let rem = c.list.doc_ids.len().saturating_sub(c.pos);
-                    if rem >= max_rem {
-                        max_rem = rem;
-                        jump_idx = i;
+                    if c.current_doc < pivot_doc {
+                        let rem = c.list.doc_ids.len().saturating_sub(c.pos);
+                        if !found || rem >= max_rem {
+                            max_rem = rem;
+                            jump_idx = i;
+                            found = true;
+                        }
                     }
+                }
+                if !found {
+                    break;
                 }
                 if !cursors[jump_idx].seek_to(pivot_doc, mask) {
                     cursors.swap_remove(jump_idx);

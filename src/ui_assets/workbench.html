@@ -679,10 +679,39 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
       }
     })();
 
+    async function parseErrorMessage(res) {
+      try {
+        const text = await res.text();
+        if (!text) return `HTTP ${res.status}`;
+        try {
+          const err = JSON.parse(text);
+          return err.detail || err.error || text;
+        } catch (_) {
+          return text;
+        }
+      } catch (_) {
+        return `HTTP ${res.status}`;
+      }
+    }
+
     async function fetchCollections() {
       try {
         const res = await apiFetch('/ui/stats');
-        if (!res.ok) return;
+        if (!res.ok) {
+          collections = [];
+          currentCollection = null;
+          const select = document.getElementById('activeCollectionSelect');
+          select.innerHTML = '';
+          const opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = res.status === 401 || res.status === 403 ? 'Authentication required' : 'Failed to load collections';
+          select.appendChild(opt);
+          document.getElementById('statTotalDocs').textContent = '--';
+          document.getElementById('statTotalCollections').textContent = '--';
+          document.getElementById('activeColBadge').textContent = 'None';
+          renderCollectionsTable();
+          return;
+        }
         const data = await res.json();
         collections = data.collections || [];
 
@@ -738,7 +767,8 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
     function switchTab(tabId, evt) {
       document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
       document.querySelectorAll('.tab-pane').forEach(pane => pane.classList.remove('active'));
-      if (evt && evt.target) evt.target.classList.add('active');
+      const activeBtn = evt && (evt.currentTarget || evt.target);
+      if (activeBtn) activeBtn.classList.add('active');
       const activePane = document.getElementById('tab-' + tabId);
       if (activePane) activePane.classList.add('active');
 
@@ -810,7 +840,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
 
       const startTime = performance.now();
       try {
-        const res = await apiFetch(`/collections/${currentCollection.name}/query`, {
+        const res = await apiFetch(`/collections/${encodeURIComponent(currentCollection.name)}/query`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -822,8 +852,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
         latencyBadge.style.display = 'inline-flex';
 
         if (!res.ok) {
-          const err = await res.json();
-          alert('Query failed: ' + (err.detail || err.error || 'Server error'));
+          alert('Query failed: ' + await parseErrorMessage(res));
           return;
         }
 
@@ -907,7 +936,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
 
       const doc = { id, text, vector, metadata, namespace: ns };
       try {
-        const res = await apiFetch(`/collections/${currentCollection.name}/upsert`, {
+        const res = await apiFetch(`/collections/${encodeURIComponent(currentCollection.name)}/upsert`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify([doc])
@@ -917,8 +946,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
           document.getElementById('singleDocText').value = '';
           fetchCollections();
         } else {
-          const err = await res.json();
-          alert('Upsert failed: ' + (err.detail || err.error));
+          alert('Upsert failed: ' + await parseErrorMessage(res));
         }
       } catch (e) {
         alert('Network error: ' + e);
@@ -937,7 +965,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
       }
 
       try {
-        const res = await apiFetch(`/collections/${currentCollection.name}/upsert`, {
+        const res = await apiFetch(`/collections/${encodeURIComponent(currentCollection.name)}/upsert`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(docs)
@@ -947,8 +975,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
           alert(`Successfully ingested ${docs.length} documents! Total in collection: ${resp.total_count}`);
           fetchCollections();
         } else {
-          const err = await res.json();
-          alert('Batch upsert failed: ' + (err.detail || err.error));
+          alert('Batch upsert failed: ' + await parseErrorMessage(res));
         }
       } catch (e) {
         alert('Network error: ' + e);
@@ -981,7 +1008,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
       const tbody = document.getElementById('explorerTableBody');
       tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; padding: 20px;">Fetching documents...</td></tr>';
       try {
-        const res = await apiFetch(`/collections/${currentCollection.name}/documents?limit=100`);
+        const res = await apiFetch(`/collections/${encodeURIComponent(currentCollection.name)}/documents?limit=100`);
         if (!res.ok) {
           tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--danger);">Failed to load documents</td></tr>';
           return;
@@ -1072,12 +1099,12 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
     async function deleteDoc(id) {
       if (!confirm(`Delete document "${id}"?`)) return;
       try {
-        const res = await apiFetch(`/collections/${currentCollection.name}/documents/${id}`, { method: 'DELETE' });
+        const res = await apiFetch(`/collections/${encodeURIComponent(currentCollection.name)}/documents/${encodeURIComponent(id)}`, { method: 'DELETE' });
         if (res.ok) {
           fetchExplorerDocs();
           fetchCollections();
         } else {
-          alert('Delete failed');
+          alert('Delete failed: ' + await parseErrorMessage(res));
         }
       } catch (e) {
         alert('Network error: ' + e);
@@ -1110,7 +1137,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
       }
 
       try {
-        const res = await apiFetch(`/collections/${currentCollection.name}/documents/${id}/metadata`, {
+        const res = await apiFetch(`/collections/${encodeURIComponent(currentCollection.name)}/documents/${encodeURIComponent(id)}/metadata`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ metadata })
@@ -1119,7 +1146,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
           closePatchModal();
           fetchExplorerDocs();
         } else {
-          alert('Failed to update metadata');
+          alert('Failed to update metadata: ' + await parseErrorMessage(res));
         }
       } catch (e) {
         alert('Error: ' + e);
@@ -1214,38 +1241,38 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
 
     async function triggerHNSW(name) {
       if (!confirm(`Build HNSW hierarchical graph for collection '${name}'?`)) return;
-      const res = await apiFetch(`/collections/${name}/hnsw`, {
+      const res = await apiFetch(`/collections/${encodeURIComponent(name)}/hnsw`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ m: 16, ef_construction: 64, ef_search: 32 })
       });
       if (res.ok) { alert('HNSW graph successfully built!'); fetchCollections(); }
-      else alert('Failed to build HNSW graph');
+      else alert('Failed to build HNSW graph: ' + await parseErrorMessage(res));
     }
 
     async function triggerSQ8(name) {
-      const res = await apiFetch(`/collections/${name}/sq8`, { method: 'POST' });
+      const res = await apiFetch(`/collections/${encodeURIComponent(name)}/sq8`, { method: 'POST' });
       if (res.ok) { alert('SQ8 quantization applied (75% RAM reduction)!'); fetchCollections(); }
-      else alert('Failed to apply SQ8');
+      else alert('Failed to apply SQ8: ' + await parseErrorMessage(res));
     }
 
     async function triggerBQ(name) {
-      const res = await apiFetch(`/collections/${name}/bq`, { method: 'POST' });
+      const res = await apiFetch(`/collections/${encodeURIComponent(name)}/bq`, { method: 'POST' });
       if (res.ok) { alert('1-Bit Binary Quantization enabled (32x RAM reduction)!'); fetchCollections(); }
-      else alert('Failed to apply BQ');
+      else alert('Failed to apply BQ: ' + await parseErrorMessage(res));
     }
 
     async function triggerCompaction(name) {
-      const res = await apiFetch(`/collections/${name}/compact`, { method: 'POST' });
+      const res = await apiFetch(`/collections/${encodeURIComponent(name)}/compact`, { method: 'POST' });
       if (res.ok) { alert('Write-Ahead Log compacted successfully!'); fetchCollections(); }
-      else alert('Compaction failed');
+      else alert('Compaction failed: ' + await parseErrorMessage(res));
     }
 
     async function dropCollection(name) {
       if (!confirm(`Permanently drop collection '${name}' and delete all vectors?`)) return;
-      const res = await apiFetch(`/collections/${name}`, { method: 'DELETE' });
+      const res = await apiFetch(`/collections/${encodeURIComponent(name)}`, { method: 'DELETE' });
       if (res.ok) { fetchCollections(); }
-      else alert('Failed to drop collection');
+      else alert('Failed to drop collection: ' + await parseErrorMessage(res));
     }
 
     /* 2D Projection PCA */
@@ -1269,7 +1296,7 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
       }
 
       try {
-        const res = await apiFetch('/collections/' + currentCollection.name + '/sample_vectors');
+        const res = await apiFetch('/collections/' + encodeURIComponent(currentCollection.name) + '/sample_vectors');
         if (!res.ok) return;
         const data = await res.json();
         const pts = data.vectors || [];
@@ -1419,10 +1446,44 @@ curl -X POST http://localhost:8765/collections/${colName}/query \
         closeCreateModal();
         fetchCollections();
       } else {
-        const err = await res.json();
-        alert('Failed: ' + (err.error || 'Unknown'));
+        alert('Failed: ' + await parseErrorMessage(res));
       }
     }
+
+    document.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Escape') {
+        closeCreateModal();
+        closePatchModal();
+      }
+    });
+
+    (function initCanvasTooltip() {
+      const canvas = document.getElementById('projectionCanvas');
+      const tip = document.getElementById('canvasTooltip');
+      if (!canvas || !tip) return;
+      canvas.addEventListener('mousemove', (evt) => {
+        if (!sampleVectors || sampleVectors.length === 0) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = evt.clientX - rect.left;
+        const y = evt.clientY - rect.top;
+        let nearest = null;
+        let bestDist = 144;
+        for (const pt of sampleVectors) {
+          const dx = pt.px - x;
+          const dy = pt.py - y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestDist) {
+            bestDist = d2;
+            nearest = pt;
+          }
+        }
+        if (nearest) {
+          tip.textContent = `ID: ${String(nearest.id ?? '')} — ${String(nearest.text || '(no text)')}`;
+        } else {
+          tip.textContent = 'Hover over points to inspect vector embeddings.';
+        }
+      });
+    })();
 
     function refreshAll() {
       fetchCollections();

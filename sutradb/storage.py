@@ -53,11 +53,16 @@ def _decode_wal_binary(payload: bytes) -> Optional[Dict[str, Any]]:
             return None
         flag = payload[off]
         off += 1
+        if flag not in (0, 1):
+            return None
         (json_len,) = struct.unpack_from("<I", payload, off)
         off += 4
         if off + json_len > n:
             return None
-        doc_obj = json.loads(payload[off : off + json_len].decode("utf-8"))
+        try:
+            doc_obj = json.loads(payload[off : off + json_len].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
         off += json_len
         if flag == 1:
             if off + 4 > n:
@@ -82,7 +87,10 @@ def _decode_wal_binary(payload: bytes) -> Optional[Dict[str, Any]]:
         off += 4
         if off + id_len > n:
             return None
-        ids.append(payload[off : off + id_len].decode("utf-8"))
+        try:
+            ids.append(payload[off : off + id_len].decode("utf-8"))
+        except UnicodeDecodeError:
+            return None
         off += id_len
     if off != n:
         return None
@@ -144,16 +152,24 @@ class BinaryStorage:
             b"\x00" * 20
         )
 
-        temp_filepath = filepath.with_suffix(".tmp")
-        with open(temp_filepath, "wb") as f:
-            f.write(header)
-            f.write(vector_bytes)
-            f.write(metadata_bytes)
-            f.flush()
-            os.fsync(f.fileno())
+        temp_filepath = filepath.with_name(f"{filepath.name}.tmp")
+        try:
+            with open(temp_filepath, "wb") as f:
+                f.write(header)
+                f.write(vector_bytes)
+                f.write(metadata_bytes)
+                f.flush()
+                os.fsync(f.fileno())
 
-        # Atomic rename guarantees file is never corrupt if interrupted
-        temp_filepath.replace(filepath)
+            # Atomic rename guarantees file is never corrupt if interrupted
+            temp_filepath.replace(filepath)
+        except BaseException:
+            if temp_filepath.exists():
+                try:
+                    temp_filepath.unlink()
+                except OSError:
+                    pass
+            raise
         return filepath.stat().st_size
 
     @staticmethod
@@ -215,16 +231,24 @@ class BinaryStorage:
             extra
         )
 
-        temp_filepath = filepath.with_suffix(".tmp")
-        with open(temp_filepath, "wb") as f:
-            f.write(header)
-            f.write(params_bytes)
-            f.write(sq8_bytes)
-            f.write(metadata_bytes)
-            f.flush()
-            os.fsync(f.fileno())
+        temp_filepath = filepath.with_name(f"{filepath.name}.tmp")
+        try:
+            with open(temp_filepath, "wb") as f:
+                f.write(header)
+                f.write(params_bytes)
+                f.write(sq8_bytes)
+                f.write(metadata_bytes)
+                f.flush()
+                os.fsync(f.fileno())
 
-        temp_filepath.replace(filepath)
+            temp_filepath.replace(filepath)
+        except BaseException:
+            if temp_filepath.exists():
+                try:
+                    temp_filepath.unlink()
+                except OSError:
+                    pass
+            raise
         return filepath.stat().st_size
 
     @staticmethod
@@ -360,6 +384,10 @@ class WriteAheadLog:
         self.wal_path.parent.mkdir(parents=True, exist_ok=True)
         self._file = open(self.wal_path, "a+b", buffering=0)
 
+    @property
+    def path(self) -> Path:
+        return self.wal_path
+
     def append(self, entry: Dict[str, Any]) -> None:
         """Appends a serialized mutation record with CRC32."""
         payload = json.dumps(entry, separators=(',', ':'), ensure_ascii=False).encode("utf-8")
@@ -423,7 +451,10 @@ class WriteAheadLog:
                         break
                     entries.append(rec)
                 else:
-                    entries.append(json.loads(payload.decode("utf-8")))
+                    try:
+                        entries.append(json.loads(payload.decode("utf-8")))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        break
 
         return entries
 

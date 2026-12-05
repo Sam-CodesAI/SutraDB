@@ -205,6 +205,12 @@ fn recover_collection_from_dir(dir: &Path, name: &str) -> Result<Option<NativeCo
             } else {
                 0
             };
+            if dim == 0 {
+                return Err(SutraError::InvalidHeader(format!(
+                    "LSM manifest for '{}' has dimension 0",
+                    name
+                )));
+            }
             let metric_str = if !lsm_m.metric.is_empty() {
                 lsm_m.metric.as_str()
             } else {
@@ -214,7 +220,7 @@ fn recover_collection_from_dir(dir: &Path, name: &str) -> Result<Option<NativeCo
             let enable_wal = manifest.as_ref().map(|m| m.enable_wal).unwrap_or(true);
             let mut col = NativeCollection::new(
                 name.to_string(),
-                dim.max(1),
+                dim,
                 metric,
                 Some(sutra_path.clone()),
                 enable_wal,
@@ -295,6 +301,7 @@ pub type CollectionMap = Arc<RwLock<HashMap<String, CollectionHandle>>>;
 #[derive(Clone)]
 pub struct SutraGrpcService {
     collections: CollectionMap,
+    ddl_lock: Arc<tokio::sync::Mutex<()>>,
     start_time: Instant,
     default_data_dir: Option<PathBuf>,
     auth: Arc<AuthConfig>,
@@ -383,6 +390,7 @@ impl SutraGrpcService {
 
         Self {
             collections: Arc::new(RwLock::new(recovered)),
+            ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
             start_time: Instant::now(),
             default_data_dir,
             auth: Arc::new(auth),
@@ -406,6 +414,7 @@ impl SutraGrpcService {
         map.insert(name, Arc::new(RwLock::new(collection)));
         Self {
             collections: Arc::new(RwLock::new(map)),
+            ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
             start_time: Instant::now(),
             default_data_dir: None,
             auth: Arc::new(auth),
@@ -562,15 +571,16 @@ impl SutraGrpcService {
         enable_wal: bool,
     ) -> Result<(bool, Option<serde_json::Value>), Box<Status>> {
         validate_collection_name(name).map_err(|e| Box::new(sutra_err_to_status(e)))?;
-        if dimension == 0 {
+        if dimension == 0 || u32::try_from(dimension).is_err() {
             return Err(Box::new(Status::invalid_argument(
-                "dimension must be greater than 0",
+                "dimension must be between 1 and u32::MAX",
             )));
         }
         let metric = Metric::from_str(metric_str).map_err(|e| Box::new(sutra_err_to_status(e)))?;
         let resolved_dir = self.resolve_confined_data_dir(data_dir)?;
         let storage_path = resolved_dir.as_ref().map(|dir| sutra_path_for(dir, name));
 
+        let _ddl_guard = self.ddl_lock.lock().await;
         let name_owned = name.to_string();
         {
             let map = self.collections.read().await;
@@ -635,13 +645,17 @@ impl SutraGrpcService {
     pub(crate) async fn drop_collection_internal(&self, name: &str) -> Result<bool, Box<Status>> {
         validate_collection_name(name).map_err(|e| Box::new(sutra_err_to_status(e)))?;
 
-        let mut map = self.collections.write().await;
-        let removed_arc = map.remove(name);
+        let _ddl_guard = self.ddl_lock.lock().await;
+        let removed_arc = {
+            let mut map = self.collections.write().await;
+            map.remove(name)
+        };
         let removed_from_mem = removed_arc.is_some();
 
         let storage_path = if let Some(col_arc) = removed_arc {
+            // Drain any in-flight blocking task holding col_arc before unlinking disk artifacts.
             let sp = {
-                let guard = col_arc.read().await;
+                let guard = col_arc.write().await;
                 guard.storage_path.clone()
             };
             drop(col_arc);
@@ -917,6 +931,13 @@ impl SutraService for SutraGrpcService {
                 self.metrics.record_error();
                 return Err(Status::invalid_argument("Document id cannot be empty"));
             }
+            if d.vector.iter().any(|x| !x.is_finite()) {
+                self.metrics.record_error();
+                return Err(Status::invalid_argument(format!(
+                    "Vector for document '{}' contains non-finite value (NaN or Inf)",
+                    d.id
+                )));
+            }
 
             let metadata = match d.metadata_json {
                 Some(ref json_str) if !json_str.trim().is_empty() => {
@@ -941,22 +962,45 @@ impl SutraService for SutraGrpcService {
             };
 
             let sparse_vector = match d.sparse_vector {
-                Some(sv) => Some(
-                    SparseVector::try_new(sv.indices, sv.values)
-                        .map_err(|e| {
-                            Status::invalid_argument(format!(
-                                "Invalid sparse_vector for document '{}': {}",
-                                d.id, e
-                            ))
-                        })
-                        .inspect_err(|_| self.metrics.record_error())?,
-                ),
+                Some(sv) => {
+                    if sv.values.iter().any(|x| !x.is_finite()) {
+                        self.metrics.record_error();
+                        return Err(Status::invalid_argument(format!(
+                            "sparse_vector for document '{}' contains non-finite value",
+                            d.id
+                        )));
+                    }
+                    Some(
+                        SparseVector::try_new(sv.indices, sv.values)
+                            .map_err(|e| {
+                                Status::invalid_argument(format!(
+                                    "Invalid sparse_vector for document '{}': {}",
+                                    d.id, e
+                                ))
+                            })
+                            .inspect_err(|_| self.metrics.record_error())?,
+                    )
+                }
                 None => None,
             };
 
-            let colbert_tokens = d.colbert_tokens.map(|mv| {
-                mv.vectors.into_iter().map(|v| v.values).collect()
-            });
+            let colbert_tokens = match d.colbert_tokens {
+                Some(mv) => {
+                    let mut toks = Vec::with_capacity(mv.vectors.len());
+                    for v in mv.vectors {
+                        if v.values.iter().any(|x| !x.is_finite()) {
+                            self.metrics.record_error();
+                            return Err(Status::invalid_argument(format!(
+                                "colbert_tokens for document '{}' contains non-finite value",
+                                d.id
+                            )));
+                        }
+                        toks.push(v.values);
+                    }
+                    Some(toks)
+                }
+                None => None,
+            };
 
             docs.push(NativeDocument {
                 id: d.id,
@@ -970,7 +1014,7 @@ impl SutraService for SutraGrpcService {
         }
 
         let mut col = col_arc.write_owned().await;
-        let inserted = tokio::task::spawn_blocking(move || col.insert(docs, vecs))
+        let _total_count = tokio::task::spawn_blocking(move || col.insert(docs, vecs))
             .await
             .map_err(|e| Status::internal(format!("insert task panicked: {}", e)))
             .inspect_err(|_| self.metrics.record_error())?
@@ -980,9 +1024,9 @@ impl SutraService for SutraGrpcService {
         self.metrics.record_ingest(batch_len);
 
         Ok(Response::new(InsertResponse {
-            inserted_count: inserted as u64,
+            inserted_count: batch_len,
             success: true,
-            message: format!("Successfully inserted {} documents", inserted),
+            message: format!("Successfully inserted {} documents", batch_len),
         }))
     }
 
@@ -1048,8 +1092,13 @@ impl SutraService for SutraGrpcService {
             .await
             .map_err(|e| *e)
             .inspect_err(|_| self.metrics.record_error())?;
-        let col = col_arc.read().await;
-        let (doc_count, total_length, term_dfs) = col.collect_bm25_term_stats(&req.query_text);
+        let col = col_arc.read_owned().await;
+        let query_text = req.query_text;
+        let (doc_count, total_length, term_dfs) =
+            tokio::task::spawn_blocking(move || col.collect_bm25_term_stats(&query_text))
+                .await
+                .map_err(|e| Status::internal(format!("term_stats task panicked: {}", e)))
+                .inspect_err(|_| self.metrics.record_error())?;
         Ok(Response::new(TermStatsResponse {
             doc_count,
             total_length,
@@ -1063,11 +1112,8 @@ impl SutraService for SutraGrpcService {
     ) -> Result<Response<BatchQueryResponse>, Status> {
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let default_col = req.collection_name.trim().to_string();
+        let default_col = req.collection_name;
         if !default_col.is_empty() {
-            validate_collection_name(&default_col)
-                .map_err(sutra_err_to_status)
-                .inspect_err(|_| self.metrics.record_error())?;
             if let Err(st) = self
                 .auth
                 .authorize_grpc_metadata(&meta, Role::Read, Some(&default_col))
@@ -1075,6 +1121,9 @@ impl SutraService for SutraGrpcService {
                 self.metrics.record_error();
                 return Err(st);
             }
+            validate_collection_name(&default_col)
+                .map_err(sutra_err_to_status)
+                .inspect_err(|_| self.metrics.record_error())?;
         } else {
             self.auth
                 .authorize_grpc_metadata(&meta, Role::Read, None)
@@ -1097,12 +1146,9 @@ impl SutraService for SutraGrpcService {
 
         let mut prepared = Vec::with_capacity(req.queries.len());
         for mut query_req in req.queries {
-            if query_req.collection_name.trim().is_empty() {
+            if query_req.collection_name.is_empty() {
                 query_req.collection_name = default_col.clone();
             }
-            validate_collection_name(&query_req.collection_name)
-                .map_err(sutra_err_to_status)
-                .inspect_err(|_| self.metrics.record_error())?;
             if let Err(st) = self.auth.authorize_grpc_metadata(
                 &meta,
                 Role::Read,
@@ -1111,6 +1157,9 @@ impl SutraService for SutraGrpcService {
                 self.metrics.record_error();
                 return Err(st);
             }
+            validate_collection_name(&query_req.collection_name)
+                .map_err(sutra_err_to_status)
+                .inspect_err(|_| self.metrics.record_error())?;
             prepared.push(query_req);
         }
 
@@ -1283,18 +1332,45 @@ impl SutraGrpcService {
         };
 
         let sparse_vec = match req.sparse_vector {
-            Some(sv) => Some(
-                SparseVector::try_new(sv.indices, sv.values)
-                    .map_err(|e| Status::invalid_argument(format!("Invalid sparse_vector: {}", e)))
-                    .inspect_err(|_| self.metrics.record_error())?,
-            ),
+            Some(sv) => {
+                if sv.values.iter().any(|x| !x.is_finite()) {
+                    self.metrics.record_error();
+                    return Err(Status::invalid_argument(
+                        "sparse_vector values must be finite floats",
+                    ));
+                }
+                Some(
+                    SparseVector::try_new(sv.indices, sv.values)
+                        .map_err(|e| Status::invalid_argument(format!("Invalid sparse_vector: {}", e)))
+                        .inspect_err(|_| self.metrics.record_error())?,
+                )
+            }
             None => None,
         };
 
-        let colbert_tokens: Option<Vec<Vec<f32>>> = req.colbert_tokens.map(|mv| {
-            mv.vectors.into_iter().map(|v| v.values).collect()
-        });
+        let colbert_tokens: Option<Vec<Vec<f32>>> = match req.colbert_tokens {
+            Some(mv) => {
+                let mut toks = Vec::with_capacity(mv.vectors.len());
+                for v in mv.vectors {
+                    if v.values.is_empty() || v.values.iter().any(|x| !x.is_finite()) {
+                        self.metrics.record_error();
+                        return Err(Status::invalid_argument(
+                            "colbert_tokens must contain non-empty finite float vectors",
+                        ));
+                    }
+                    toks.push(v.values);
+                }
+                Some(toks)
+            }
+            None => None,
+        };
         let vector_owned: Option<Vec<f32>> = if !req.vector.is_empty() {
+            if req.vector.iter().any(|x| !x.is_finite()) {
+                self.metrics.record_error();
+                return Err(Status::invalid_argument(
+                    "Query vector must contain only finite floats",
+                ));
+            }
             Some(req.vector)
         } else {
             None
@@ -1326,10 +1402,14 @@ impl SutraGrpcService {
             || !req.bm25_weight.is_finite()
             || !req.sparse_weight.is_finite()
             || !req.colbert_weight.is_finite()
+            || req.dense_weight < 0.0
+            || req.bm25_weight < 0.0
+            || req.sparse_weight < 0.0
+            || req.colbert_weight < 0.0
         {
             self.metrics.record_error();
             return Err(Status::invalid_argument(
-                "Fusion weights must be finite numbers",
+                "Fusion weights must be finite numbers >= 0.0",
             ));
         }
         let d_w = if req.dense_weight > 0.0 { req.dense_weight } else { 1.0 };
@@ -1339,11 +1419,25 @@ impl SutraGrpcService {
         let hybrid = req.hybrid;
         let use_ann = req.use_ann;
         let return_raw = req.return_raw_modalities;
+        if req.idf_overrides.values().any(|v| !v.is_finite() || *v < 0.0) {
+            self.metrics.record_error();
+            return Err(Status::invalid_argument(
+                "idf_overrides values must be finite numbers >= 0.0",
+            ));
+        }
         let idf_overrides = if req.idf_overrides.is_empty() {
             None
         } else {
             Some(req.idf_overrides)
         };
+        if let Some(avg_dl) = req.avg_doc_length {
+            if !avg_dl.is_finite() || avg_dl < 0.0 {
+                self.metrics.record_error();
+                return Err(Status::invalid_argument(
+                    "avg_doc_length must be a finite number >= 0.0",
+                ));
+            }
+        }
         let avg_dl_override = req.avg_doc_length;
 
         let to_proto = |r: NativeSearchResult| SearchResult {
@@ -1359,6 +1453,18 @@ impl SutraGrpcService {
         };
 
         let col = col_arc.read_owned().await;
+        if let Some(ref ct) = colbert_tokens {
+            for tok in ct {
+                if tok.len() != col.dimension {
+                    self.metrics.record_error();
+                    return Err(Status::invalid_argument(format!(
+                        "ColBERT token dimension ({}) does not match collection dimension ({})",
+                        tok.len(),
+                        col.dimension
+                    )));
+                }
+            }
+        }
         let mode = classify_query_mode(&col, has_vec, has_txt, has_sp, has_cb, hybrid, use_ann);
         if return_raw {
             let raw = tokio::task::spawn_blocking(move || {

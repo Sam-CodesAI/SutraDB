@@ -18,7 +18,12 @@ from urllib.parse import quote
 import httpx
 
 from sutradb import __version__
-from sutradb.core import SutraDB, validate_collection_name
+from sutradb.core import (
+    SutraDB,
+    require_url_path_segment,
+    validate_collection_name,
+    validate_http_url,
+)
 
 try:
     import readline  # noqa: F401
@@ -158,6 +163,10 @@ def _parse_quoted_or_word(s: str) -> Tuple[str, str]:
     return m.group(1), m.group(2).strip()
 
 
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{token}' is not allowed in WHERE filter")
+
+
 def _parse_search_command(rest: str) -> Dict[str, Any]:
     query_text, rem = _parse_quoted_or_word(rest)
     where_filter: Optional[Dict[str, Any]] = None
@@ -169,7 +178,7 @@ def _parse_search_command(rest: str) -> Dict[str, Any]:
             after_kw = rem[5:].lstrip()
             if not after_kw:
                 raise ValueError("Expected JSON filter object after WHERE")
-            decoder = json.JSONDecoder()
+            decoder = json.JSONDecoder(parse_constant=_reject_nonfinite_json)
             parsed_obj, end_idx = decoder.raw_decode(after_kw)
             if not isinstance(parsed_obj, dict):
                 raise ValueError("WHERE clause must be a JSON object")
@@ -234,6 +243,7 @@ def parse_command(raw: str) -> Dict[str, Any]:
         doc_id, rem = _parse_quoted_or_word(cmd[4:])
         if rem:
             raise ValueError(f"Unexpected trailing arguments in GET: '{rem}'")
+        require_url_path_segment(doc_id, "doc_id")
         return {"op": "get", "doc_id": doc_id}
 
     if upper.startswith("DROP COLLECTION "):
@@ -283,6 +293,10 @@ class _CommandOutput:
 
 class _LocalBackend:
     def __init__(self, path: str):
+        p = Path(path)
+        if p.exists() and not p.is_dir():
+            raise ValueError(f"Local storage path '{path}' exists and is not a directory")
+        p.mkdir(parents=True, exist_ok=True)
         self.db = SutraDB(persist_directory=path)
         self.path = path
 
@@ -361,12 +375,17 @@ class _LocalBackend:
 
 class _RemoteBackend:
     def __init__(self, url: str, api_key: Optional[str] = None, client: Optional[httpx.Client] = None):
-        self.url = url.rstrip("/")
+        self.url = validate_http_url(url, label="server URL")
         headers: Dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         self._owns_client = client is None
-        self.client = client or httpx.Client(base_url=self.url, headers=headers, timeout=30.0)
+        self.client = client or httpx.Client(
+            base_url=self.url,
+            headers=headers,
+            timeout=30.0,
+            follow_redirects=False,
+        )
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Dict[str, Any]:
         resp = self.client.request(method, path, **kwargs)
@@ -404,10 +423,12 @@ class _RemoteBackend:
         return self._request("GET", f"/collections/{quote(name, safe='')}/stats")
 
     def get_doc(self, name: str, doc_id: str) -> Optional[Dict[str, Any]]:
+        col_seg = validate_collection_name(name)
+        doc_seg = require_url_path_segment(doc_id, "doc_id")
         try:
             return self._request(
                 "GET",
-                f"/collections/{quote(name, safe='')}/documents/{quote(doc_id, safe='')}",
+                f"/collections/{quote(col_seg, safe='')}/documents/{doc_seg}",
             )
         except RuntimeError as exc:
             if "HTTP 404" in str(exc):
@@ -676,31 +697,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("Error: Specify either --path (local) or --url (remote), not both.", file=sys.stderr)
         return 2
 
-    if args.url:
-        backend: Any = _RemoteBackend(args.url, api_key=args.api_key)
-        target_label = args.url
-    else:
-        path = args.path or "./sutra_data"
-        backend = _LocalBackend(path)
-        target_label = str(Path(path).resolve())
-
-    shell = SutraShell(backend)
+    backend: Any = None
     try:
+        if args.url:
+            backend = _RemoteBackend(args.url, api_key=args.api_key)
+            target_label = backend.url
+        else:
+            path = args.path or "./sutra_data"
+            backend = _LocalBackend(path)
+            target_label = str(Path(path).resolve())
+
+        shell = SutraShell(backend)
         if args.collection:
-            try:
-                res = shell.execute_one(f"USE {args.collection}")
-                if not args.execute and res.text:
-                    print(res.text)
-            except Exception as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
+            validate_collection_name(args.collection)
+            st = backend.use_collection(args.collection)
+            shell.active_collection = args.collection
+            if not args.execute:
+                print(
+                    f"Switched to collection '{args.collection}' ({st.get('count', 0)} docs, {st.get('dimension', 0)}d, {st.get('metric', '')})."
+                )
 
         if args.execute is not None:
-            try:
-                return shell.run_script(args.execute)
-            except Exception as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
+            return shell.run_script(args.execute)
 
         print(f"SutraDB v{__version__} Shell ({target_label})")
         print("Type HELP for commands, EXIT or QUIT to leave.")
@@ -726,8 +744,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except Exception as exc:
                 print(f"Error: {exc}", file=sys.stderr)
         return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     finally:
-        backend.close()
+        if backend is not None:
+            backend.close()
 
 
 if __name__ == "__main__":

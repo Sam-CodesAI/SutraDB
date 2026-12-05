@@ -18,12 +18,91 @@ pub use segment::{SealedSegment, SegmentBuildConfig, SegmentQueryOutput, Segment
 pub use wal::{LsnWalRecord, WalRecord, WriteAheadLog};
 pub use mmap::MmapVectorStorage;
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use crc32fast::Hasher;
 use crate::distance::VectorStore;
 use crate::error::SutraError;
+
+/// Returns a sibling temporary path (`<path>.tmp`) without clobbering existing extensions.
+pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+/// Ensures the parent directory of `path` exists when non-empty.
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), SutraError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Fsyncs a directory entry table to make renames/unlinks crash-durable.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), SutraError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let f = File::open(dir)?;
+        if let Err(e) = f.sync_all() {
+            if e.kind() != std::io::ErrorKind::InvalidInput
+                && e.kind() != std::io::ErrorKind::Unsupported
+            {
+                return Err(SutraError::Io(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fsyncs the parent directory of `path` (falling back to `.` for bare filenames).
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), SutraError> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    sync_dir(dir)
+}
+
+/// Atomically writes `path` via `<path>.tmp`, `sync_data`, `rename`, parent `sync_all`,
+/// and best-effort `.tmp` cleanup on failure.
+pub(crate) fn atomic_write_with<F>(
+    path: &Path,
+    buf_capacity: usize,
+    write_fn: F,
+) -> Result<(), SutraError>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), SutraError>,
+{
+    ensure_parent_dir(path)?;
+    let temp_path = temp_path_for(path);
+    let write_res = (|| -> Result<(), SutraError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)?;
+        let mut writer = BufWriter::with_capacity(buf_capacity, file);
+        write_fn(&mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(SutraError::Io(e));
+    }
+    sync_parent_dir(path)?;
+    Ok(())
+}
 
 /// Validates collection names against `^[a-zA-Z0-9_-]{1,128}$`.
 /// Rejects path traversal (`..`, `/`, `\`), whitespace, empty strings, and NUL bytes.
@@ -55,9 +134,6 @@ impl BinaryStorage {
         documents_json: &[u8],
     ) -> Result<u64, SutraError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
 
         let expected = (doc_count as usize)
             .checked_mul(dimension as usize)
@@ -73,9 +149,25 @@ impl BinaryStorage {
             .len()
             .checked_mul(4)
             .ok_or_else(|| SutraError::InvalidHeader("Vector byte length overflows usize".into()))?;
+        let docs_len = u64::try_from(documents_json.len())
+            .map_err(|_| SutraError::InvalidHeader("documents_json length overflows u64".into()))?;
+
+        #[cfg(target_endian = "little")]
         let vec_bytes = unsafe {
+            // SAFETY: On little-endian targets, `&[f32]` has identical byte layout to LE f32 bytes;
+            // `vec_byte_len == vectors.len() * 4` is checked above and `vectors.as_ptr()` is non-null.
             std::slice::from_raw_parts(vectors.as_ptr() as *const u8, vec_byte_len)
         };
+        #[cfg(not(target_endian = "little"))]
+        let vec_bytes_owned: Vec<u8> = {
+            let mut b = Vec::with_capacity(vec_byte_len);
+            for &v in vectors {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        #[cfg(not(target_endian = "little"))]
+        let vec_bytes: &[u8] = &vec_bytes_owned;
 
         let mut hasher = Hasher::new();
         hasher.update(vec_bytes);
@@ -86,22 +178,18 @@ impl BinaryStorage {
             doc_count,
             dimension,
             metric,
-            documents_json.len() as u64,
+            docs_len,
             crc,
             0, // Float32
         );
 
-        let temp_path = path.with_extension("tmp");
-        {
-            let mut file = File::create(&temp_path)?;
-            file.write_all(&header.to_bytes())?;
-            file.write_all(vec_bytes)?;
-            file.write_all(documents_json)?;
-            file.flush()?;
-            file.sync_data()?;
-        }
+        atomic_write_with(path, 256 * 1024, |writer| {
+            writer.write_all(&header.to_bytes())?;
+            writer.write_all(vec_bytes)?;
+            writer.write_all(documents_json)?;
+            Ok(())
+        })?;
 
-        std::fs::rename(&temp_path, path)?;
         Ok(std::fs::metadata(path)?.len())
     }
 
@@ -115,12 +203,17 @@ impl BinaryStorage {
         documents_json: &[u8],
     ) -> Result<u64, SutraError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
 
         let count_usize = doc_count as usize;
         let dim_usize = dimension as usize;
+        let _total_elems = count_usize
+            .checked_mul(dim_usize)
+            .ok_or_else(|| SutraError::InvalidHeader("Vector count * dimension overflows usize".into()))?;
+        let row_byte_len = dim_usize
+            .checked_mul(4)
+            .ok_or_else(|| SutraError::InvalidHeader("Vector row byte length overflows usize".into()))?;
+        let docs_len = u64::try_from(documents_json.len())
+            .map_err(|_| SutraError::InvalidHeader("documents_json length overflows u64".into()))?;
         if vectors.vec_len() != count_usize {
             return Err(SutraError::DimensionMismatch {
                 expected: count_usize,
@@ -137,10 +230,18 @@ impl BinaryStorage {
                     got: row.len(),
                 });
             }
-            let row_bytes = unsafe {
-                std::slice::from_raw_parts(row.as_ptr() as *const u8, dim_usize * 4)
-            };
-            hasher.update(row_bytes);
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `row.len() == dim_usize`, so `row` covers `row_byte_len` contiguous bytes.
+                let row_bytes = unsafe {
+                    std::slice::from_raw_parts(row.as_ptr() as *const u8, row_byte_len)
+                };
+                hasher.update(row_bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            for &v in row {
+                hasher.update(&v.to_le_bytes());
+            }
         }
         hasher.update(documents_json);
         let crc = hasher.finalize();
@@ -149,29 +250,38 @@ impl BinaryStorage {
             doc_count,
             dimension,
             metric,
-            documents_json.len() as u64,
+            docs_len,
             crc,
             0, // Float32
         );
 
-        let temp_path = path.with_extension("tmp");
-        {
-            let file = File::create(&temp_path)?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        atomic_write_with(path, 256 * 1024, |writer| {
             writer.write_all(&header.to_bytes())?;
             for i in 0..count_usize {
                 let row = vectors.vec_slice(i);
-                let row_bytes = unsafe {
-                    std::slice::from_raw_parts(row.as_ptr() as *const u8, dim_usize * 4)
-                };
-                writer.write_all(row_bytes)?;
+                if row.len() != dim_usize {
+                    return Err(SutraError::DimensionMismatch {
+                        expected: dim_usize,
+                        got: row.len(),
+                    });
+                }
+                #[cfg(target_endian = "little")]
+                {
+                    // SAFETY: `row.len() == dim_usize`, so `row` covers `row_byte_len` contiguous bytes.
+                    let row_bytes = unsafe {
+                        std::slice::from_raw_parts(row.as_ptr() as *const u8, row_byte_len)
+                    };
+                    writer.write_all(row_bytes)?;
+                }
+                #[cfg(not(target_endian = "little"))]
+                for &v in row {
+                    writer.write_all(&v.to_le_bytes())?;
+                }
             }
             writer.write_all(documents_json)?;
-            writer.flush()?;
-            writer.get_ref().sync_data()?;
-        }
+            Ok(())
+        })?;
 
-        std::fs::rename(&temp_path, path)?;
         Ok(std::fs::metadata(path)?.len())
     }
 
@@ -184,9 +294,6 @@ impl BinaryStorage {
         documents_json: &[u8],
     ) -> Result<u64, SutraError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
 
         let expected = (doc_count as usize)
             .checked_mul(dimension as usize)
@@ -197,6 +304,8 @@ impl BinaryStorage {
                 got: vectors.len(),
             });
         }
+        let docs_len = u64::try_from(documents_json.len())
+            .map_err(|_| SutraError::InvalidHeader("documents_json length overflows u64".into()))?;
 
         let mut hasher = Hasher::new();
         hasher.update(vectors);
@@ -207,22 +316,18 @@ impl BinaryStorage {
             doc_count,
             dimension,
             metric,
-            documents_json.len() as u64,
+            docs_len,
             crc,
             1, // SQ8
         );
 
-        let temp_path = path.with_extension("tmp");
-        {
-            let mut file = File::create(&temp_path)?;
-            file.write_all(&header.to_bytes())?;
-            file.write_all(vectors)?;
-            file.write_all(documents_json)?;
-            file.flush()?;
-            file.sync_data()?;
-        }
+        atomic_write_with(path, 256 * 1024, |writer| {
+            writer.write_all(&header.to_bytes())?;
+            writer.write_all(vectors)?;
+            writer.write_all(documents_json)?;
+            Ok(())
+        })?;
 
-        std::fs::rename(&temp_path, path)?;
         Ok(std::fs::metadata(path)?.len())
     }
 
@@ -236,9 +341,6 @@ impl BinaryStorage {
         documents_json: &[u8],
     ) -> Result<u64, SutraError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
 
         let count_usize = doc_count as usize;
         if sq8_params.len() != count_usize {
@@ -258,17 +360,17 @@ impl BinaryStorage {
             });
         }
 
-        let params_byte_len = count_usize
+        let _params_byte_len = count_usize
             .checked_mul(8)
             .ok_or_else(|| SutraError::InvalidHeader("SQ8 params length overflows usize".into()))?;
-        let mut params_bytes = Vec::with_capacity(params_byte_len);
-        for &(min_val, scale) in sq8_params {
-            params_bytes.extend_from_slice(&min_val.to_le_bytes());
-            params_bytes.extend_from_slice(&scale.to_le_bytes());
-        }
+        let docs_len = u64::try_from(documents_json.len())
+            .map_err(|_| SutraError::InvalidHeader("documents_json length overflows u64".into()))?;
 
         let mut hasher = Hasher::new();
-        hasher.update(&params_bytes);
+        for &(min_val, scale) in sq8_params {
+            hasher.update(&min_val.to_le_bytes());
+            hasher.update(&scale.to_le_bytes());
+        }
         hasher.update(vectors);
         hasher.update(documents_json);
         let crc = hasher.finalize();
@@ -277,23 +379,81 @@ impl BinaryStorage {
             doc_count,
             dimension,
             metric,
-            documents_json.len() as u64,
+            docs_len,
             crc,
             1, // SQ8
         );
 
-        let temp_path = path.with_extension("tmp");
-        {
-            let mut file = File::create(&temp_path)?;
-            file.write_all(&header.to_bytes())?;
-            file.write_all(&params_bytes)?;
-            file.write_all(vectors)?;
-            file.write_all(documents_json)?;
-            file.flush()?;
-            file.sync_data()?;
-        }
+        atomic_write_with(path, 256 * 1024, |writer| {
+            writer.write_all(&header.to_bytes())?;
+            for &(min_val, scale) in sq8_params {
+                writer.write_all(&min_val.to_le_bytes())?;
+                writer.write_all(&scale.to_le_bytes())?;
+            }
+            writer.write_all(vectors)?;
+            writer.write_all(documents_json)?;
+            Ok(())
+        })?;
 
-        std::fs::rename(&temp_path, path)?;
         Ok(std::fs::metadata(path)?.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distance::VectorStore;
+    use tempfile::tempdir;
+
+    struct BadSecondPassStore;
+    impl VectorStore for BadSecondPassStore {
+        fn vec_len(&self) -> usize {
+            1
+        }
+        fn vec_slice(&self, _idx: usize) -> &[f32] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                &[1.0, 2.0]
+            } else {
+                &[1.0] // mutated/shortened in second pass
+            }
+        }
+    }
+
+    #[test]
+    fn binary_storage_dot_stem_no_tmp_collision_and_roundtrip() {
+        let dir = tempdir().unwrap();
+        let sutra_path = dir.path().join("v1.0.sutra");
+        let wal_sibling = dir.path().join("v1.0.wal");
+        std::fs::write(&wal_sibling, b"wal-bytes").unwrap();
+
+        let vecs = vec![1.0f32, 0.0, 0.0, 1.0];
+        let docs = br#"[{"id":"a"},{"id":"b"}]"#;
+        let written = BinaryStorage::write_f32(&sutra_path, &vecs, 2, 2, "cosine", docs).unwrap();
+        assert!(written > HEADER_SIZE as u64);
+        assert!(!temp_path_for(&sutra_path).exists());
+        assert_eq!(std::fs::read(&wal_sibling).unwrap(), b"wal-bytes");
+
+        let mmap = MmapVectorStorage::open(&sutra_path).unwrap();
+        assert_eq!(mmap.doc_count(), 2);
+        assert_eq!(mmap.try_get_vector_f32(0).unwrap(), &[1.0, 0.0]);
+        assert_eq!(mmap.try_get_vector_f32(1).unwrap(), &[0.0, 1.0]);
+    }
+
+    #[test]
+    fn binary_storage_cleans_tmp_on_error_and_guards_store() {
+        let dir = tempdir().unwrap();
+        let bad_path = dir.path().join("bad_store.sutra");
+        let store = BadSecondPassStore;
+        let res = BinaryStorage::write_f32_from_store(&bad_path, &store, 1, 2, "cosine", b"[]");
+        assert!(res.is_err());
+        assert!(!bad_path.exists());
+        assert!(!temp_path_for(&bad_path).exists());
+
+        let sq8_path = dir.path().join("bad_sq8.sutra");
+        let sq8_err = BinaryStorage::write_sq8_v4(&sq8_path, &[(0.0, 1.0)], &[1u8, 2], 2, 1, "cosine", b"[]");
+        assert!(sq8_err.is_err());
+        assert!(!temp_path_for(&sq8_path).exists());
     }
 }

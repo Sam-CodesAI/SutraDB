@@ -1,12 +1,15 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use crate::error::SutraError;
+use crate::storage::{atomic_write_with, ensure_parent_dir, sync_parent_dir};
 
 const WAL_BIN_MAGIC: [u8; 4] = *b"SWB1";
 const WAL_LSN_MAGIC: [u8; 4] = *b"SWB2";
+const WAL_BUF_CAP: usize = 64 * 1024;
+const WAL_MAX_PREALLOC_ELEMS: usize = 65_536;
 
 #[derive(Deserialize)]
 struct WalRecordRaw {
@@ -73,28 +76,40 @@ fn encode_wal_body(buf: &mut Vec<u8>, record: &WalRecord) -> Result<(), SutraErr
         .map_err(|_| SutraError::Serialization("WAL docs count overflow".into()))?;
     buf.extend_from_slice(&doc_count.to_le_bytes());
     for d in &record.docs {
-        // Extract vector slice if present as JSON array of numbers for compact LE f32 encoding
+        // Extract vector slice if present as JSON array of finite numbers for compact LE f32 encoding
         if let Some(obj) = d.as_object() {
             if let Some(vec_arr) = obj.get("vector").and_then(|v| v.as_array()) {
-                let mut rest = obj.clone();
-                rest.remove("vector");
-                let json_bytes = serde_json::to_vec(&serde_json::Value::Object(rest))
-                    .map_err(|e| SutraError::Serialization(e.to_string()))?;
-                buf.push(1u8); // flag: has binary vector
-                buf.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-                buf.extend_from_slice(&json_bytes);
-                buf.extend_from_slice(&(vec_arr.len() as u32).to_le_bytes());
-                for x in vec_arr {
-                    let f = x.as_f64().unwrap_or(0.0) as f32;
-                    buf.extend_from_slice(&f.to_le_bytes());
+                let all_finite_f32 = vec_arr.iter().all(|x| {
+                    x.as_f64()
+                        .is_some_and(|f| f.is_finite() && (f as f32).is_finite())
+                });
+                if all_finite_f32 {
+                    let mut rest = obj.clone();
+                    rest.remove("vector");
+                    let json_bytes = serde_json::to_vec(&serde_json::Value::Object(rest))
+                        .map_err(|e| SutraError::Serialization(e.to_string()))?;
+                    let json_len = u32::try_from(json_bytes.len())
+                        .map_err(|_| SutraError::Serialization("WAL doc JSON exceeds u32::MAX".into()))?;
+                    let vec_len = u32::try_from(vec_arr.len())
+                        .map_err(|_| SutraError::Serialization("WAL vector length exceeds u32::MAX".into()))?;
+                    buf.push(1u8); // flag: has binary vector
+                    buf.extend_from_slice(&json_len.to_le_bytes());
+                    buf.extend_from_slice(&json_bytes);
+                    buf.extend_from_slice(&vec_len.to_le_bytes());
+                    for x in vec_arr {
+                        let f = x.as_f64().unwrap_or(0.0) as f32;
+                        buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         let json_bytes = serde_json::to_vec(d)
             .map_err(|e| SutraError::Serialization(e.to_string()))?;
+        let json_len = u32::try_from(json_bytes.len())
+            .map_err(|_| SutraError::Serialization("WAL doc JSON exceeds u32::MAX".into()))?;
         buf.push(0u8); // flag: pure JSON doc
-        buf.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&json_len.to_le_bytes());
         buf.extend_from_slice(&json_bytes);
     }
 
@@ -112,24 +127,35 @@ fn encode_wal_body(buf: &mut Vec<u8>, record: &WalRecord) -> Result<(), SutraErr
     Ok(())
 }
 
-/// Encodes a `WalRecord` into compact LSN-tagged binary format (`SWB2`), storing `lsn` + raw LE floats.
-fn encode_wal_record_with_lsn(record: &WalRecord, lsn: u64) -> Result<Vec<u8>, SutraError> {
-    let mut buf = Vec::with_capacity(264);
-    buf.extend_from_slice(&WAL_LSN_MAGIC);
-    buf.extend_from_slice(&lsn.to_le_bytes());
-    encode_wal_body(&mut buf, record)?;
-    Ok(buf)
+/// Encodes a `WalRecord` into a complete framed `[u32 len][u32 crc32][SWB2][u64 lsn][body]` buffer.
+fn encode_wal_frame_with_lsn(record: &WalRecord, lsn: u64) -> Result<Vec<u8>, SutraError> {
+    let mut frame = Vec::with_capacity(272);
+    frame.extend_from_slice(&[0u8; 8]);
+    frame.extend_from_slice(&WAL_LSN_MAGIC);
+    frame.extend_from_slice(&lsn.to_le_bytes());
+    encode_wal_body(&mut frame, record)?;
+    let payload = &frame[8..];
+    let len = u32::try_from(payload.len())
+        .map_err(|_| SutraError::Serialization("WAL record exceeds u32::MAX".into()))?;
+    let mut hasher = Hasher::new();
+    hasher.update(payload);
+    let crc = hasher.finalize();
+    frame[0..4].copy_from_slice(&len.to_le_bytes());
+    frame[4..8].copy_from_slice(&crc.to_le_bytes());
+    Ok(frame)
 }
 
 fn read_u16_le(slice: &[u8], off: &mut usize) -> Option<u16> {
-    let bytes: [u8; 2] = slice.get(*off..*off + 2)?.try_into().ok()?;
-    *off += 2;
+    let end = off.checked_add(2)?;
+    let bytes: [u8; 2] = slice.get(*off..end)?.try_into().ok()?;
+    *off = end;
     Some(u16::from_le_bytes(bytes))
 }
 
 fn read_u32_le(slice: &[u8], off: &mut usize) -> Option<u32> {
-    let bytes: [u8; 4] = slice.get(*off..*off + 4)?.try_into().ok()?;
-    *off += 4;
+    let end = off.checked_add(4)?;
+    let bytes: [u8; 4] = slice.get(*off..end)?.try_into().ok()?;
+    *off = end;
     Some(u32::from_le_bytes(bytes))
 }
 
@@ -137,43 +163,61 @@ fn decode_wal_body(payload: &[u8], start_off: usize) -> Option<WalRecord> {
     let mut off = start_off;
 
     let op_len = read_u16_le(payload, &mut off)? as usize;
-    let op_bytes = payload.get(off..off.checked_add(op_len)?)?;
-    off += op_len;
+    let op_end = off.checked_add(op_len)?;
+    let op_bytes = payload.get(off..op_end)?;
+    off = op_end;
     let op = String::from_utf8(op_bytes.to_vec()).ok()?;
 
     let doc_count = read_u32_le(payload, &mut off)? as usize;
-    let mut docs = Vec::with_capacity(doc_count.min(65536));
+    // Each encoded doc requires at least 5 bytes (1 byte flag + 4 byte json_len).
+    if doc_count.checked_mul(5)? > payload.len().saturating_sub(off) {
+        return None;
+    }
+    let mut docs = Vec::with_capacity(doc_count.min(WAL_MAX_PREALLOC_ELEMS));
     for _ in 0..doc_count {
         let flag = *payload.get(off)?;
         off += 1;
         let json_len = read_u32_le(payload, &mut off)? as usize;
-        let json_slice = payload.get(off..off.checked_add(json_len)?)?;
-        off += json_len;
+        let json_end = off.checked_add(json_len)?;
+        let json_slice = payload.get(off..json_end)?;
+        off = json_end;
         let mut val: serde_json::Value = serde_json::from_slice(json_slice).ok()?;
-        if flag == 1 {
-            let v_len = read_u32_le(payload, &mut off)? as usize;
-            let byte_len = v_len.checked_mul(4)?;
-            let f_slice = payload.get(off..off.checked_add(byte_len)?)?;
-            off += byte_len;
-            let mut vec_vals = Vec::with_capacity(v_len);
-            let (chunks, _) = f_slice.as_chunks::<4>();
-            for &chunk in chunks {
-                let f = f32::from_le_bytes(chunk);
-                vec_vals.push(serde_json::Value::from(f as f64));
-            }
-            if let Some(map) = val.as_object_mut() {
+        match flag {
+            0 => {}
+            1 => {
+                let v_len = read_u32_le(payload, &mut off)? as usize;
+                let byte_len = v_len.checked_mul(4)?;
+                let v_end = off.checked_add(byte_len)?;
+                let f_slice = payload.get(off..v_end)?;
+                off = v_end;
+                let mut vec_vals = Vec::with_capacity(v_len);
+                let (chunks, _) = f_slice.as_chunks::<4>();
+                for &chunk in chunks {
+                    let f = f32::from_le_bytes(chunk);
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    vec_vals.push(serde_json::Value::from(f as f64));
+                }
+                let map = val.as_object_mut()?;
                 map.insert("vector".to_string(), serde_json::Value::Array(vec_vals));
             }
+            _ => return None,
         }
         docs.push(val);
     }
 
     let id_count = read_u32_le(payload, &mut off)? as usize;
-    let mut ids = Vec::with_capacity(id_count.min(65536));
+    // Each encoded id requires at least 4 bytes (id_len).
+    if id_count.checked_mul(4)? > payload.len().saturating_sub(off) {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(id_count.min(WAL_MAX_PREALLOC_ELEMS));
     for _ in 0..id_count {
         let id_len = read_u32_le(payload, &mut off)? as usize;
-        let id_bytes = payload.get(off..off.checked_add(id_len)?)?;
-        off += id_len;
+        let id_end = off.checked_add(id_len)?;
+        let id_bytes = payload.get(off..id_end)?;
+        off = id_end;
         ids.push(String::from_utf8(id_bytes.to_vec()).ok()?);
     }
 
@@ -197,6 +241,89 @@ fn decode_wal_record_binary(payload: &[u8]) -> Option<LsnWalRecord> {
     None
 }
 
+struct WalScanSummary {
+    max_lsn: u64,
+    valid_offset: u64,
+    file_len: u64,
+    count: u64,
+}
+
+fn scan_wal_frames(
+    wal_path: &Path,
+    mut out_records: Option<&mut Vec<LsnWalRecord>>,
+) -> Result<WalScanSummary, SutraError> {
+    let file = File::open(wal_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(WalScanSummary {
+            max_lsn: 0,
+            valid_offset: 0,
+            file_len: 0,
+            count: 0,
+        });
+    }
+
+    let mut reader = BufReader::with_capacity(WAL_BUF_CAP, file);
+    let mut max_lsn = 0u64;
+    let mut valid_offset = 0u64;
+    let mut count = 0u64;
+    let mut payload_buf: Vec<u8> = Vec::new();
+
+    loop {
+        let mut header = [0u8; 8];
+        match reader.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(SutraError::Io(e)),
+        }
+
+        let len_u32 = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let Ok(len) = usize::try_from(len_u32) else {
+            break;
+        };
+        let Some(frame_end) = valid_offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(len_u32 as u64))
+        else {
+            break;
+        };
+        if frame_end > file_len {
+            break;
+        }
+
+        payload_buf.resize(len, 0);
+        match reader.read_exact(&mut payload_buf[..len]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(SutraError::Io(e)),
+        }
+
+        let mut hasher = Hasher::new();
+        hasher.update(&payload_buf[..len]);
+        if hasher.finalize() != expected_crc {
+            break;
+        }
+
+        let Some(rec) = WriteAheadLog::decode_payload_with_lsn(&payload_buf[..len]) else {
+            break;
+        };
+        max_lsn = max_lsn.max(rec.lsn);
+        count += 1;
+        valid_offset = frame_end;
+        if let Some(ref mut out) = out_records {
+            out.push(rec);
+        }
+    }
+
+    Ok(WalScanSummary {
+        max_lsn,
+        valid_offset,
+        file_len,
+        count,
+    })
+}
+
 /// Append-only Write-Ahead Log with buffered writes (`BufWriter`), batched group commit,
 /// LSN-tagged binary framing (`SWB2`) with backward-compatible `SWB1`/JSON replay,
 /// CRC32 verification, and corrupted-tail recovery.
@@ -205,6 +332,7 @@ pub struct WriteAheadLog {
     writer: BufWriter<File>,
     pub sync_on_append: bool,
     next_lsn: u64,
+    unrepaired_tail: Option<u64>,
 }
 
 impl WriteAheadLog {
@@ -214,63 +342,62 @@ impl WriteAheadLog {
 
     pub fn open_with_sync<P: AsRef<Path>>(path: P, sync_on_append: bool) -> Result<Self, SutraError> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let max_existing = Self::scan_max_lsn(&path);
+        ensure_parent_dir(&path)?;
+        let existed = path.exists();
+        let (max_existing, unrepaired_tail) = match scan_wal_frames(&path, None) {
+            Ok(summary) => {
+                let tail = if summary.valid_offset < summary.file_len {
+                    Some(summary.valid_offset)
+                } else {
+                    None
+                };
+                (summary.max_lsn, tail)
+            }
+            Err(_) => (0, None),
+        };
         let file = OpenOptions::new()
             .read(true)
             .create(true)
             .append(true)
             .open(&path)?;
+        if !existed {
+            sync_parent_dir(&path)?;
+        }
         Ok(Self {
             path,
-            writer: BufWriter::with_capacity(64 * 1024, file),
+            writer: BufWriter::with_capacity(WAL_BUF_CAP, file),
             sync_on_append,
             next_lsn: max_existing.saturating_add(1).max(1),
+            unrepaired_tail,
         })
     }
 
-    fn scan_max_lsn(wal_path: &Path) -> u64 {
-        let mut reader = match File::open(wal_path) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let file_len = match reader.metadata() {
-            Ok(m) => m.len(),
-            Err(_) => return 0,
-        };
-        if file_len == 0 {
-            return 0;
+    fn reopen_append_writer(&mut self) -> Result<(), SutraError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.writer = BufWriter::with_capacity(WAL_BUF_CAP, file);
+        Ok(())
+    }
+
+    fn truncate_file_to(&mut self, valid_offset: u64) -> Result<(), SutraError> {
+        self.writer.flush()?;
+        {
+            let file = OpenOptions::new().write(true).open(&self.path)?;
+            file.set_len(valid_offset)?;
+            file.sync_all()?;
         }
-        let mut max_lsn = 0u64;
-        let mut offset = 0u64;
-        loop {
-            let mut header = [0u8; 8];
-            if reader.read_exact(&mut header).is_err() {
-                break;
-            }
-            let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-            let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-            if offset.saturating_add(8).saturating_add(len as u64) > file_len {
-                break;
-            }
-            let mut payload = vec![0u8; len];
-            if reader.read_exact(&mut payload).is_err() {
-                break;
-            }
-            let mut hasher = Hasher::new();
-            hasher.update(&payload);
-            if hasher.finalize() != expected_crc {
-                break;
-            }
-            let Some(rec) = Self::decode_payload_with_lsn(&payload) else {
-                break;
-            };
-            max_lsn = max_lsn.max(rec.lsn);
-            offset += 8 + len as u64;
+        self.reopen_append_writer()?;
+        Ok(())
+    }
+
+    fn repair_tail_if_needed(&mut self) -> Result<(), SutraError> {
+        if let Some(valid_off) = self.unrepaired_tail.take() {
+            self.truncate_file_to(valid_off)?;
         }
-        max_lsn
+        Ok(())
     }
 
     pub fn set_min_next_lsn(&mut self, min_next_lsn: u64) {
@@ -294,9 +421,12 @@ impl WriteAheadLog {
     /// Appends a mutation entry assigning a monotonic LSN, syncing immediately if `sync_on_append` is enabled.
     pub fn append_lsn(&mut self, record: &WalRecord) -> Result<u64, SutraError> {
         let lsn = self.next_lsn;
-        let payload = encode_wal_record_with_lsn(record, lsn)?;
-        self.write_framed(&payload, self.sync_on_append)?;
-        self.next_lsn = lsn.saturating_add(1);
+        let next = lsn
+            .checked_add(1)
+            .ok_or_else(|| SutraError::CorruptWal("WAL LSN overflow".into()))?;
+        let frame = encode_wal_frame_with_lsn(record, lsn)?;
+        self.write_raw_frame(&frame, self.sync_on_append)?;
+        self.next_lsn = next;
         Ok(lsn)
     }
 
@@ -308,9 +438,12 @@ impl WriteAheadLog {
     /// Buffers a mutation entry in userspace without issuing `fdatasync` until `flush()`.
     pub fn append_buffered(&mut self, record: &WalRecord) -> Result<(), SutraError> {
         let lsn = self.next_lsn;
-        let payload = encode_wal_record_with_lsn(record, lsn)?;
-        self.write_framed(&payload, false)?;
-        self.next_lsn = lsn.saturating_add(1);
+        let next = lsn
+            .checked_add(1)
+            .ok_or_else(|| SutraError::CorruptWal("WAL LSN overflow".into()))?;
+        let frame = encode_wal_frame_with_lsn(record, lsn)?;
+        self.write_raw_frame(&frame, false)?;
+        self.next_lsn = next;
         Ok(())
     }
 
@@ -319,12 +452,20 @@ impl WriteAheadLog {
         if records.is_empty() {
             return Ok(());
         }
+        let mut next = self.next_lsn;
+        let mut frames = Vec::with_capacity(records.len());
         for rec in records {
-            let lsn = self.next_lsn;
-            let payload = encode_wal_record_with_lsn(rec, lsn)?;
-            self.write_framed(&payload, false)?;
-            self.next_lsn = lsn.saturating_add(1);
+            let lsn = next;
+            next = lsn
+                .checked_add(1)
+                .ok_or_else(|| SutraError::CorruptWal("WAL LSN overflow".into()))?;
+            frames.push(encode_wal_frame_with_lsn(rec, lsn)?);
         }
+        self.repair_tail_if_needed()?;
+        for frame in &frames {
+            self.write_raw_frame_no_repair(frame)?;
+        }
+        self.next_lsn = next;
         self.flush()
     }
 
@@ -335,6 +476,26 @@ impl WriteAheadLog {
         self.write_framed(&payload, self.sync_on_append)
     }
 
+    fn write_raw_frame_no_repair(&mut self, frame: &[u8]) -> Result<(), SutraError> {
+        if let Err(e) = self.writer.write_all(frame) {
+            // Discard any unsent partial bytes inside BufWriter so Drop won't flush a torn frame.
+            if let Ok(cloned) = self.writer.get_ref().try_clone() {
+                self.writer = BufWriter::with_capacity(WAL_BUF_CAP, cloned);
+            }
+            return Err(SutraError::Io(e));
+        }
+        Ok(())
+    }
+
+    fn write_raw_frame(&mut self, frame: &[u8], sync: bool) -> Result<(), SutraError> {
+        self.repair_tail_if_needed()?;
+        self.write_raw_frame_no_repair(frame)?;
+        if sync {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     fn write_framed(&mut self, payload: &[u8], sync: bool) -> Result<(), SutraError> {
         let len = u32::try_from(payload.len())
             .map_err(|_| SutraError::Serialization("WAL record exceeds u32::MAX".into()))?;
@@ -343,16 +504,12 @@ impl WriteAheadLog {
         hasher.update(payload);
         let crc = hasher.finalize();
 
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&len.to_le_bytes());
-        header[4..8].copy_from_slice(&crc.to_le_bytes());
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(payload);
 
-        self.writer.write_all(&header)?;
-        self.writer.write_all(payload)?;
-        if sync {
-            self.flush()?;
-        }
-        Ok(())
+        self.write_raw_frame(&frame, sync)
     }
 
     /// Flushes userspace `BufWriter` buffers and issues `sync_data` for durable group commit.
@@ -383,106 +540,25 @@ impl WriteAheadLog {
 
     /// Counts valid WAL frames read-only without truncating or opening a writer.
     pub fn count_records_at<P: AsRef<Path>>(wal_path: P) -> u64 {
-        let mut reader = match File::open(wal_path) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let file_len = match reader.metadata() {
-            Ok(m) => m.len(),
-            Err(_) => return 0,
-        };
-        if file_len == 0 {
-            return 0;
-        }
-        let mut count: u64 = 0;
-        let mut offset: u64 = 0;
-        loop {
-            let mut header = [0u8; 8];
-            if reader.read_exact(&mut header).is_err() {
-                break;
-            }
-            let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-            let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-
-            if offset.saturating_add(8).saturating_add(len as u64) > file_len {
-                break;
-            }
-            let mut payload = vec![0u8; len];
-            if reader.read_exact(&mut payload).is_err() {
-                break;
-            }
-            let mut hasher = Hasher::new();
-            hasher.update(&payload);
-            if hasher.finalize() != expected_crc {
-                break;
-            }
-            if Self::decode_payload(&payload).is_none() {
-                break;
-            }
-            count += 1;
-            offset += 8 + len as u64;
-        }
-        count
+        scan_wal_frames(wal_path.as_ref(), None)
+            .map(|s| s.count)
+            .unwrap_or(0)
     }
 
     /// Replays all valid `SWB2`, legacy `SWB1`, and JSON records with their LSNs.
     /// Truncates trailing corrupted bytes to last valid boundary and updates `next_lsn`.
     pub fn replay_with_lsn(&mut self) -> Result<Vec<LsnWalRecord>, SutraError> {
         self.writer.flush()?;
-        let mut reader = File::open(&self.path)?;
-        let file_len = reader.metadata()?.len();
         let mut records = Vec::new();
-        let mut valid_offset: u64 = 0;
-        let mut max_lsn: u64 = 0;
+        let summary = scan_wal_frames(&self.path, Some(&mut records))?;
 
-        loop {
-            let mut header = [0u8; 8];
-            match reader.read_exact(&mut header) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    break;
-                }
-                Err(e) => return Err(SutraError::Io(e)),
-            }
-
-            let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-            let expected_crc = u32::from_le_bytes(header[4..8].try_into().unwrap());
-
-            if valid_offset.saturating_add(8).saturating_add(len as u64) > file_len {
-                break;
-            }
-
-            let mut payload = vec![0u8; len];
-            match reader.read_exact(&mut payload) {
-                Ok(()) => {}
-                Err(_) => break,
-            }
-
-            let mut hasher = Hasher::new();
-            hasher.update(&payload);
-            let computed_crc = hasher.finalize();
-
-            if computed_crc != expected_crc {
-                break;
-            }
-
-            match Self::decode_payload_with_lsn(&payload) {
-                Some(rec) => {
-                    max_lsn = max_lsn.max(rec.lsn);
-                    records.push(rec);
-                    valid_offset += 8 + len as u64;
-                }
-                None => break,
-            }
+        if summary.file_len > summary.valid_offset {
+            self.truncate_file_to(summary.valid_offset)?;
         }
+        self.unrepaired_tail = None;
 
-        if file_len > valid_offset {
-            let file = OpenOptions::new().write(true).open(&self.path)?;
-            file.set_len(valid_offset)?;
-        }
-
-        if max_lsn >= self.next_lsn {
-            self.next_lsn = max_lsn.saturating_add(1);
+        if summary.max_lsn >= self.next_lsn {
+            self.next_lsn = summary.max_lsn.saturating_add(1);
         }
 
         Ok(records)
@@ -511,37 +587,20 @@ impl WriteAheadLog {
             return Ok(());
         }
 
-        let tmp_path = self.path.with_extension("wal.tmp");
-        {
-            let tmp_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            let mut tmp_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
-            for item in &surviving {
-                let payload = encode_wal_record_with_lsn(&item.record, item.lsn)?;
-                let len = u32::try_from(payload.len())
-                    .map_err(|_| SutraError::Serialization("WAL record exceeds u32::MAX".into()))?;
-                let mut hasher = Hasher::new();
-                hasher.update(&payload);
-                let crc = hasher.finalize();
-                let mut hdr = [0u8; 8];
-                hdr[0..4].copy_from_slice(&len.to_le_bytes());
-                hdr[4..8].copy_from_slice(&crc.to_le_bytes());
-                tmp_writer.write_all(&hdr)?;
-                tmp_writer.write_all(&payload)?;
-            }
-            tmp_writer.flush()?;
-            tmp_writer.get_ref().sync_data()?;
+        let mut encoded_frames = Vec::with_capacity(surviving.len());
+        for item in &surviving {
+            encoded_frames.push(encode_wal_frame_with_lsn(&item.record, item.lsn)?);
         }
-        std::fs::rename(&tmp_path, &self.path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.writer = BufWriter::with_capacity(64 * 1024, file);
+
+        atomic_write_with(&self.path, WAL_BUF_CAP, |tmp_writer| {
+            for frame in &encoded_frames {
+                tmp_writer.write_all(frame)?;
+            }
+            Ok(())
+        })?;
+
+        self.reopen_append_writer()?;
+        self.unrepaired_tail = None;
         self.set_min_next_lsn(flushed_lsn.saturating_add(1));
         Ok(())
     }
@@ -550,19 +609,18 @@ impl WriteAheadLog {
     /// then reopens the handle in buffered append mode for subsequent writes.
     pub fn clear(&mut self) -> Result<(), SutraError> {
         self.writer.flush()?;
+        ensure_parent_dir(&self.path)?;
         {
             let truncated = OpenOptions::new()
+                .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&self.path)?;
-            truncated.sync_data()?;
+            truncated.sync_all()?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.writer = BufWriter::with_capacity(64 * 1024, file);
+        sync_parent_dir(&self.path)?;
+        self.reopen_append_writer()?;
+        self.unrepaired_tail = None;
         Ok(())
     }
 }
@@ -570,5 +628,150 @@ impl WriteAheadLog {
 impl Drop for WriteAheadLog {
     fn drop(&mut self) {
         let _ = self.writer.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::temp_path_for;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn wal_open_and_append_repairs_torn_tail_before_writing() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("torn_append.wal");
+        {
+            let mut wal = WriteAheadLog::open(&wal_path).unwrap();
+            wal.append(&WalRecord {
+                op: "insert".into(),
+                docs: vec![json!({"id": "d1", "vector": [1.0, 0.0]})],
+                ids: Vec::new(),
+            })
+            .unwrap();
+            wal.append(&WalRecord {
+                op: "insert".into(),
+                docs: vec![json!({"id": "d2", "vector": [0.0, 1.0]})],
+                ids: Vec::new(),
+            })
+            .unwrap();
+        }
+        // Simulate crash leaving partial torn frame at EOF
+        {
+            let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(&128u32.to_le_bytes()).unwrap();
+            f.write_all(&0xCAFE_BABEu32.to_le_bytes()).unwrap();
+            f.write_all(&[0xAAu8; 11]).unwrap();
+        }
+
+        // Open and immediately append WITHOUT calling replay() first
+        {
+            let mut wal = WriteAheadLog::open(&wal_path).unwrap();
+            let lsn = wal
+                .append_lsn(&WalRecord {
+                    op: "insert".into(),
+                    docs: vec![json!({"id": "d3", "vector": [0.5, 0.5]})],
+                    ids: Vec::new(),
+                })
+                .unwrap();
+            assert_eq!(lsn, 3);
+        }
+
+        let mut wal_check = WriteAheadLog::open(&wal_path).unwrap();
+        let replayed = wal_check.replay_with_lsn().unwrap();
+        assert_eq!(replayed.len(), 3);
+        assert_eq!(replayed[0].lsn, 1);
+        assert_eq!(replayed[1].lsn, 2);
+        assert_eq!(replayed[2].lsn, 3);
+        assert_eq!(replayed[2].record.docs[0]["id"], "d3");
+    }
+
+    #[test]
+    fn wal_rejects_bad_flag_and_nan_binary_vector_and_preserves_json_array() {
+        // 1. Corrupt binary flag = 2
+        let mut bad_flag = Vec::new();
+        bad_flag.extend_from_slice(&WAL_LSN_MAGIC);
+        bad_flag.extend_from_slice(&1u64.to_le_bytes());
+        bad_flag.extend_from_slice(&6u16.to_le_bytes());
+        bad_flag.extend_from_slice(b"insert");
+        bad_flag.extend_from_slice(&1u32.to_le_bytes());
+        bad_flag.push(2u8); // invalid flag
+        bad_flag.extend_from_slice(&2u32.to_le_bytes());
+        bad_flag.extend_from_slice(b"{}");
+        bad_flag.extend_from_slice(&0u32.to_le_bytes());
+        assert!(WriteAheadLog::decode_payload_with_lsn(&bad_flag).is_none());
+
+        // 2. Corrupt binary vector containing NaN f32 LE bytes
+        let mut nan_vec = Vec::new();
+        nan_vec.extend_from_slice(&WAL_LSN_MAGIC);
+        nan_vec.extend_from_slice(&1u64.to_le_bytes());
+        nan_vec.extend_from_slice(&6u16.to_le_bytes());
+        nan_vec.extend_from_slice(b"insert");
+        nan_vec.extend_from_slice(&1u32.to_le_bytes());
+        nan_vec.push(1u8);
+        nan_vec.extend_from_slice(&2u32.to_le_bytes());
+        nan_vec.extend_from_slice(b"{}");
+        nan_vec.extend_from_slice(&1u32.to_le_bytes());
+        nan_vec.extend_from_slice(&f32::NAN.to_le_bytes());
+        nan_vec.extend_from_slice(&0u32.to_le_bytes());
+        assert!(WriteAheadLog::decode_payload_with_lsn(&nan_vec).is_none());
+
+        // 3. Non-numeric "vector" falls back to JSON flag=0 without corrupting to 0.0
+        let rec = WalRecord {
+            op: "insert".into(),
+            docs: vec![json!({"id": "str_vec", "vector": ["bad", "val"]})],
+            ids: Vec::new(),
+        };
+        let frame = encode_wal_frame_with_lsn(&rec, 7).unwrap();
+        let decoded = WriteAheadLog::decode_payload_with_lsn(&frame[8..]).unwrap();
+        assert_eq!(decoded.lsn, 7);
+        assert_eq!(decoded.record.docs[0]["vector"], json!(["bad", "val"]));
+    }
+
+    #[test]
+    fn wal_truncate_through_lsn_and_batch_error_atomicity() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("rotate.wal");
+        let mut wal = WriteAheadLog::open_with_sync(&wal_path, false).unwrap();
+
+        for i in 1..=5 {
+            wal.append(&WalRecord {
+                op: "insert".into(),
+                docs: vec![json!({"id": format!("doc_{}", i), "vector": [i as f32, 0.0]})],
+                ids: Vec::new(),
+            })
+            .unwrap();
+        }
+        wal.flush().unwrap();
+
+        // Failing batch (op > u16::MAX) must not advance next_lsn
+        let huge_op = "x".repeat(70_000);
+        let bad_batch = vec![
+            WalRecord {
+                op: "insert".into(),
+                docs: vec![json!({"id": "ok"})],
+                ids: Vec::new(),
+            },
+            WalRecord {
+                op: huge_op,
+                docs: Vec::new(),
+                ids: Vec::new(),
+            },
+        ];
+        assert!(wal.append_batch(&bad_batch).is_err());
+        assert_eq!(wal.next_lsn(), 6);
+
+        wal.truncate_through_lsn(3).unwrap();
+        assert!(!temp_path_for(&wal_path).exists());
+        let rem = wal.replay_with_lsn().unwrap();
+        assert_eq!(rem.len(), 2);
+        assert_eq!(rem[0].lsn, 4);
+        assert_eq!(rem[1].lsn, 5);
+        assert_eq!(wal.next_lsn(), 6);
+
+        wal.truncate_through_lsn(5).unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+        assert_eq!(wal.next_lsn(), 6);
     }
 }

@@ -380,8 +380,24 @@ impl SQ8Arena {
         query_sum: f32,
         metric: Metric,
     ) -> Result<f32, SutraError> {
-        let (min_val, scale) = self.params[idx];
-        sq8_score_slice(self.data_slice(idx), min_val, scale, query, query_sum, metric)
+        let Some(&(min_val, scale)) = self.params.get(idx) else {
+            return Err(SutraError::InvalidHeader(format!(
+                "SQ8Arena index {} out of bounds (len={})",
+                idx,
+                self.params.len()
+            )));
+        };
+        let start = idx.saturating_mul(self.dim);
+        let end = start.saturating_add(self.dim);
+        let Some(slice) = self.data.get(start..end) else {
+            return Err(SutraError::InvalidHeader(format!(
+                "SQ8Arena data slice {}..{} out of bounds (data_len={})",
+                start,
+                end,
+                self.data.len()
+            )));
+        };
+        sq8_score_slice(slice, min_val, scale, query, query_sum, metric)
     }
 
     /// Quantizes all rows of a contiguous FP32 arena directly into the flat SQ8 slab.
@@ -472,7 +488,16 @@ impl BQArena {
 
     #[inline]
     pub fn try_hamming_idx(&self, idx: usize, query_words: &[u64]) -> Result<u32, SutraError> {
-        try_hamming_distance_words(self.word_slice(idx), query_words)
+        let start = idx.saturating_mul(self.words_per_vec);
+        let end = start.saturating_add(self.words_per_vec);
+        let Some(slice) = self.bits.get(start..end) else {
+            return Err(SutraError::InvalidHeader(format!(
+                "BQArena index {} out of bounds (len={})",
+                idx,
+                self.len()
+            )));
+        };
+        try_hamming_distance_words(slice, query_words)
     }
 
     pub fn from_flat_f32(flat_f32: &[f32], dim: usize, centroid: Option<&[f32]>) -> Self {

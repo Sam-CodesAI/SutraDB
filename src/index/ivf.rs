@@ -97,7 +97,11 @@ impl IVFIndex {
 
         let mut min_dists = vec![f32::INFINITY; n];
         for _ in 1..k_clusters {
-            let newest = centroids.last().unwrap();
+            let Some(newest) = centroids.last() else {
+                return Err(SutraError::IndexNotTrained(
+                    "Missing initial IVF centroid during k-means++ seeding".into(),
+                ));
+            };
             let mut sum_dists = 0.0f64;
 
             for (i, d_slot) in min_dists.iter_mut().enumerate() {

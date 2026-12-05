@@ -61,7 +61,7 @@ impl ApiKeyPolicy {
         }
         if let Some(ref prefs) = self.prefixes {
             for p in prefs {
-                if collection_name.starts_with(p) {
+                if !p.is_empty() && collection_name.starts_with(p) {
                     return true;
                 }
             }
@@ -217,7 +217,11 @@ impl AuthConfig {
     pub fn extract_token_from_http_headers(headers: &HashMap<String, String>) -> Option<String> {
         if let Some(auth_val) = headers.get("authorization") {
             let trimmed = auth_val.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            if trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            {
                 let tok = trimmed[7..].trim();
                 if !tok.is_empty() {
                     return Some(tok.to_string());
@@ -236,7 +240,11 @@ impl AuthConfig {
     pub fn extract_token_from_grpc_metadata(metadata: &MetadataMap) -> Option<String> {
         if let Some(auth_val) = metadata.get("authorization").and_then(|v| v.to_str().ok()) {
             let trimmed = auth_val.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            if trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            {
                 let tok = trimmed[7..].trim();
                 if !tok.is_empty() {
                     return Some(tok.to_string());
@@ -263,9 +271,9 @@ impl AuthConfig {
             return Ok(None);
         }
         let token = Self::extract_token_from_grpc_metadata(metadata);
-        let policy = self
-            .authenticate_token(token.as_deref())?
-            .expect("Policy present when auth enabled");
+        let Some(policy) = self.authenticate_token(token.as_deref())? else {
+            return Ok(None);
+        };
         if policy.role < required_role {
             return Err(Status::permission_denied(format!(
                 "Insufficient role: requires {:?}, got {:?}",
@@ -293,10 +301,12 @@ impl AuthConfig {
             return Ok(None);
         }
         let token = Self::extract_token_from_http_headers(headers);
-        let policy = self
+        let Some(policy) = self
             .authenticate_token(token.as_deref())
             .map_err(HttpAuthError::from_status)?
-            .expect("Policy present when auth enabled");
+        else {
+            return Ok(None);
+        };
         if policy.role < required_role {
             return Err(HttpAuthError {
                 status: 403,

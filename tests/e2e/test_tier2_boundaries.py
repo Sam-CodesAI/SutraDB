@@ -1103,6 +1103,100 @@ def test_f7_boundary_playground_xss_and_bad_search_inputs(playground_server: str
     assert r_bad_json.status_code == 400
 
 
+def test_f7_boundary_playground_blocks_source_db_and_bad_payloads(playground_server: str) -> None:
+    """Playground must never expose app.py/sutra_data, must emit CSP, and must reject non-dict/bool search bodies."""
+    r_home = httpx.get(f"{playground_server}/", timeout=5.0)
+    assert r_home.status_code == 200
+    assert "content-security-policy" in {k.lower() for k in r_home.headers}
+
+    for blocked in ("/app.py", "/sutra_data/knowledge_base.sutra", "/sutra_data/knowledge_base.wal"):
+        r_blk = httpx.get(f"{playground_server}{blocked}", timeout=5.0)
+        assert r_blk.status_code in (403, 404), f"Sensitive playground path {blocked} returned {r_blk.status_code}"
+
+    for bad_body in ([1, 2, 3], {"text": None}, {"text": "hnsw", "top_k": True}, {"text": "hnsw", "mode": "bogus"}):
+        r_bad = httpx.post(f"{playground_server}/api/search", json=bad_body, timeout=5.0)
+        assert r_bad.status_code == 400, f"Bad search payload {bad_body!r} returned {r_bad.status_code}"
+
+
+def test_f7_boundary_fastapi_rbac_fail_closed_and_nan_inf_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FastAPI rejects malformed RBAC config, empty prefixes, NaN/Inf floats, non-digit Content-Length, and handles CORS in proxy mode."""
+    from fastapi.testclient import TestClient
+    from sutradb.server import _RbacPolicy, create_app
+
+    # 1. Malformed RBAC collections/prefixes (string instead of list) must fail closed, never wildcard
+    monkeypatch.setenv("SUTRA_RBAC_CONFIG", json.dumps({"k1": {"role": "read", "collections": "pub_*"}}))
+    with pytest.raises(ValueError):
+        create_app(data_dir=str(tmp_path / "bad_rbac"))
+
+    # Empty prefix must never act as wildcard
+    empty_pref_policy = _RbacPolicy(key="k2", role="read", prefixes=[""])
+    assert empty_pref_policy.allows_collection("secret_col") is False
+
+    # 2. NaN/Inf and schema validation on FastAPI
+    monkeypatch.delenv("SUTRA_RBAC_CONFIG", raising=False)
+    monkeypatch.delenv("SUTRA_API_KEY", raising=False)
+    monkeypatch.delenv("SUTRA_BACKEND_URL", raising=False)
+    app = create_app(data_dir=str(tmp_path / "nan_db"))
+    with TestClient(app) as client:
+        assert client.post("/collections", json={"name": "nan_col", "dimension": 4}).status_code == 201
+        # Excessive ef_construction and untrained PQ return clean 4xx (never 500)
+        assert client.post("/collections/nan_col/hnsw", json={"ef_construction": 999999999}).status_code == 422
+        assert client.post("/collections/nan_col/pq").status_code == 400
+
+        assert client.post(
+            "/collections/nan_col/insert",
+            json={"documents": [{"id": "d1", "vector": [1.0, 0.0, 0.0, 0.0], "text": "ok"}]},
+        ).status_code == 200
+
+        # Raw JSON containing NaN / Infinity must be rejected cleanly with 400/422
+        for raw_query in (
+            b'{"vector": [1.0, NaN, 0.0, 0.0], "top_k": 1}',
+            b'{"vector": [1.0, Infinity, 0.0, 0.0], "top_k": 1}',
+            b'{"vector": [1.0, 0.0, 0.0, 0.0], "text": "ok", "alpha": NaN}',
+            b'{"vector": [1.0, 0.0, 0.0, 0.0], "text": "ok", "alpha": 1.5}',
+            b'{"vector": [1.0, 0.0, 0.0, 0.0], "text": "ok", "dense_weight": Infinity}',
+            b'{"vector": [1.0, 0.0, 0.0, 0.0], "text": "ok", "bm25_weight": NaN}',
+        ):
+            r_q = client.post(
+                "/collections/nan_col/query",
+                content=raw_query,
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_q.status_code in (400, 422), f"Accepted invalid query {raw_query!r}: {r_q.status_code}"
+
+        for raw_ins in (
+            b'{"documents": "not-a-list"}',
+            b'{"documents": [{"id": "bad_nan", "vector": [1.0, NaN, 0.0, 0.0]}]}',
+        ):
+            r_i = client.post(
+                "/collections/nan_col/insert",
+                content=raw_ins,
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_i.status_code in (400, 422), f"Accepted invalid insert {raw_ins!r}: {r_i.status_code}"
+
+        # Signed Content-Length (+5) must be rejected cleanly
+        r_plus = client.post(
+            "/collections/nan_col/query",
+            content=b'{"text":"ok"}',
+            headers={"Content-Type": "application/json", "Content-Length": "+13"},
+        )
+        assert r_plus.status_code == 400
+
+
+def test_f7_boundary_workbench_url_encoding_and_auth_hygiene(rest_client: Any) -> None:
+    """Workbench HTML encodes collection names and document IDs via encodeURIComponent and clears stale state on auth failure."""
+    html = rest_client.get("/ui").text
+    assert "encodeURIComponent(id)" in html
+    assert "encodeURIComponent(currentCollection.name)" in html
+    assert "encodeURIComponent(name)" in html
+    assert "`/collections/${currentCollection.name}/" not in html
+    assert "`/collections/${name}/" not in html
+
+
 # =============================================================================
 # F8: gRPC Server & Container Boundaries (5 tests)
 # =============================================================================

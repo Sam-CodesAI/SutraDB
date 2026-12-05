@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -28,8 +28,8 @@ use crate::sparse::SparseIndex;
 use crate::storage::index_file::index_sidecar_path;
 use crate::storage::manifest::{CollectionManifest, SegmentMeta};
 use crate::storage::{
-    BinaryStorage, IndexStorage, MmapVectorStorage, PersistedDocDirectory, PersistedIndexes,
-    HEADER_MAGIC_V4, HEADER_SIZE,
+    atomic_write_with, sync_dir, BinaryStorage, IndexStorage, MmapVectorStorage,
+    PersistedDocDirectory, PersistedIndexes, HEADER_MAGIC_V4, HEADER_SIZE,
 };
 
 fn now_epoch_ms() -> u64 {
@@ -44,35 +44,31 @@ fn tombstones_path_for(seg_dir: &Path) -> PathBuf {
 }
 
 fn save_roaring_atomic(path: &Path, bm: &RoaringBitmap) -> Result<(), SutraError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut bytes = Vec::with_capacity(bm.serialized_size().max(16));
     bm.serialize_into(&mut bytes)
         .map_err(|e| SutraError::Serialization(e.to_string()))?;
-    let tmp = path.with_extension("rb.tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        f.sync_data()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write_with(path, 64 * 1024, |writer| {
+        writer.write_all(&bytes)?;
+        Ok(())
+    })
 }
 
 fn load_roaring(path: &Path) -> Result<RoaringBitmap, SutraError> {
-    if !path.exists() {
-        return Ok(RoaringBitmap::new());
-    }
-    let bytes = std::fs::read(path)?;
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RoaringBitmap::new()),
+        Err(e) => return Err(SutraError::Io(e)),
+    };
     RoaringBitmap::deserialize_from(&bytes[..]).map_err(|e| {
         SutraError::InvalidHeader(format!("Corrupt segment tombstones '{}': {}", path.display(), e))
     })
+}
+
+fn copy_file_synced(src: &Path, dst: &Path) -> Result<(), SutraError> {
+    std::fs::copy(src, dst)?;
+    let f = File::open(dst)?;
+    f.sync_data()?;
+    Ok(())
 }
 
 /// Configuration for building a new immutable sealed segment on disk.
@@ -163,9 +159,49 @@ impl SealedSegment {
         mut flat_vectors: Vec<f32>,
         cfg: SegmentBuildConfig,
     ) -> Result<(Arc<Self>, SegmentMeta), SutraError> {
-        std::fs::create_dir_all(segments_root)?;
         let dim = cfg.dimension;
         let doc_count = docs.len();
+        let doc_count_u32 = u32::try_from(doc_count)
+            .map_err(|_| SutraError::InvalidHeader("Segment doc_count overflows u32".into()))?;
+        let dim_u32 = u32::try_from(dim)
+            .map_err(|_| SutraError::InvalidHeader("Segment dimension overflows u32".into()))?;
+        let expected_flat = doc_count
+            .checked_mul(dim)
+            .ok_or_else(|| SutraError::InvalidHeader("Segment doc_count * dim overflows usize".into()))?;
+        if flat_vectors.len() != expected_flat {
+            return Err(SutraError::DimensionMismatch {
+                expected: expected_flat,
+                got: flat_vectors.len(),
+            });
+        }
+        if cfg.hnsw_quantization == HnswQuantization::Bq && cfg.metric == Metric::Euclidean {
+            return Err(SutraError::InvalidQuery(
+                "BQ quantized HNSW is not supported for Euclidean metric".into(),
+            ));
+        }
+
+        let meta_base_offset = if cfg.enable_sq8 {
+            let params_bytes = doc_count
+                .checked_mul(8)
+                .ok_or_else(|| SutraError::InvalidHeader("Segment SQ8 params overflow".into()))?;
+            let vec_bytes = doc_count
+                .checked_mul(dim)
+                .ok_or_else(|| SutraError::InvalidHeader("Segment SQ8 vectors overflow".into()))?;
+            HEADER_SIZE
+                .checked_add(params_bytes)
+                .and_then(|v| v.checked_add(vec_bytes))
+                .ok_or_else(|| SutraError::InvalidHeader("Segment SQ8 offset overflow".into()))?
+        } else {
+            let vec_bytes = doc_count
+                .checked_mul(dim)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| SutraError::InvalidHeader("Segment vector byte size overflow".into()))?;
+            HEADER_SIZE
+                .checked_add(vec_bytes)
+                .ok_or_else(|| SutraError::InvalidHeader("Segment vector offset overflow".into()))?
+        };
+
+        std::fs::create_dir_all(segments_root)?;
         let dir_name = CollectionManifest::segment_dir_name(cfg.segment_id);
         let staging_dir = segments_root.join(format!(".tmp_{}", dir_name));
         let final_dir = segments_root.join(&dir_name);
@@ -174,6 +210,7 @@ impl SealedSegment {
             let _ = std::fs::remove_dir_all(&staging_dir);
         }
         std::fs::create_dir_all(&staging_dir)?;
+        let mut published = false;
 
         let result = (|| -> Result<(Arc<Self>, SegmentMeta), SutraError> {
             let is_cosine = cfg.metric == Metric::Cosine;
@@ -183,18 +220,7 @@ impl SealedSegment {
                 }
             }
 
-            let meta_base_offset = if cfg.enable_sq8 {
-                HEADER_SIZE
-                    .checked_add(doc_count * 8)
-                    .and_then(|v| v.checked_add(doc_count * dim))
-                    .ok_or_else(|| SutraError::InvalidHeader("Segment SQ8 offset overflow".into()))?
-            } else {
-                HEADER_SIZE
-                    .checked_add(doc_count * dim * 4)
-                    .ok_or_else(|| SutraError::InvalidHeader("Segment vector offset overflow".into()))?
-            };
-
-            let mut meta_bytes = Vec::with_capacity(doc_count * 128 + 2);
+            let mut meta_bytes = Vec::with_capacity(doc_count.saturating_mul(128).saturating_add(2));
             meta_bytes.push(b'[');
             let mut payload_offsets: Vec<(u64, u32)> = Vec::with_capacity(doc_count);
             let mut dir_ids: Vec<String> = Vec::with_capacity(doc_count);
@@ -216,8 +242,11 @@ impl SealedSegment {
                 serialize_doc_json(&mut meta_bytes, doc)?;
                 let obj_len = u32::try_from(meta_bytes.len() - obj_rel_start)
                     .map_err(|_| SutraError::InvalidHeader("Document payload length overflow".into()))?;
-                let abs_off = u64::try_from(meta_base_offset + obj_rel_start)
-                    .map_err(|_| SutraError::InvalidHeader("Document payload offset overflow".into()))?;
+                let abs_usize = meta_base_offset
+                    .checked_add(obj_rel_start)
+                    .ok_or_else(|| SutraError::InvalidHeader("Document payload offset overflow".into()))?;
+                let abs_off = u64::try_from(abs_usize)
+                    .map_err(|_| SutraError::InvalidHeader("Document payload offset overflows u64".into()))?;
                 payload_offsets.push((abs_off, obj_len));
                 dir_ids.push(doc.id.clone());
                 if let Some(ref ns) = doc.namespace {
@@ -239,11 +268,6 @@ impl SealedSegment {
             meta_bytes.push(b']');
             bm25.add_documents(&corpus);
 
-            if cfg.hnsw_quantization == HnswQuantization::Bq && cfg.metric == Metric::Euclidean {
-                return Err(SutraError::InvalidQuery(
-                    "BQ quantized HNSW is not supported for Euclidean metric".into(),
-                ));
-            }
             let sutra_path = staging_dir.join("segment.sutra");
             let need_sq8 = cfg.enable_sq8 || cfg.hnsw_quantization == HnswQuantization::Sq8;
             let sq8_arena = if cfg.enable_sq8 {
@@ -252,8 +276,8 @@ impl SealedSegment {
                     &sutra_path,
                     &sq.params,
                     &sq.data,
-                    doc_count as u32,
-                    dim as u32,
+                    doc_count_u32,
+                    dim_u32,
                     cfg.metric.as_str(),
                     &meta_bytes,
                 )?;
@@ -262,8 +286,8 @@ impl SealedSegment {
                 BinaryStorage::write_f32(
                     &sutra_path,
                     &flat_vectors,
-                    doc_count as u32,
-                    dim as u32,
+                    doc_count_u32,
+                    dim_u32,
                     cfg.metric.as_str(),
                     &meta_bytes,
                 )?;
@@ -406,17 +430,20 @@ impl SealedSegment {
             };
             IndexStorage::write_for_parent(
                 &sutra_path,
-                doc_count as u32,
-                dim as u32,
+                doc_count_u32,
+                dim_u32,
                 parent_crc32,
                 &persisted,
             )?;
 
             save_roaring_atomic(&tombstones_path_for(&staging_dir), &RoaringBitmap::new())?;
+            sync_dir(&staging_dir)?;
             if final_dir.exists() {
                 std::fs::remove_dir_all(&final_dir)?;
             }
             std::fs::rename(&staging_dir, &final_dir)?;
+            published = true;
+            sync_dir(segments_root)?;
 
             let final_sutra = final_dir.join("segment.sutra");
             let final_mmap = Arc::new(MmapVectorStorage::open_lazy(&final_sutra)?);
@@ -443,7 +470,7 @@ impl SealedSegment {
             let seg = Arc::new(Self {
                 segment_id: cfg.segment_id,
                 dir_name,
-                dir: final_dir,
+                dir: final_dir.clone(),
                 metric: cfg.metric,
                 dimension: dim,
                 doc_count,
@@ -483,8 +510,13 @@ impl SealedSegment {
             Ok((seg, meta))
         })();
 
-        if result.is_err() && staging_dir.exists() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+        if result.is_err() {
+            if staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+            if published && final_dir.exists() {
+                let _ = std::fs::remove_dir_all(&final_dir);
+            }
         }
         result
     }
@@ -506,19 +538,23 @@ impl SealedSegment {
             let _ = std::fs::remove_dir_all(&staging_dir);
         }
         std::fs::create_dir_all(&staging_dir)?;
+        let mut published = false;
 
         let res = (|| -> Result<(Arc<Self>, SegmentMeta), SutraError> {
             let dst_sutra = staging_dir.join("segment.sutra");
-            std::fs::copy(src_sutra_path, &dst_sutra)?;
+            copy_file_synced(src_sutra_path, &dst_sutra)?;
             let src_idx = index_sidecar_path(src_sutra_path);
             if src_idx.is_file() {
-                let _ = std::fs::copy(&src_idx, staging_dir.join("segment.sutra.idx"));
+                copy_file_synced(&src_idx, &staging_dir.join("segment.sutra.idx"))?;
             }
             save_roaring_atomic(&tombstones_path_for(&staging_dir), &RoaringBitmap::new())?;
+            sync_dir(&staging_dir)?;
             if final_dir.exists() {
                 std::fs::remove_dir_all(&final_dir)?;
             }
             std::fs::rename(&staging_dir, &final_dir)?;
+            published = true;
+            sync_dir(segments_root)?;
             let meta_seed = SegmentMeta {
                 segment_id,
                 dir_name: dir_name.clone(),
@@ -533,8 +569,13 @@ impl SealedSegment {
             Ok((seg, meta))
         })();
 
-        if res.is_err() && staging_dir.exists() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+        if res.is_err() {
+            if staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+            if published && final_dir.exists() {
+                let _ = std::fs::remove_dir_all(&final_dir);
+            }
         }
         res
     }
@@ -553,6 +594,14 @@ impl SealedSegment {
         let doc_count = header.doc_count as usize;
 
         let tombstones = load_roaring(&tombstones_path_for(seg_dir))?;
+        if let Some(max_tomb) = tombstones.max() {
+            if (max_tomb as usize) >= doc_count {
+                return Err(SutraError::InvalidHeader(format!(
+                    "Segment tombstones ID {} out of bounds (doc_count={})",
+                    max_tomb, doc_count
+                )));
+            }
+        }
         let mut restored_idx = IndexStorage::read_for_parent(
             &sutra_path,
             header.doc_count,
@@ -598,10 +647,18 @@ impl SealedSegment {
         };
 
         let (ids, namespaces, payload_offsets, multimodal_docs, fallback_docs) = if can_use_v2_lazy {
-            let sidecar = restored_idx.as_mut().unwrap();
-            let doc_dir = sidecar.doc_directory.take().unwrap();
-            metadata_index = sidecar.metadata_index.take().unwrap();
-            bm25 = sidecar.bm25.take().unwrap();
+            let sidecar = restored_idx.as_mut().ok_or_else(|| {
+                SutraError::InvalidHeader("Segment sidecar missing".into())
+            })?;
+            let doc_dir = sidecar.doc_directory.take().ok_or_else(|| {
+                SutraError::InvalidHeader("Segment sidecar doc_directory missing".into())
+            })?;
+            metadata_index = sidecar.metadata_index.take().ok_or_else(|| {
+                SutraError::InvalidHeader("Segment sidecar metadata_index missing".into())
+            })?;
+            bm25 = sidecar.bm25.take().ok_or_else(|| {
+                SutraError::InvalidHeader("Segment sidecar bm25 missing".into())
+            })?;
 
             if doc_dir.ids.len() != doc_count || doc_dir.payload_offsets.len() != doc_count {
                 return Err(SutraError::InvalidHeader(
@@ -628,7 +685,10 @@ impl SealedSegment {
             } else if is_v4_sq8 {
                 sq8_vectors.reserve(doc_count);
                 if hnsw_quant == HnswQuantization::Fp32 {
-                    vectors.data.reserve(doc_count * dim);
+                    let cap = doc_count.checked_mul(dim).ok_or_else(|| {
+                        SutraError::InvalidHeader("Segment vector reserve overflow".into())
+                    })?;
+                    vectors.data.reserve(cap);
                 }
                 for i in 0..doc_count {
                     let (min_val, scale) = mmap.get_sq8_params(i)?;
@@ -644,7 +704,10 @@ impl SealedSegment {
                 }
                 use_sq8 = true;
             } else {
-                vectors.data.reserve(doc_count * dim);
+                let cap = doc_count.checked_mul(dim).ok_or_else(|| {
+                    SutraError::InvalidHeader("Segment vector reserve overflow".into())
+                })?;
+                vectors.data.reserve(cap);
                 for i in 0..doc_count {
                     let sq8_slice = mmap.try_get_vector_sq8(i)?;
                     let dequant: Vec<f32> = sq8_slice.iter().map(|&b| (b as f32) / 255.0).collect();
@@ -697,7 +760,10 @@ impl SealedSegment {
                     vectors = VectorArena::from_mmap(Arc::clone(&mmap));
                 }
             } else if hnsw_quant == HnswQuantization::Fp32 || !is_v4_sq8 {
-                vectors.data.reserve(doc_count * dim);
+                let cap = doc_count.checked_mul(dim).ok_or_else(|| {
+                    SutraError::InvalidHeader("Segment vector reserve overflow".into())
+                })?;
+                vectors.data.reserve(cap);
             }
             let mut docs_vec = Vec::with_capacity(doc_count);
             let mut ids_vec = Vec::with_capacity(doc_count);
@@ -791,7 +857,12 @@ impl SealedSegment {
                     .unwrap_or("seg_000001")
                     .to_string()
             });
-        let seg_id = meta.as_ref().map(|m| m.segment_id).unwrap_or(1);
+        let seg_id = meta.as_ref().map(|m| m.segment_id).unwrap_or_else(|| {
+            dir_name
+                .strip_prefix("seg_")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1)
+        });
         let min_lsn = meta.as_ref().map(|m| m.min_lsn).unwrap_or(0);
         let max_lsn = meta.as_ref().map(|m| m.max_lsn).unwrap_or(0);
         let created_at_ms = meta
@@ -872,15 +943,50 @@ impl SealedSegment {
         if local_idx >= self.doc_count {
             return Ok(false);
         }
+        let idx_u32 = u32::try_from(local_idx)
+            .map_err(|_| SutraError::InvalidHeader("Segment doc index overflows u32".into()))?;
         let mut guard = self
             .tombstones
             .write()
             .map_err(|_| SutraError::InvalidQuery("Segment tombstone lock poisoned".into()))?;
-        let inserted = guard.insert(local_idx as u32);
+        let inserted = guard.insert(idx_u32);
         if inserted {
-            save_roaring_atomic(&tombstones_path_for(&self.dir), &guard)?;
+            if let Err(e) = save_roaring_atomic(&tombstones_path_for(&self.dir), &guard) {
+                guard.remove(idx_u32);
+                return Err(e);
+            }
         }
         Ok(inserted)
+    }
+
+    /// Marks multiple local indices as deleted and persists `tombstones.rb` in a single atomic write.
+    pub fn mark_tombstones_batch(&self, local_indices: &[usize]) -> Result<usize, SutraError> {
+        if local_indices.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self
+            .tombstones
+            .write()
+            .map_err(|_| SutraError::InvalidQuery("Segment tombstone lock poisoned".into()))?;
+        let mut added = Vec::new();
+        for &local_idx in local_indices {
+            if local_idx < self.doc_count {
+                if let Ok(idx_u32) = u32::try_from(local_idx) {
+                    if guard.insert(idx_u32) {
+                        added.push(idx_u32);
+                    }
+                }
+            }
+        }
+        if !added.is_empty() {
+            if let Err(e) = save_roaring_atomic(&tombstones_path_for(&self.dir), &guard) {
+                for id in added {
+                    guard.remove(id);
+                }
+                return Err(e);
+            }
+        }
+        Ok(added.len())
     }
 
     pub fn get_document_raw(&self, local_idx: usize) -> Result<Option<NativeDocument>, SutraError> {
@@ -958,8 +1064,11 @@ impl SealedSegment {
             .map_err(|_| SutraError::InvalidQuery("Segment tombstone lock poisoned".into()))?
             .clone();
         let live_cap = self.doc_count.saturating_sub(tomb.len() as usize);
+        let flat_cap = live_cap
+            .checked_mul(self.dimension)
+            .ok_or_else(|| SutraError::InvalidHeader("Segment live entries capacity overflow".into()))?;
         let mut docs = Vec::with_capacity(live_cap);
-        let mut flat = Vec::with_capacity(live_cap * self.dimension);
+        let mut flat = Vec::with_capacity(flat_cap);
         for i in 0..self.doc_count {
             if tomb.contains(i as u32) {
                 continue;
@@ -980,6 +1089,14 @@ impl SealedSegment {
 
     /// Executes filtered/vector/BM25/sparse/ColBERT retrieval over this immutable segment.
     pub fn query_segment(&self, params: &SegmentQueryParams<'_>) -> Result<SegmentQueryOutput, SutraError> {
+        if let Some(q) = params.normalized_q {
+            if q.len() != self.dimension {
+                return Err(SutraError::DimensionMismatch {
+                    expected: self.dimension,
+                    got: q.len(),
+                });
+            }
+        }
         let n = self.doc_count;
         if n == 0 || params.top_k == 0 {
             return Ok(SegmentQueryOutput {
@@ -1043,11 +1160,25 @@ impl SealedSegment {
                                     }
                                 }
                                 let score = if !self.vectors_evicted {
-                                    compute_vector_score(
+                                    if let Some(v) = self.vectors.get(idx) {
+                                        compute_vector_score(
+                                            normalized_q,
+                                            v,
+                                            self.metric,
+                                            is_cosine,
+                                        )?
+                                    } else {
+                                        continue;
+                                    }
+                                } else if self.mmap.header().quant_mode == 1
+                                    && self.use_sq8
+                                    && idx < self.sq8_vectors.len()
+                                {
+                                    self.sq8_vectors.try_score_idx(
+                                        idx,
                                         normalized_q,
-                                        &self.vectors[idx],
+                                        q_sum,
                                         self.metric,
-                                        is_cosine,
                                     )?
                                 } else if let Some(v) = self.get_vector(idx) {
                                     compute_vector_score(
@@ -1055,13 +1186,6 @@ impl SealedSegment {
                                         v.as_ref(),
                                         self.metric,
                                         is_cosine,
-                                    )?
-                                } else if self.use_sq8 && idx < self.sq8_vectors.len() {
-                                    self.sq8_vectors.try_score_idx(
-                                        idx,
-                                        normalized_q,
-                                        q_sum,
-                                        self.metric,
                                     )?
                                 } else {
                                     continue;
@@ -1089,9 +1213,14 @@ impl SealedSegment {
                                     self.build_search_result(idx, sc, Some(sc), None, None, None)
                                 })
                                 .collect::<Result<Vec<_>, _>>()?;
+                            let dense_candidates = if params.return_raw_modalities {
+                                hits.iter().map(|r| (r.clone(), r.score)).collect()
+                            } else {
+                                Vec::new()
+                            };
                             return Ok(SegmentQueryOutput {
                                 direct_hits: hits,
-                                dense_candidates: Vec::new(),
+                                dense_candidates,
                                 bm25_candidates: Vec::new(),
                                 sparse_candidates: Vec::new(),
                                 colbert_candidates: Vec::new(),
@@ -1178,7 +1307,7 @@ impl SealedSegment {
             .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
         let can_use_ivf = !self.vectors_evicted && self.ivf.is_some();
         let cand_k = if params.hybrid && num_modalities >= 2 {
-            (params.top_k * 4).max(64).min(n)
+            params.top_k.saturating_mul(4).max(64).min(n)
         } else {
             params.top_k
         };
@@ -1190,105 +1319,119 @@ impl SealedSegment {
         };
 
         if let Some(normalized_q) = params.normalized_q {
+            let mut ann_filled = false;
             if params.use_ann
-                && (!has_text && !has_sparse && !has_colbert || (params.hybrid && num_modalities >= 2))
+                && ((!has_text && !has_sparse && !has_colbert) || (params.hybrid && num_modalities >= 2))
                 && !self.dirty_index
                 && !should_bypass_hnsw
                 && (can_use_hnsw || can_use_ivf)
             {
-                if let Some(ref hnsw) = self.hnsw {
-                    let owned_bm: Option<RoaringBitmap> = if exact_bitmap.is_some() {
-                        None
-                    } else if params.filter.is_some() || params.namespace.is_some() || !tomb.is_empty() {
-                        Some(
-                            mask.iter()
-                                .enumerate()
-                                .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let filter_bm = exact_bitmap.as_ref().or(owned_bm.as_ref());
-                    let ann_res = hnsw.search_two_stage(
-                        normalized_q,
-                        self.dimension,
-                        cand_k,
-                        params.rerank_k,
-                        self.metric,
-                        is_cosine,
-                        filter_bm,
-                        Some(&self.vectors),
-                        Some(&self.sq8_vectors),
-                        Some(&self.bq_vectors),
-                        self.bq_centroid.as_deref(),
-                        |idx| self.get_vector(idx),
-                    )?;
-                    if num_modalities == 1 || !params.hybrid {
-                        let hits = ann_res
-                            .into_iter()
-                            .map(|(id, sc)| {
-                                self.build_search_result(id as usize, sc, Some(sc), None, None, None)
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        return Ok(SegmentQueryOutput {
-                            direct_hits: hits,
-                            dense_candidates: Vec::new(),
-                            bm25_candidates: Vec::new(),
-                            sparse_candidates: Vec::new(),
-                            colbert_candidates: Vec::new(),
-                        });
-                    }
-                    for (id, sc) in ann_res {
-                        let idx = id as usize;
-                        if idx < n && mask[idx] {
-                            dense_scores[idx] = sc;
+                if can_use_hnsw {
+                    if let Some(ref hnsw) = self.hnsw {
+                        let owned_bm: Option<RoaringBitmap> = if exact_bitmap.is_some() {
+                            None
+                        } else if params.filter.is_some() || params.namespace.is_some() || !tomb.is_empty() {
+                            Some(
+                                mask.iter()
+                                    .enumerate()
+                                    .filter_map(|(i, &ok)| if ok { Some(i as u32) } else { None })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        let filter_bm = exact_bitmap.as_ref().or(owned_bm.as_ref());
+                        let ann_res = hnsw.search_two_stage(
+                            normalized_q,
+                            self.dimension,
+                            cand_k,
+                            params.rerank_k,
+                            self.metric,
+                            is_cosine,
+                            filter_bm,
+                            Some(&self.vectors),
+                            Some(&self.sq8_vectors),
+                            Some(&self.bq_vectors),
+                            self.bq_centroid.as_deref(),
+                            |idx| self.get_vector(idx),
+                        )?;
+                        if num_modalities == 1 || !params.hybrid {
+                            let hits = ann_res
+                                .into_iter()
+                                .map(|(id, sc)| {
+                                    self.build_search_result(id as usize, sc, Some(sc), None, None, None)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let dense_candidates = if params.return_raw_modalities && num_modalities == 1 {
+                                hits.iter().map(|r| (r.clone(), r.score)).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            return Ok(SegmentQueryOutput {
+                                direct_hits: hits,
+                                dense_candidates,
+                                bm25_candidates: Vec::new(),
+                                sparse_candidates: Vec::new(),
+                                colbert_candidates: Vec::new(),
+                            });
                         }
-                    }
-                } else if let Some(ref ivf) = self.ivf {
-                    let ann_res = ivf.search(
-                        normalized_q,
-                        &self.vectors,
-                        cand_k,
-                        self.metric,
-                        is_cosine,
-                        Some(&mask),
-                    )?;
-                    if num_modalities == 1 || !params.hybrid {
-                        let hits = ann_res
-                            .into_iter()
-                            .map(|(id, sc)| {
-                                self.build_search_result(id as usize, sc, Some(sc), None, None, None)
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        return Ok(SegmentQueryOutput {
-                            direct_hits: hits,
-                            dense_candidates: Vec::new(),
-                            bm25_candidates: Vec::new(),
-                            sparse_candidates: Vec::new(),
-                            colbert_candidates: Vec::new(),
-                        });
-                    }
-                    for (id, sc) in ann_res {
-                        let idx = id as usize;
-                        if idx < n && mask[idx] {
-                            dense_scores[idx] = sc;
+                        for (id, sc) in ann_res {
+                            let idx = id as usize;
+                            if idx < n && mask[idx] {
+                                dense_scores[idx] = sc;
+                            }
                         }
+                        ann_filled = true;
+                    }
+                } else if can_use_ivf {
+                    if let Some(ref ivf) = self.ivf {
+                        let ann_res = ivf.search(
+                            normalized_q,
+                            &self.vectors,
+                            cand_k,
+                            self.metric,
+                            is_cosine,
+                            Some(&mask),
+                        )?;
+                        if num_modalities == 1 || !params.hybrid {
+                            let hits = ann_res
+                                .into_iter()
+                                .map(|(id, sc)| {
+                                    self.build_search_result(id as usize, sc, Some(sc), None, None, None)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let dense_candidates = if params.return_raw_modalities && num_modalities == 1 {
+                                hits.iter().map(|r| (r.clone(), r.score)).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            return Ok(SegmentQueryOutput {
+                                direct_hits: hits,
+                                dense_candidates,
+                                bm25_candidates: Vec::new(),
+                                sparse_candidates: Vec::new(),
+                                colbert_candidates: Vec::new(),
+                            });
+                        }
+                        for (id, sc) in ann_res {
+                            let idx = id as usize;
+                            if idx < n && mask[idx] {
+                                dense_scores[idx] = sc;
+                            }
+                        }
+                        ann_filled = true;
                     }
                 }
             }
 
             // If dense_scores weren't filled via ANN branch, run exact/quantized dense scan
-            let ann_filled = params.use_ann
-                && !self.dirty_index
-                && !should_bypass_hnsw
-                && (can_use_hnsw || can_use_ivf);
             if !ann_filled {
                 if self.use_pq {
                     if let Some(ref cb) = self.pq_codebook {
                         let lut = cb.try_compute_lut(normalized_q, self.metric)?;
+                        let pq_len = self.pq_vectors.len();
                         let mut cands = Vec::with_capacity(valid_count);
-                        for (i, &allowed) in mask.iter().enumerate().take(n) {
+                        for (i, &allowed) in mask.iter().enumerate().take(n.min(pq_len)) {
                             if allowed {
                                 let sc = cb.try_score_adc_slice(
                                     self.pq_vectors.code_slice(i),
@@ -1298,7 +1441,7 @@ impl SealedSegment {
                                 cands.push((i, sc));
                             }
                         }
-                        let rerank_count = (params.top_k * 20).max(200).min(cands.len());
+                        let rerank_count = params.top_k.saturating_mul(20).max(200).min(cands.len());
                         if cands.len() > rerank_count && rerank_count > 0 {
                             cands.select_nth_unstable_by(rerank_count - 1, |a, b| {
                                 b.1.partial_cmp(&a.1)
@@ -1324,7 +1467,8 @@ impl SealedSegment {
                         Some(ref centroid) => BQVector::quantize_centered(normalized_q, centroid),
                         None => BQVector::quantize(normalized_q),
                     };
-                    let mut cands: Vec<(usize, u32)> = (0..n)
+                    let bq_len = self.bq_vectors.len();
+                    let mut cands: Vec<(usize, u32)> = (0..n.min(bq_len))
                         .into_par_iter()
                         .filter_map(|i| {
                             if mask[i] {
@@ -1339,9 +1483,9 @@ impl SealedSegment {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let base_rerank = if self.vectors_evicted || self.dimension >= 384 {
-                        (params.top_k * 20).max(200)
+                        params.top_k.saturating_mul(20).max(200)
                     } else {
-                        (params.top_k * 150).max(1500)
+                        params.top_k.saturating_mul(150).max(1500)
                     };
                     let rerank_count = base_rerank.min(cands.len());
                     if cands.len() > rerank_count && rerank_count > 0 {
@@ -1351,7 +1495,7 @@ impl SealedSegment {
                     }
                     let q_sum: f32 = if self.use_sq8 { normalized_q.iter().sum() } else { 0.0 };
                     for &(idx, _) in cands.iter().take(rerank_count) {
-                        if self.use_sq8 && (self.vectors_evicted || idx < self.sq8_vectors.len()) {
+                        if self.use_sq8 && idx < self.sq8_vectors.len() {
                             dense_scores[idx] = self.sq8_vectors.try_score_idx(
                                 idx,
                                 normalized_q,
@@ -1369,10 +1513,11 @@ impl SealedSegment {
                     }
                 } else if self.use_sq8 {
                     let q_sum: f32 = normalized_q.iter().sum();
-                    dense_scores = (0..self.sq8_vectors.len())
+                    let sq8_len = self.sq8_vectors.len();
+                    dense_scores = (0..n)
                         .into_par_iter()
                         .map(|i| {
-                            if i < mask.len() && mask[i] {
+                            if i < mask.len() && mask[i] && i < sq8_len {
                                 self.sq8_vectors
                                     .try_score_idx(i, normalized_q, q_sum, self.metric)
                             } else {
@@ -1380,14 +1525,16 @@ impl SealedSegment {
                             }
                         })
                         .collect::<Result<Vec<f32>, SutraError>>()?;
-                } else if !self.vectors_evicted && self.vectors.len() >= 64 {
-                    dense_scores = self
-                        .vectors
-                        .par_iter()
-                        .enumerate()
-                        .map(|(i, v)| {
+                } else if !self.vectors_evicted && self.vectors.len() >= n && n >= 64 {
+                    dense_scores = (0..n)
+                        .into_par_iter()
+                        .map(|i| {
                             if i < mask.len() && mask[i] {
-                                compute_vector_score(normalized_q, v, self.metric, is_cosine)
+                                if let Some(v) = self.vectors.get(i) {
+                                    compute_vector_score(normalized_q, v, self.metric, is_cosine)
+                                } else {
+                                    Ok(f32::NEG_INFINITY)
+                                }
                             } else {
                                 Ok(f32::NEG_INFINITY)
                             }
@@ -1410,8 +1557,8 @@ impl SealedSegment {
             }
         }
 
-        // Single-modality fast returns
-        if has_vector && (!params.hybrid || num_modalities < 2) && !has_colbert && !has_sparse {
+        // Single-modality (or non-hybrid) fast returns
+        if has_vector && (!params.hybrid || num_modalities < 2) {
             let mut valid: Vec<(usize, f32)> = (0..n)
                 .filter(|&i| mask[i] && dense_scores[i].is_finite())
                 .map(|i| (i, dense_scores[i]))
@@ -1433,7 +1580,7 @@ impl SealedSegment {
                 .into_iter()
                 .map(|(idx, sc)| self.build_search_result(idx, sc, Some(sc), None, None, None))
                 .collect::<Result<Vec<_>, _>>()?;
-            if params.return_raw_modalities {
+            if params.return_raw_modalities && num_modalities == 1 {
                 let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
                 return Ok(SegmentQueryOutput {
                     direct_hits: hits,
@@ -1453,7 +1600,7 @@ impl SealedSegment {
         }
 
         if let Some(q_text) = params.text.filter(|t| !t.trim().is_empty()) {
-            if (!params.hybrid || num_modalities < 2) && !has_vector && !has_colbert && !has_sparse {
+            if (!params.hybrid || num_modalities < 2) && !has_vector {
                 let hits = self
                     .bm25
                     .search_top_k_with_idf(
@@ -1466,7 +1613,7 @@ impl SealedSegment {
                     .into_iter()
                     .map(|(idx, sc)| self.build_search_result(idx, sc, None, Some(sc), None, None))
                     .collect::<Result<Vec<_>, _>>()?;
-                if params.return_raw_modalities {
+                if params.return_raw_modalities && num_modalities == 1 {
                     let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
                     return Ok(SegmentQueryOutput {
                         direct_hits: hits,
@@ -1486,14 +1633,14 @@ impl SealedSegment {
             }
         }
 
-        if has_sparse && !has_vector && !has_text && !has_colbert {
+        if has_sparse && (!params.hybrid || num_modalities < 2) && !has_vector && !has_text {
             let hits = self
                 .sparse_index
                 .search(params.sparse_vector.unwrap(), params.top_k, Some(&mask))
                 .into_iter()
                 .map(|(id, sc)| self.build_search_result(id as usize, sc, None, None, Some(sc), None))
                 .collect::<Result<Vec<_>, _>>()?;
-            if params.return_raw_modalities {
+            if params.return_raw_modalities && num_modalities == 1 {
                 let cands = hits.iter().map(|r| (r.clone(), r.score)).collect();
                 return Ok(SegmentQueryOutput {
                     direct_hits: hits,
@@ -1512,7 +1659,7 @@ impl SealedSegment {
             });
         }
 
-        if has_colbert && !has_vector && !has_text && !has_sparse {
+        if has_colbert && (!params.hybrid || num_modalities < 2) && !has_vector && !has_text && !has_sparse {
             let hits = self
                 .colbert_index
                 .try_query_maxsim(params.colbert_tokens.unwrap(), Some(&mask), params.top_k)?
@@ -1596,5 +1743,178 @@ impl SealedSegment {
             sparse_candidates,
             colbert_candidates,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn sample_docs(n: usize) -> Vec<NativeDocument> {
+        (0..n)
+            .map(|i| NativeDocument {
+                id: format!("doc_{}", i),
+                namespace: None,
+                text: format!("segment test document {}", i),
+                metadata: json!({"bucket": i % 3}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect()
+    }
+
+    fn base_cfg(segment_id: u64, dim: usize, metric: Metric) -> SegmentBuildConfig {
+        SegmentBuildConfig {
+            segment_id,
+            min_lsn: 1,
+            max_lsn: 10,
+            dimension: dim,
+            metric,
+            analyzer: crate::bm25::Analyzer::default(),
+            hnsw_config: Some(HNSWConfig::default()),
+            hnsw_quantization: HnswQuantization::Fp32,
+            ivf_config: None,
+            enable_bq: false,
+            enable_sq8: false,
+            enable_pq: false,
+            pq_m: None,
+        }
+    }
+
+    #[test]
+    fn write_segment_validates_geometry_and_cleans_up_on_error() {
+        let dir = tempdir().unwrap();
+        let segs_root = dir.path().join("segments");
+
+        // Mismatched flat_vectors length must fail without creating seg_000001 or .tmp dir
+        let res = SealedSegment::write_segment(
+            &segs_root,
+            sample_docs(2),
+            vec![1.0, 0.0], // expected 2 * 4 = 8 floats
+            base_cfg(1, 4, Metric::Cosine),
+        );
+        assert!(res.is_err());
+        assert!(!segs_root.join("seg_000001").exists());
+        assert!(!segs_root.join(".tmp_seg_000001").exists());
+
+        // BQ + Euclidean must fail cleanly without leaving staging dir
+        let mut bq_euc = base_cfg(2, 4, Metric::Euclidean);
+        bq_euc.hnsw_quantization = HnswQuantization::Bq;
+        let res2 = SealedSegment::write_segment(
+            &segs_root,
+            sample_docs(2),
+            vec![1.0; 8],
+            bq_euc,
+        );
+        assert!(res2.is_err());
+        assert!(!segs_root.join("seg_000002").exists());
+        assert!(!segs_root.join(".tmp_seg_000002").exists());
+    }
+
+    #[test]
+    fn segment_open_rejects_oob_tombstones_and_import_cleans_up_corrupt_sidecar() {
+        let dir = tempdir().unwrap();
+        let segs_root = dir.path().join("segments");
+        let (seg, _meta) = SealedSegment::write_segment(
+            &segs_root,
+            sample_docs(3),
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            base_cfg(1, 4, Metric::Cosine),
+        )
+        .unwrap();
+
+        // Tamper tombstones.rb to contain an out-of-bounds slot ID (>= doc_count=3)
+        let mut bad_bm = RoaringBitmap::new();
+        bad_bm.insert(99);
+        save_roaring_atomic(&tombstones_path_for(&seg.dir), &bad_bm).unwrap();
+        assert!(SealedSegment::open(&seg.dir, None, &crate::bm25::Analyzer::default()).is_err());
+
+        // Legacy import with corrupt .sutra.idx must fail and leave no orphan seg_000000 dir
+        let legacy_sutra = dir.path().join("legacy.sutra");
+        BinaryStorage::write_f32(&legacy_sutra, &[1.0, 0.0, 0.0, 0.0], 1, 4, "cosine", br#"[{"id":"a"}]"#).unwrap();
+        std::fs::write(index_sidecar_path(&legacy_sutra), b"CORRUPT_IDX_HEADER").unwrap();
+        let imp = SealedSegment::import_legacy_snapshot(
+            &segs_root,
+            0,
+            &legacy_sutra,
+            &crate::bm25::Analyzer::default(),
+            0,
+            0,
+        );
+        assert!(imp.is_err());
+        assert!(!segs_root.join("seg_000000").exists());
+        assert!(!segs_root.join(".tmp_import_seg_000000").exists());
+    }
+
+    #[test]
+    fn segment_query_raw_modalities_non_hybrid_and_batch_tombstones() {
+        let dir = tempdir().unwrap();
+        let segs_root = dir.path().join("segments");
+        let mut cfg = base_cfg(1, 4, Metric::Cosine);
+        cfg.enable_sq8 = true;
+        cfg.hnsw_quantization = HnswQuantization::Sq8;
+
+        let docs = sample_docs(4);
+        let vecs = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let (seg, _) = SealedSegment::write_segment(&segs_root, docs, vecs, cfg).unwrap();
+
+        // 1. Batch tombstone persistence across reopen
+        assert_eq!(seg.mark_tombstones_batch(&[1, 3, 99]).unwrap(), 2);
+        let reopened = SealedSegment::open(&seg.dir, None, &crate::bm25::Analyzer::default()).unwrap();
+        assert_eq!(reopened.segment_id, 1);
+        assert_eq!(reopened.tombstone_count(), 2);
+        assert_eq!(reopened.active_count(), 2);
+
+        // 2. return_raw_modalities on Roaring filter fast-path populates dense_candidates
+        let q = [1.0f32, 0.0, 0.0, 0.0];
+        let flt = json!({"bucket": 0});
+        let raw_out = reopened
+            .query_segment(&SegmentQueryParams {
+                normalized_q: Some(&q),
+                text: None,
+                sparse_vector: None,
+                colbert_tokens: None,
+                namespace: None,
+                filter: Some(&flt),
+                top_k: 4,
+                rerank_k: None,
+                hybrid: false,
+                use_ann: true,
+                idf_overrides: None,
+                avg_dl_override: None,
+                return_raw_modalities: true,
+            })
+            .unwrap();
+        assert_eq!(raw_out.direct_hits.len(), 1);
+        assert_eq!(raw_out.dense_candidates.len(), 1);
+        assert_eq!(raw_out.direct_hits[0].id, "doc_0");
+
+        // 3. Non-hybrid multi-modality query (vector + text, hybrid=false) returns direct_hits instead of empty
+        let non_hybrid = reopened
+            .query_segment(&SegmentQueryParams {
+                normalized_q: Some(&q),
+                text: Some("document"),
+                sparse_vector: None,
+                colbert_tokens: None,
+                namespace: None,
+                filter: None,
+                top_k: usize::MAX, // also verifies saturating_mul doesn't overflow
+                rerank_k: None,
+                hybrid: false,
+                use_ann: true,
+                idf_overrides: None,
+                avg_dl_override: None,
+                return_raw_modalities: false,
+            })
+            .unwrap();
+        assert_eq!(non_hybrid.direct_hits.len(), 2);
+        assert_eq!(non_hybrid.direct_hits[0].id, "doc_0");
     }
 }

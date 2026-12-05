@@ -404,14 +404,22 @@ pub fn euclidean_distance_squared(a: &[f32], b: &[f32]) -> f32 {
     euclidean_distance_squared_scalar(a, b)
 }
 
-/// Normalizes a vector in-place to unit L2 length.
+/// Normalizes a vector in-place to unit L2 length (falling back to f64 on f32 norm overflow/underflow).
 #[inline]
 pub fn normalize_in_place(v: &mut [f32]) {
     let norm_sq = dot_product(v, v);
-    if norm_sq > 1e-24 {
+    if norm_sq.is_finite() && norm_sq > 1e-24 {
         let inv_norm = 1.0 / norm_sq.sqrt();
         for x in v.iter_mut() {
             *x *= inv_norm;
+        }
+    } else if v.iter().any(|&x| x != 0.0 && x.is_finite()) {
+        let norm_sq_f64: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        if norm_sq_f64 > 0.0 && norm_sq_f64.is_finite() {
+            let inv_norm = 1.0 / norm_sq_f64.sqrt();
+            for x in v.iter_mut() {
+                *x = ((*x as f64) * inv_norm) as f32;
+            }
         }
     }
 }
@@ -448,19 +456,59 @@ pub fn compute_vector_score(
             if is_normalized {
                 Ok(dot_product(query, candidate))
             } else {
-                let norm_q = dot_product(query, query).sqrt();
-                let norm_c = dot_product(candidate, candidate).sqrt();
-                if norm_q < 1e-12 || norm_c < 1e-12 {
-                    Ok(0.0)
+                let dot_qq = dot_product(query, query);
+                let dot_cc = dot_product(candidate, candidate);
+                let dot_qc = dot_product(query, candidate);
+                let norm_q = dot_qq.max(0.0).sqrt();
+                let norm_c = dot_cc.max(0.0).sqrt();
+                let denom = norm_q * norm_c;
+                if dot_qq.is_finite()
+                    && dot_cc.is_finite()
+                    && dot_qc.is_finite()
+                    && denom.is_finite()
+                    && norm_q >= 1e-12
+                    && norm_c >= 1e-12
+                    && denom > 0.0
+                {
+                    Ok((dot_qc / denom).clamp(-1.0, 1.0))
+                } else if !dot_qq.is_finite() || !dot_cc.is_finite() || !dot_qc.is_finite() || !denom.is_finite() {
+                    let mut sum_qq = 0.0f64;
+                    let mut sum_cc = 0.0f64;
+                    let mut sum_qc = 0.0f64;
+                    for (&q, &c) in query.iter().zip(candidate.iter()) {
+                        let qf = q as f64;
+                        let cf = c as f64;
+                        sum_qq += qf * qf;
+                        sum_cc += cf * cf;
+                        sum_qc += qf * cf;
+                    }
+                    let denom_f64 = sum_qq.sqrt() * sum_cc.sqrt();
+                    if !denom_f64.is_finite() || denom_f64 == 0.0 {
+                        Ok(0.0)
+                    } else {
+                        Ok(((sum_qc / denom_f64).clamp(-1.0, 1.0)) as f32)
+                    }
                 } else {
-                    Ok(dot_product(query, candidate) / (norm_q * norm_c))
+                    Ok(0.0)
                 }
             }
         }
         Metric::DotProduct => Ok(dot_product(query, candidate)),
         Metric::Euclidean => {
             let dist_sq = euclidean_distance_squared(query, candidate);
-            Ok(1.0 / (1.0 + dist_sq.sqrt()))
+            if dist_sq.is_finite() {
+                Ok(1.0 / (1.0 + dist_sq.max(0.0).sqrt()))
+            } else {
+                let l2_sq_f64: f64 = query
+                    .iter()
+                    .zip(candidate.iter())
+                    .map(|(&q, &c)| {
+                        let d = (q as f64) - (c as f64);
+                        d * d
+                    })
+                    .sum();
+                Ok((1.0 / (1.0 + l2_sq_f64.max(0.0).sqrt())) as f32)
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::collection::{NativeCollection, NativeDocument};
 use crate::distance::Metric;
 use crate::error::SutraError;
+use crate::validate_collection_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftRole {
@@ -168,15 +169,47 @@ impl RaftNode {
             let bytes = std::fs::read(&state_path)?;
             let state: PersistedRaftState = serde_json::from_slice(&bytes)
                 .map_err(|e| SutraError::Serialization(format!("Corrupt raft_state.json: {}", e)))?;
+
+            for (offset, entry) in state.log.iter().enumerate() {
+                let expected_idx = state
+                    .snapshot_index
+                    .checked_add(1 + offset as u64)
+                    .ok_or_else(|| SutraError::Serialization("Corrupt raft_state.json: log index overflow".into()))?;
+                if entry.index != expected_idx {
+                    return Err(SutraError::Serialization(format!(
+                        "Corrupt raft_state.json: non-contiguous log entry index {} (expected {})",
+                        entry.index, expected_idx
+                    )));
+                }
+            }
+            let max_log_idx = state
+                .log
+                .last()
+                .map(|e| e.index)
+                .unwrap_or(state.snapshot_index);
+            if state.commit_index < state.snapshot_index || state.commit_index > max_log_idx {
+                return Err(SutraError::Serialization(format!(
+                    "Corrupt raft_state.json: invalid commit_index {} (snapshot_index={}, last_log_index={})",
+                    state.commit_index, state.snapshot_index, max_log_idx
+                )));
+            }
+
             node.current_term = state.current_term;
             node.voted_for = state.voted_for;
             node.snapshot_index = state.snapshot_index;
             node.snapshot_term = state.snapshot_term;
             node.log = state.log;
-            node.commit_index = state.commit_index.min(node.last_log_index());
+            node.commit_index = state.commit_index;
 
             for snap in state.snapshot_collections {
-                let metric = snap.metric.parse::<Metric>().unwrap_or(Metric::Cosine);
+                validate_collection_name(&snap.name)?;
+                if snap.dimension == 0 {
+                    return Err(SutraError::InvalidHeader(format!(
+                        "Corrupt raft_state.json: snapshot collection '{}' has dimension 0",
+                        snap.name
+                    )));
+                }
+                let metric = snap.metric.parse::<Metric>()?;
                 let mut col = NativeCollection::new(snap.name.clone(), snap.dimension, metric, None, false)?;
                 if !snap.documents.is_empty() {
                     col.insert(snap.documents, snap.vectors)?;
@@ -223,6 +256,15 @@ impl RaftNode {
 
     /// Atomically persists current term, vote, log, and compacted snapshot state to `raft_state.json`.
     pub fn persist_state(&self) -> Result<(), SutraError> {
+        self.persist_state_with(self.snapshot_index, self.snapshot_term, &self.log)
+    }
+
+    fn persist_state_with(
+        &self,
+        snapshot_index: u64,
+        snapshot_term: u64,
+        log: &[LogEntry],
+    ) -> Result<(), SutraError> {
         let Some(ref dir) = self.data_dir else {
             return Ok(());
         };
@@ -233,14 +275,14 @@ impl RaftNode {
             current_term: self.current_term,
             voted_for: self.voted_for.clone(),
             commit_index: self.commit_index,
-            snapshot_index: self.snapshot_index,
-            snapshot_term: self.snapshot_term,
-            snapshot_collections: if self.snapshot_index > 0 {
+            snapshot_index,
+            snapshot_term,
+            snapshot_collections: if snapshot_index > 0 {
                 self.export_snapshot_collections()
             } else {
                 Vec::new()
             },
-            log: self.log.clone(),
+            log: log.to_vec(),
         };
         let bytes = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| SutraError::Serialization(e.to_string()))?;
@@ -281,11 +323,13 @@ impl RaftNode {
             return Ok(());
         }
         let target_term = self.term_at(target);
-        let retain_start = (target - self.snapshot_index) as usize;
-        self.log.drain(0..retain_start.min(self.log.len()));
+        let retain_start = ((target - self.snapshot_index) as usize).min(self.log.len());
+        let new_log = self.log[retain_start..].to_vec();
+        self.persist_state_with(target, target_term, &new_log)?;
+        self.log = new_log;
         self.snapshot_index = target;
         self.snapshot_term = target_term;
-        self.persist_state()
+        Ok(())
     }
 
     /// Quorum size: floor(N / 2) + 1
@@ -431,7 +475,22 @@ impl RaftNode {
             }
         }
 
-        // 4. Overwrite conflicting entries and append new entries
+        // 4. Validate contiguity and overwrite conflicting entries before mutating state
+        let mut expected_next_index = args.prev_log_index.max(self.snapshot_index) + 1;
+        for entry in &args.entries {
+            if entry.index <= self.snapshot_index {
+                continue;
+            }
+            if entry.index != expected_next_index {
+                return AppendEntriesReply {
+                    term: self.current_term,
+                    success: false,
+                    match_index: self.last_log_index(),
+                };
+            }
+            expected_next_index += 1;
+        }
+
         let mut mutated = false;
         for entry in &args.entries {
             if entry.index <= self.snapshot_index {
@@ -445,6 +504,13 @@ impl RaftNode {
                     mutated = true;
                 }
             } else {
+                if entry.index != self.last_log_index() + 1 {
+                    return AppendEntriesReply {
+                        term: self.current_term,
+                        success: false,
+                        match_index: self.last_log_index(),
+                    };
+                }
                 self.log.push(entry.clone());
                 mutated = true;
             }
@@ -492,7 +558,7 @@ impl RaftNode {
 
             let entries = if next_idx <= self.last_log_index() {
                 let start = (next_idx - 1 - self.snapshot_index) as usize;
-                self.log[start..].to_vec()
+                self.log.get(start..).unwrap_or(&[]).to_vec()
             } else {
                 Vec::new()
             };
@@ -537,14 +603,17 @@ impl RaftNode {
             matches.push(self.last_log_index()); // Leader's own match index
             matches.sort();
 
-            let quorum_match = matches[matches.len() - self.quorum_size()];
-            if quorum_match > self.commit_index {
-                let entry_term = self.term_at(quorum_match);
-                if entry_term == self.current_term {
-                    self.commit_index = quorum_match;
-                    self.apply_committed();
-                    let _ = self.persist_state();
-                    return true;
+            let quorum = self.quorum_size();
+            if matches.len() >= quorum {
+                let quorum_match = matches[matches.len() - quorum];
+                if quorum_match > self.commit_index {
+                    let entry_term = self.term_at(quorum_match);
+                    if entry_term == self.current_term {
+                        self.commit_index = quorum_match;
+                        self.apply_committed();
+                        let _ = self.persist_state();
+                        return true;
+                    }
                 }
             }
         } else {
@@ -576,9 +645,11 @@ impl RaftNode {
     fn apply_command(&mut self, command: &ClusterCommand) {
         match command {
             ClusterCommand::CreateCollection { name, dimension, metric } => {
-                let m = metric.parse::<Metric>().unwrap_or(Metric::Cosine);
-                if let Ok(col) = NativeCollection::new(name.clone(), *dimension, m, None, false) {
-                    self.collections.insert(name.clone(), col);
+                if validate_collection_name(name).is_ok() && *dimension > 0 {
+                    let m = metric.parse::<Metric>().unwrap_or(Metric::Cosine);
+                    if let Ok(col) = NativeCollection::new(name.clone(), *dimension, m, None, false) {
+                        self.collections.insert(name.clone(), col);
+                    }
                 }
             }
             ClusterCommand::DropCollection { name } => {
@@ -621,8 +692,11 @@ impl MemoryRaftCluster {
 
     /// Triggers election on candidate and delivers votes across all peers.
     pub fn elect_leader(&self, candidate_id: &str) -> bool {
+        let Some(cand_arc) = self.nodes.get(candidate_id) else {
+            return false;
+        };
         let (args, peers) = {
-            let mut cand = self.nodes.get(candidate_id).unwrap().lock().unwrap();
+            let mut cand = cand_arc.lock().unwrap_or_else(|p| p.into_inner());
             let args = cand.start_election();
             (args, cand.peers.clone())
         };
@@ -632,7 +706,7 @@ impl MemoryRaftCluster {
 
         for peer_id in peers {
             if let Some(peer_arc) = self.nodes.get(&peer_id) {
-                let mut peer = peer_arc.lock().unwrap();
+                let mut peer = peer_arc.lock().unwrap_or_else(|p| p.into_inner());
                 let reply = peer.handle_request_vote(&args);
                 if reply.vote_granted {
                     votes += 1;
@@ -641,7 +715,7 @@ impl MemoryRaftCluster {
         }
 
         if votes >= quorum {
-            let mut cand = self.nodes.get(candidate_id).unwrap().lock().unwrap();
+            let mut cand = cand_arc.lock().unwrap_or_else(|p| p.into_inner());
             cand.become_leader();
             true
         } else {
@@ -651,25 +725,31 @@ impl MemoryRaftCluster {
 
     /// Proposes command on leader and synchronizes replication across all reachable peers.
     pub fn propose_and_commit(&self, leader_id: &str, command: ClusterCommand) -> Result<u64, SutraError> {
+        let Some(leader_arc) = self.nodes.get(leader_id) else {
+            return Err(SutraError::InvalidQuery(format!(
+                "Unknown Raft node '{}'",
+                leader_id
+            )));
+        };
         let (index, peer_msgs) = {
-            let mut leader = self.nodes.get(leader_id).unwrap().lock().unwrap();
+            let mut leader = leader_arc.lock().unwrap_or_else(|p| p.into_inner());
             leader.propose(command)?
         };
 
         for (peer_id, args) in peer_msgs {
             if let Some(peer_arc) = self.nodes.get(&peer_id) {
                 let reply = {
-                    let mut peer = peer_arc.lock().unwrap();
+                    let mut peer = peer_arc.lock().unwrap_or_else(|p| p.into_inner());
                     peer.handle_append_entries(&args)
                 };
-                let mut leader = self.nodes.get(leader_id).unwrap().lock().unwrap();
+                let mut leader = leader_arc.lock().unwrap_or_else(|p| p.into_inner());
                 leader.handle_append_reply(&peer_id, &reply);
             }
         }
 
         // Send a follow-up commit sync heartbeat to followers
         let sync_msgs = {
-            let leader = self.nodes.get(leader_id).unwrap().lock().unwrap();
+            let leader = leader_arc.lock().unwrap_or_else(|p| p.into_inner());
             let mut msgs = Vec::new();
             for peer in &leader.peers {
                 msgs.push((peer.clone(), AppendEntriesArgs {
@@ -686,7 +766,7 @@ impl MemoryRaftCluster {
 
         for (peer_id, args) in sync_msgs {
             if let Some(peer_arc) = self.nodes.get(&peer_id) {
-                let mut peer = peer_arc.lock().unwrap();
+                let mut peer = peer_arc.lock().unwrap_or_else(|p| p.into_inner());
                 peer.handle_append_entries(&args);
             }
         }
@@ -707,13 +787,21 @@ where
     F: FnMut(Arc<tokio::sync::Mutex<RaftNode>>, RaftRole) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let safe_interval = if heartbeat_interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        heartbeat_interval
+    };
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(heartbeat_interval);
+        let mut ticker = tokio::time::interval(safe_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }

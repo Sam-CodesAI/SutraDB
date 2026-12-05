@@ -492,3 +492,75 @@ def test_m5_load_sutra_fallback_and_wal_metric_recovery(tmp_path: Path):
     assert np.allclose(rec_docs.vectors[0], [3.0, 4.0])  # NOT cosine-normalized!
     rec_empty.wal.close()
     rec_docs.wal.close()
+
+
+def test_bindings_security_and_validation_regressions(tmp_path: Path, capsys):
+    """Regression checks for PyO3 sparse/dim validation, SutraClient SSRF/NaN/escaping, CLI, and embeddings."""
+    from sutradb import NativeCollection
+    from sutradb.client import SutraClient, SutraClientError
+    from sutradb.cli import main as cli_main, parse_command
+    from sutradb.embeddings import DefaultEmbeddingFunction, OpenAIEmbeddingFunction
+
+    # 1. Zero / negative dimension rejected
+    with pytest.raises(ValueError, match="dimension"):
+        Collection("zero_dim", dimension=0)
+    with pytest.raises(ValueError, match="dimension"):
+        Collection("neg_dim", dimension=-2)
+    with pytest.raises(ValueError, match="dimension"):
+        NativeCollection("zero_nat", 0)
+    with pytest.raises(ValueError, match="dimension"):
+        DefaultEmbeddingFunction(dimension=0)
+
+    # 2. NativeCollection.insert rejects non-mapping sparse_vector & unserializable/NaN metadata cleanly
+    nat = NativeCollection("nat_sec", 2, "cosine")
+    with pytest.raises((TypeError, ValueError)):
+        nat.insert([{"id": "d1", "text": "x", "sparse_vector": "not_a_dict"}], [[1.0, 0.0]])
+    with pytest.raises(ValueError):
+        nat.insert([{"id": "d2", "text": "x", "metadata": {"bad": float("nan")}}], [[1.0, 0.0]])
+
+    # 3. SutraClient SSRF, URL validation, path segment traversal, and NaN/Inf rejection
+    for bad_url in (
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://user:pass@127.0.0.1:8765",
+        "http://127.0.0.1:8765/?q=1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::ffff:169.254.169.254]",
+        "http://metadata.google.internal",
+        "not a url",
+    ):
+        with pytest.raises(SutraClientError):
+            SutraClient(base_url=bad_url)
+
+    with pytest.raises(ValueError):
+        OpenAIEmbeddingFunction(api_key="sk-test", base_url="http://169.254.169.254/v1")
+    with pytest.raises(ValueError):
+        OpenAIEmbeddingFunction(api_key="sk-test", base_url="file:///etc/passwd")
+
+    client = SutraClient(base_url="http://127.0.0.1:8765")
+    try:
+        for bad_seg in ("", "   ", ".", "..", "a/b", "a\\b"):
+            with pytest.raises(SutraClientError):
+                client.drop_collection(bad_seg)
+            with pytest.raises(SutraClientError):
+                client.update_metadata("valid_col", bad_seg, {"k": 1})
+        with pytest.raises(SutraClientError):
+            client.query("valid_col", vector=[1.0, float("nan")])
+        with pytest.raises(SutraClientError):
+            client.insert("valid_col", [{"id": "x", "vector": [float("inf"), 0.0]}])
+    finally:
+        client.close()
+
+    # 4. CLI clean error handling without uncaught tracebacks + GET/SEARCH validation
+    assert cli_main(["--url", "file:///etc/passwd", "-e", "SHOW COLLECTIONS"]) == 1
+    assert "Error:" in capsys.readouterr().err
+    assert cli_main(["--url", "http://169.254.169.254", "-e", "SHOW COLLECTIONS"]) == 1
+    assert "Error:" in capsys.readouterr().err
+    assert cli_main(["--path", str(tmp_path / "cli_inj"), "--collection", "foo; DROP COLLECTION bar", "-e", "STATS"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    for bad_get in ('GET ""', 'GET "   "', 'GET ".."', 'GET "."', 'GET "a/b"'):
+        with pytest.raises(ValueError):
+            parse_command(bad_get)
+    with pytest.raises(ValueError):
+        parse_command('SEARCH "hello" WHERE {"x": NaN}')

@@ -342,7 +342,7 @@ pub fn sq8_score_slice(
         }
         Metric::Euclidean => {
             let dist_sq = sq8_asymmetric_euclidean_squared_slice(data, min_val, scale, query)?;
-            Ok(1.0 / (1.0 + dist_sq.sqrt()))
+            Ok(1.0 / (1.0 + dist_sq.max(0.0).sqrt()))
         }
     }
 }
@@ -371,18 +371,21 @@ pub fn quantize_sq8_into(v: &[f32], out_data: &mut Vec<u8>) -> (f32, f32) {
         out_data.resize(out_data.len() + v.len(), 0u8);
         return (0.0, 0.0);
     }
-    let diff = max_val - min_val;
-    let scale = if diff > 1e-12 && diff.is_finite() {
-        diff / 255.0
+    let diff_f64 = (max_val as f64) - (min_val as f64);
+    let scale_f64 = if diff_f64 > 1e-12 && diff_f64.is_finite() {
+        diff_f64 / 255.0
     } else {
         0.0
     };
-    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let scale = scale_f64 as f32;
+    let inv_scale_f64 = if scale_f64 > 0.0 { 1.0 / scale_f64 } else { 0.0 };
 
     out_data.reserve(v.len());
     for &x in v {
         let q = if scale > 0.0 && x.is_finite() {
-            ((x - min_val) * inv_scale).round().clamp(0.0, 255.0) as u8
+            (((x as f64) - (min_val as f64)) * inv_scale_f64)
+                .round()
+                .clamp(0.0, 255.0) as u8
         } else {
             0u8
         };

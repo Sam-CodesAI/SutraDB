@@ -93,6 +93,9 @@ impl SecondaryMetadataIndex {
 
     /// Indexes a document's metadata at `doc_id`.
     pub fn index_document(&mut self, doc_id: u32, metadata: &Value) {
+        if self.all_docs.contains(doc_id) {
+            self.remove_document(doc_id);
+        }
         self.all_docs.insert(doc_id);
         if doc_id as usize >= self.doc_count {
             self.doc_count = (doc_id as usize) + 1;
@@ -356,9 +359,6 @@ impl SecondaryMetadataIndex {
                         }
                     } else {
                         and_bm = RoaringBitmap::new();
-                    }
-                    if !and_exact {
-                        and_bm = self.all_docs.clone();
                     }
                     (and_bm, and_exact)
                 }

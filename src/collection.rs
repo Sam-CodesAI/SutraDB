@@ -952,7 +952,7 @@ impl NativeCollection {
                     }
                     self.insert_internal(docs, vecs, false)?;
                 }
-                "update" => {
+                                "update" => {
                     for d_val in r.docs {
                         if let Some(id) = d_val.get("id").and_then(|v| v.as_str()) {
                             if let Some(DocLocation::Sealed { segment_id, local_idx }) =
@@ -979,6 +979,17 @@ impl NativeCollection {
                                     self.doc_locator.remove(id);
                                     self.insert_internal(vec![doc], vec![vec], false)?;
                                     self.sync_manifest_disk()?;
+                                } else if let Some(vec_arr) = d_val.get("vector").and_then(|v| v.as_array()) {
+                                    let vec: Vec<f32> = vec_arr
+                                        .iter()
+                                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                        .collect();
+                                    if vec.len() == self.dimension && vec.iter().all(|x| x.is_finite()) {
+                                        let doc = parse_doc_from_value(&d_val)?;
+                                        self.doc_locator.remove(id);
+                                        self.insert_internal(vec![doc], vec![vec], false)?;
+                                        self.sync_manifest_disk()?;
+                                    }
                                 }
                                 continue;
                             }
@@ -1069,6 +1080,16 @@ impl NativeCollection {
                                         self.hnsw_insert_idx(idx, &vec)?;
                                     }
                                 }
+                            } else if let Some(vec_arr) = d_val.get("vector").and_then(|v| v.as_array()) {
+                                // Sealed slot already tombstoned on disk before crash; restore promoted full payload
+                                let vec: Vec<f32> = vec_arr
+                                    .iter()
+                                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                    .collect();
+                                if vec.len() == self.dimension && vec.iter().all(|x| x.is_finite()) {
+                                    let doc = parse_doc_from_value(&d_val)?;
+                                    self.insert_internal(vec![doc], vec![vec], false)?;
+                                }
                             }
                         }
                     }
@@ -1142,28 +1163,12 @@ impl NativeCollection {
                 got: flat_vectors.len(),
             });
         }
-
-        if log_to_wal
-            && self.storage_path.is_some()
-            && self.memtable_max_docs < usize::MAX
-            && documents.len() > self.memtable_max_docs
-        {
-            let chunk_size = self.memtable_max_docs.max(1);
-            let dim = self.dimension;
-            let mut docs_iter = documents.into_iter();
-            let mut vec_off = 0usize;
-            while docs_iter.len() > 0 {
-                let take = docs_iter.len().min(chunk_size);
-                let chunk_docs: Vec<NativeDocument> = docs_iter.by_ref().take(take).collect();
-                let next_off = vec_off + take * dim;
-                let chunk_vecs = flat_vectors[vec_off..next_off].to_vec();
-                vec_off = next_off;
-                self.insert_flat_internal(chunk_docs, chunk_vecs, true)?;
-            }
+        if documents.is_empty() {
             return Ok(self.count());
         }
 
-        // Phase 1: Validate all vector, metadata, sparse, and colbert inputs upfront before mutating state or WAL
+        // Phase 1: Validate ALL vector, metadata, sparse, and colbert inputs upfront BEFORE
+        // chunking or mutating state/WAL so Chunk N failures never partially commit Chunk 0.
         if flat_vectors.iter().any(|x| !x.is_finite()) {
             return Err(SutraError::InvalidQuery(
                 "Vector contains non-finite value (NaN or Inf)".into(),
@@ -1198,6 +1203,26 @@ impl NativeCollection {
                     }
                 }
             }
+        }
+
+        if log_to_wal
+            && self.storage_path.is_some()
+            && self.memtable_max_docs < usize::MAX
+            && documents.len() > self.memtable_max_docs
+        {
+            let chunk_size = self.memtable_max_docs.max(1);
+            let dim = self.dimension;
+            let mut docs_iter = documents.into_iter();
+            let mut vec_off = 0usize;
+            while docs_iter.len() > 0 {
+                let take = docs_iter.len().min(chunk_size);
+                let chunk_docs: Vec<NativeDocument> = docs_iter.by_ref().take(take).collect();
+                let next_off = vec_off + take * dim;
+                let chunk_vecs = flat_vectors[vec_off..next_off].to_vec();
+                vec_off = next_off;
+                self.insert_flat_internal(chunk_docs, chunk_vecs, true)?;
+            }
+            return Ok(self.count());
         }
 
         self.ensure_vectors_accessible()?;
@@ -1458,7 +1483,6 @@ impl NativeCollection {
                     } else {
                         let old_doc = seg.get_document_raw(local_idx)?;
                         let old_vec = seg.get_vector(local_idx).map(|v| v.into_owned());
-                        seg.mark_tombstone(local_idx)?;
                         old_doc.zip(old_vec)
                     }
                 } else {
@@ -1469,15 +1493,25 @@ impl NativeCollection {
                 return Ok(false);
             };
             doc.metadata = new_metadata.clone();
-            self.doc_locator.remove(doc_id);
-            self.insert_internal(vec![doc], vec![vec], false)?;
-            self.sync_manifest_disk()?;
+            // Persist full promoted payload to WAL BEFORE tombstoning sealed slot so crash replay recovers 100%
             if let Some(ref mut wal) = self.wal {
+                let sparse_val = doc.sparse_vector.as_ref().map(|sv| {
+                    let mut m = serde_json::Map::new();
+                    for (&idx, &val) in sv.indices.iter().zip(sv.values.iter()) {
+                        m.insert(idx.to_string(), serde_json::Value::from(val));
+                    }
+                    serde_json::Value::Object(m)
+                });
                 let record = WalRecord {
                     op: "update".to_string(),
                     docs: vec![serde_json::json!({
-                        "id": doc_id,
-                        "metadata": new_metadata
+                        "id": doc.id,
+                        "namespace": doc.namespace,
+                        "text": doc.text,
+                        "metadata": doc.metadata,
+                        "vector": vec,
+                        "sparse_vector": sparse_val,
+                        "colbert_tokens": doc.colbert_tokens,
                     })],
                     ids: Vec::new(),
                 };
@@ -1487,6 +1521,8 @@ impl NativeCollection {
                     self.memtable_min_lsn = lsn;
                 }
             }
+            self.insert_internal(vec![doc], vec![vec], false)?;
+            self.sync_manifest_disk()?;
             return Ok(true);
         }
 
@@ -1497,12 +1533,6 @@ impl NativeCollection {
 
         if idx < self.tombstones.len() && self.tombstones[idx] {
             return Ok(false);
-        }
-
-        if let Some(target) = self.documents.get_mut_or_load(idx)? {
-            target.metadata = new_metadata.clone();
-            self.metadata_index.remove_document(idx as u32);
-            self.metadata_index.index_document(idx as u32, &new_metadata);
         }
 
         if let Some(ref mut wal) = self.wal {
@@ -1521,6 +1551,12 @@ impl NativeCollection {
             }
         }
 
+        if let Some(target) = self.documents.get_mut_or_load(idx)? {
+            target.metadata = new_metadata.clone();
+            self.metadata_index.remove_document(idx as u32);
+            self.metadata_index.index_document(idx as u32, &new_metadata);
+        }
+
         Ok(true)
     }
 
@@ -1529,57 +1565,47 @@ impl NativeCollection {
     }
 
     fn delete_internal(&mut self, ids: &[String], log_to_wal: bool) -> Result<usize, SutraError> {
-        let mut deleted_count = 0;
-        let mut deleted_ids = Vec::new();
-        let mut sealed_tombstones_dirty = false;
+        let mut sealed_targets: Vec<(String, u64, usize)> = Vec::new();
+        let mut mem_targets: Vec<(String, usize)> = Vec::new();
+        let mut seen_targets: HashSet<&str> = HashSet::new();
 
-        for id in ids {
-            if let Some(DocLocation::Sealed { segment_id, local_idx }) =
-                self.doc_locator.get(id).copied()
-            {
-                let marked = if let Ok(guard) = self.sealed.read() {
-                    if let Some(seg) = guard.iter().find(|s| s.segment_id == segment_id) {
-                        seg.mark_tombstone(local_idx)?
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if marked {
-                    deleted_count += 1;
-                    deleted_ids.push(id.clone());
-                    sealed_tombstones_dirty = true;
+        {
+            let sealed_guard = self.sealed.read().map_err(|_| {
+                SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+            })?;
+            for id in ids {
+                if !seen_targets.insert(id.as_str()) {
+                    continue;
                 }
-                self.doc_locator.remove(id);
-                continue;
-            }
-
-            if let Some(&idx) = self.id_to_index.get(id) {
-                if idx < self.tombstones.len() && !self.tombstones[idx] {
-                    self.tombstones[idx] = true;
-                    deleted_count += 1;
-                    deleted_ids.push(id.clone());
-
-                    self.metadata_index.remove_document(idx as u32);
-                    self.sparse_index.remove_document(idx as u32);
-                    self.colbert_index.remove_document(idx as u32);
-                    if let Some(old_doc) = self.documents.get(idx) {
-                        self.bm25.remove_document(idx as u32, &old_doc.text);
+                if let Some(DocLocation::Sealed { segment_id, local_idx }) =
+                    self.doc_locator.get(id).copied()
+                {
+                    if let Some(seg) = sealed_guard.iter().find(|s| s.segment_id == segment_id) {
+                        if !seg.is_tombstoned(local_idx) {
+                            sealed_targets.push((id.clone(), segment_id, local_idx));
+                        }
                     }
-
-                    // Dynamic online HNSW node deletion
-                    if let Some(ref mut hnsw) = self.hnsw {
-                        hnsw.delete_node_id(idx as u32);
+                    continue;
+                }
+                if let Some(&idx) = self.id_to_index.get(id) {
+                    if idx < self.tombstones.len() && !self.tombstones[idx] {
+                        mem_targets.push((id.clone(), idx));
                     }
                 }
-                self.id_to_index.remove(id);
-                self.doc_locator.remove(id);
             }
         }
 
-        if sealed_tombstones_dirty {
-            self.sync_manifest_disk()?;
+        if sealed_targets.is_empty() && mem_targets.is_empty() {
+            return Ok(0);
+        }
+
+        let mut deleted_ids: Vec<String> =
+            Vec::with_capacity(sealed_targets.len() + mem_targets.len());
+        for (id, _, _) in &sealed_targets {
+            deleted_ids.push(id.clone());
+        }
+        for (id, _) in &mem_targets {
+            deleted_ids.push(id.clone());
         }
 
         if log_to_wal && !deleted_ids.is_empty() {
@@ -1594,6 +1620,52 @@ impl NativeCollection {
                     self.memtable_min_lsn = lsn;
                 }
             }
+        }
+
+        let mut deleted_count = 0usize;
+        let mut sealed_tombstones_dirty = false;
+        if !sealed_targets.is_empty() {
+            let mut by_seg: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (id, seg_id, local_idx) in sealed_targets {
+                by_seg.entry(seg_id).or_default().push(local_idx);
+                self.doc_locator.remove(&id);
+            }
+            let guard = self.sealed.read().map_err(|_| {
+                SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+            })?;
+            for (seg_id, local_idxs) in by_seg {
+                if let Some(seg) = guard.iter().find(|s| s.segment_id == seg_id) {
+                    let marked = seg.mark_tombstones_batch(&local_idxs)?;
+                    if marked > 0 {
+                        deleted_count += marked;
+                        sealed_tombstones_dirty = true;
+                    }
+                }
+            }
+        }
+
+        for (id, idx) in mem_targets {
+            if idx < self.tombstones.len() && !self.tombstones[idx] {
+                self.tombstones[idx] = true;
+                deleted_count += 1;
+
+                self.metadata_index.remove_document(idx as u32);
+                self.sparse_index.remove_document(idx as u32);
+                self.colbert_index.remove_document(idx as u32);
+                if let Some(old_doc) = self.documents.get(idx) {
+                    self.bm25.remove_document(idx as u32, &old_doc.text);
+                }
+
+                if let Some(ref mut hnsw) = self.hnsw {
+                    hnsw.delete_node_id(idx as u32);
+                }
+            }
+            self.id_to_index.remove(&id);
+            self.doc_locator.remove(&id);
+        }
+
+        if sealed_tombstones_dirty {
+            self.sync_manifest_disk()?;
         }
 
         Ok(deleted_count)
@@ -2133,6 +2205,27 @@ impl NativeCollection {
                     ));
                 }
             }
+        }
+
+        if let Some(a) = alpha {
+            if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+                return Err(SutraError::InvalidQuery(
+                    "alpha must be a finite float between 0.0 and 1.0".into(),
+                ));
+            }
+        }
+        if !dense_weight.is_finite()
+            || !bm25_weight.is_finite()
+            || !sparse_weight.is_finite()
+            || !colbert_weight.is_finite()
+            || dense_weight < 0.0
+            || bm25_weight < 0.0
+            || sparse_weight < 0.0
+            || colbert_weight < 0.0
+        {
+            return Err(SutraError::InvalidQuery(
+                "Fusion weights must be finite numbers >= 0.0".into(),
+            ));
         }
 
         if top_k == 0 {
@@ -2988,13 +3081,13 @@ impl NativeCollection {
             if return_raw_modalities {
                 let cands: Vec<(NativeSearchResult, f32)> =
                     direct_hits.into_iter().map(|r| { let s = r.score; (r, s) }).collect();
-                if has_vector && !has_text && !has_sparse && !has_colbert {
+                if has_vector && (!hybrid || (!has_text && !has_sparse && !has_colbert)) {
                     out.dense_candidates = cands;
-                } else if has_text && !has_vector && !has_sparse && !has_colbert {
+                } else if has_text && (!hybrid || (!has_vector && !has_sparse && !has_colbert)) {
                     out.bm25_candidates = cands;
-                } else if has_sparse && !has_vector && !has_text && !has_colbert {
+                } else if has_sparse && (!hybrid || (!has_vector && !has_text && !has_colbert)) {
                     out.sparse_candidates = cands;
-                } else if has_colbert && !has_vector && !has_text && !has_sparse {
+                } else if has_colbert {
                     out.colbert_candidates = cands;
                 }
             }
@@ -3183,7 +3276,7 @@ impl NativeCollection {
             return Ok(Vec::new());
         }
 
-        if has_vector && !has_text && !has_sparse && !has_colbert {
+        if has_vector && (!hybrid || (!has_text && !has_sparse && !has_colbert)) {
             let q_vec = vector.unwrap();
             let normalized_q = if is_cosine { normalize_copy(q_vec) } else { q_vec.to_vec() };
             let can_use_hnsw = self
@@ -3235,7 +3328,7 @@ impl NativeCollection {
                 .map(|(idx, sc)| self.build_search_result(idx, sc, Some(sc), None, None, None))
                 .collect();
         }
-        if has_text && !has_vector && !has_sparse && !has_colbert {
+        if has_text && (!hybrid || (!has_vector && !has_sparse && !has_colbert)) {
             return self
                 .bm25
                 .search_top_k_with_idf(text.unwrap(), top_k, Some(&mask), idf_overrides, avg_dl_override)
@@ -3243,7 +3336,7 @@ impl NativeCollection {
                 .map(|(idx, sc)| self.build_search_result(idx, sc, None, Some(sc), None, None))
                 .collect();
         }
-        if has_sparse && !has_vector && !has_text && !has_colbert {
+        if has_sparse && (!hybrid || (!has_vector && !has_text && !has_colbert)) {
             return self
                 .sparse_index
                 .search(sparse_vector.unwrap(), top_k, Some(&mask))
@@ -3251,7 +3344,7 @@ impl NativeCollection {
                 .map(|(id, sc)| self.build_search_result(id as usize, sc, None, None, Some(sc), None))
                 .collect();
         }
-        if has_colbert && !has_vector && !has_text && !has_sparse {
+        if has_colbert && (!hybrid || (!has_vector && !has_text && !has_sparse)) {
             return self
                 .colbert_index
                 .try_query_maxsim(colbert_tokens.unwrap(), Some(&mask), top_k)?
@@ -3368,7 +3461,7 @@ impl NativeCollection {
         if !hybrid || num_modalities < 2 {
             let mut merged = Vec::new();
             let mut seen_ids = HashSet::new();
-            for out in all_outputs {
+            for out in all_outputs.into_iter().rev() {
                 for r in out.direct_hits {
                     if seen_ids.insert(r.id.clone()) {
                         merged.push(r);
@@ -3417,6 +3510,7 @@ impl NativeCollection {
                 ));
             }
         }
+
         if top_k == 0 {
             return Ok(Vec::new());
         }
@@ -3559,6 +3653,44 @@ impl NativeCollection {
         Ok(merged)
     }
 
+    fn reset_memtable_state(&mut self, reinit_hnsw: bool) {
+        let saved_analyzer = self.bm25.analyzer.clone();
+        let saved_k1 = self.bm25.k1;
+        let saved_b = self.bm25.b;
+        let hnsw_cfg = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.config.clone())
+            .or_else(|| self.last_hnsw_config.clone());
+        let hnsw_quant = self
+            .hnsw
+            .as_ref()
+            .map(|h| h.quantization)
+            .unwrap_or(self.last_hnsw_quantization);
+        self.last_hnsw_quantization = hnsw_quant;
+        self.documents.clear();
+        self.vectors = VectorArena::new(self.dimension);
+        self.mmap_storage = None;
+        self.vectors_evicted = false;
+        self.sq8_vectors = SQ8Arena::new(self.dimension);
+        self.bq_vectors = BQArena::new(self.dimension);
+        self.bq_centroid = None;
+        self.pq_vectors = PQArena::new(self.pq_codebook.as_ref().map_or(0, |c| c.m));
+        self.id_to_index.clear();
+        self.tombstones.clear();
+        self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer);
+        self.metadata_index.clear();
+        self.sparse_index = crate::sparse::SparseIndex::new();
+        self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
+        self.hnsw = if reinit_hnsw {
+            hnsw_cfg.map(|c| HNSWIndex::new_with_quantization(c, hnsw_quant))
+        } else {
+            None
+        };
+        self.ivf = None;
+        self.dirty_index = false;
+    }
+
     /// Flushes active non-tombstoned memtable documents into a new immutable `SealedSegment`,
     /// atomically persists `MANIFEST.json`, and truncates WAL entries <= `flushed_lsn`.
     pub fn flush_memtable_to_segment(&mut self) -> Result<Option<SegmentMeta>, SutraError> {
@@ -3572,7 +3704,29 @@ impl NativeCollection {
         self.ensure_vectors_accessible()?;
         let mem_active = self.memtable_active_count();
         if mem_active == 0 {
+            let had_memtable_slots = !self.documents.is_empty();
+            if had_memtable_slots {
+                self.doc_locator
+                    .retain(|_, loc| !matches!(loc, DocLocation::Memtable(_)));
+                self.reset_memtable_state(true);
+            }
+            let max_lsn = self.current_lsn;
+            if let Some(ref mut manifest) = self.lsm_manifest {
+                manifest.flushed_lsn = manifest.flushed_lsn.max(max_lsn);
+            }
             self.sync_manifest_disk()?;
+            self.memtable_min_lsn = if max_lsn == 0 {
+                0
+            } else {
+                max_lsn.saturating_add(1)
+            };
+            if let Some(ref mut wal) = self.wal {
+                if max_lsn > 0 {
+                    wal.truncate_through_lsn(max_lsn)?;
+                } else {
+                    wal.clear()?;
+                }
+            }
             return Ok(None);
         }
 
@@ -3580,7 +3734,7 @@ impl NativeCollection {
         let segs_dir = segments_dir_for(&lsm_dir);
         let mut manifest = self
             .lsm_manifest
-            .take()
+            .clone()
             .unwrap_or_else(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
         manifest.dimension = self.dimension;
         manifest.metric = self.metric.as_str().to_string();
@@ -3617,12 +3771,14 @@ impl NativeCollection {
         let ivf_cfg = self.ivf.as_ref().map(|iv| iv.config.clone());
         let pq_m = self.pq_codebook.as_ref().map(|cb| cb.m);
 
-        let min_lsn = if self.memtable_min_lsn > 0 {
-            self.memtable_min_lsn
-        } else {
-            self.current_lsn
-        };
         let max_lsn = self.current_lsn;
+        let min_lsn = if max_lsn == 0 {
+            0
+        } else if self.memtable_min_lsn > 0 {
+            self.memtable_min_lsn.min(max_lsn)
+        } else {
+            max_lsn
+        };
 
         let cfg = SegmentBuildConfig {
             segment_id: seg_id,
@@ -3631,7 +3787,7 @@ impl NativeCollection {
             dimension: self.dimension,
             metric: self.metric,
             analyzer: self.bm25.analyzer.clone(),
-            hnsw_config: hnsw_cfg.clone(),
+            hnsw_config: hnsw_cfg,
             hnsw_quantization: hnsw_quant,
             ivf_config: ivf_cfg,
             enable_bq: self.use_bq,
@@ -3664,27 +3820,12 @@ impl NativeCollection {
             );
         }
 
-        let saved_analyzer = self.bm25.analyzer.clone();
-        let saved_k1 = self.bm25.k1;
-        let saved_b = self.bm25.b;
-        self.documents.clear();
-        self.vectors = VectorArena::new(self.dimension);
-        self.mmap_storage = None;
-        self.vectors_evicted = false;
-        self.sq8_vectors = SQ8Arena::new(self.dimension);
-        self.bq_vectors = BQArena::new(self.dimension);
-        self.bq_centroid = None;
-        self.pq_vectors = PQArena::new(0);
-        self.id_to_index.clear();
-        self.tombstones.clear();
-        self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer);
-        self.metadata_index.clear();
-        self.sparse_index = crate::sparse::SparseIndex::new();
-        self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
-        self.hnsw = hnsw_cfg.map(|c| HNSWIndex::new_with_quantization(c, hnsw_quant));
-        self.ivf = None;
-        self.dirty_index = false;
-        self.memtable_min_lsn = self.current_lsn.saturating_add(1);
+        self.reset_memtable_state(true);
+        self.memtable_min_lsn = if max_lsn == 0 {
+            0
+        } else {
+            max_lsn.saturating_add(1)
+        };
         self.lsm_manifest = Some(manifest);
 
         if let Some(ref mut wal) = self.wal {
@@ -3694,7 +3835,8 @@ impl NativeCollection {
         Ok(Some(seg_meta))
     }
 
-    /// Auto-imports a legacy single-file `.sutra` + `.sutra.idx` snapshot directly into Segment 0 (`seg_000000`).
+    /// Auto-imports a legacy single-file `.sutra` + `.sutra.idx` snapshot directly into Segment 0 (`seg_000000`),
+    /// preserving any unflushed memtable / WAL deltas layered atop it.
     pub fn migrate_legacy_snapshot_to_segment(&mut self) -> Result<Option<SegmentMeta>, SutraError> {
         let Some(ref sp) = self.storage_path.clone() else {
             return Ok(None);
@@ -3709,7 +3851,7 @@ impl NativeCollection {
         }
         let segs_dir = segments_dir_for(&lsm_dir);
         let seg_id = 0u64;
-        let (seg, seg_meta) = SealedSegment::import_legacy_snapshot(
+        let (seg, mut seg_meta) = SealedSegment::import_legacy_snapshot(
             &segs_dir,
             seg_id,
             sp,
@@ -3718,9 +3860,95 @@ impl NativeCollection {
             0,
         )?;
 
+        let had_loaded_state = !self.documents.is_empty() || self.mmap_storage.is_some();
+        let mut deleted_from_seg: Vec<usize> = Vec::new();
+        let mut delta_docs: Vec<NativeDocument> = Vec::new();
+        let mut delta_vecs: Vec<Vec<f32>> = Vec::new();
+        let mut checkpoint_wal_docs: Vec<serde_json::Value> = Vec::new();
+
+        if had_loaded_state {
+            let mut seg_id_to_local: HashMap<&str, usize> = HashMap::with_capacity(seg.ids.len());
+            for (local_idx, id) in seg.ids.iter().enumerate() {
+                seg_id_to_local.insert(id.as_str(), local_idx);
+                let active_idx = self.id_to_index.get(id).copied().filter(|&idx| {
+                    idx >= self.tombstones.len() || !self.tombstones[idx]
+                });
+                let Some(idx) = active_idx else {
+                    deleted_from_seg.push(local_idx);
+                    continue;
+                };
+                if let (Ok(Some(base_doc)), Some(mem_doc)) =
+                    (seg.get_document_raw(local_idx), self.documents.get(idx))
+                {
+                    let mem_owned = mem_doc.into_owned();
+                    let mem_vec_opt = self.get_vector(idx).map(|v| v.into_owned());
+                    let vec_changed = mem_vec_opt
+                        .as_deref()
+                        .zip(seg.get_vector(local_idx).as_deref())
+                        .is_some_and(|(a, b)| a != b);
+                    if mem_owned != base_doc || vec_changed {
+                        if let Some(vec) = mem_vec_opt {
+                            deleted_from_seg.push(local_idx);
+                            let sparse_val = mem_owned.sparse_vector.as_ref().map(|sv| {
+                                let mut m = serde_json::Map::new();
+                                for (&k, &v) in sv.indices.iter().zip(sv.values.iter()) {
+                                    m.insert(k.to_string(), serde_json::Value::from(v));
+                                }
+                                serde_json::Value::Object(m)
+                            });
+                            checkpoint_wal_docs.push(serde_json::json!({
+                                "id": mem_owned.id,
+                                "namespace": mem_owned.namespace,
+                                "text": mem_owned.text,
+                                "metadata": mem_owned.metadata,
+                                "vector": vec,
+                                "sparse_vector": sparse_val,
+                                "colbert_tokens": mem_owned.colbert_tokens,
+                            }));
+                            delta_docs.push(mem_owned);
+                            delta_vecs.push(vec);
+                        }
+                    }
+                }
+            }
+
+            // Collect newly inserted active memtable docs not present in legacy seg_000000
+            for idx in 0..self.documents.len() {
+                if idx < self.tombstones.len() && self.tombstones[idx] {
+                    continue;
+                }
+                if let Some(doc) = self.documents.get(idx) {
+                    if !seg_id_to_local.contains_key(doc.id.as_str()) {
+                        if let Some(vec) = self.get_vector(idx) {
+                            delta_vecs.push(vec.into_owned());
+                            delta_docs.push(doc.into_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write full promoted WAL checkpoint for any modified base docs BEFORE marking tombstones on disk
+        if !checkpoint_wal_docs.is_empty() {
+            if let Some(ref mut wal) = self.wal {
+                let lsn = wal.append_lsn(&WalRecord {
+                    op: "insert".to_string(),
+                    docs: checkpoint_wal_docs,
+                    ids: Vec::new(),
+                })?;
+                self.current_lsn = self.current_lsn.max(lsn);
+            }
+        }
+
+        if !deleted_from_seg.is_empty() {
+            seg.mark_tombstones_batch(&deleted_from_seg)?;
+            seg_meta.tombstone_count = seg.tombstone_count();
+        }
+
         let mut manifest = CollectionManifest::new(seg.dimension, seg.metric.as_str());
         manifest.next_segment_id = 1;
-        manifest.flushed_lsn = self.current_lsn;
+        // seg_000000 came from pre-WAL base snapshot (LSN 0); uncheckpointed WAL records > 0 must still replay
+        manifest.flushed_lsn = 0;
         manifest.segments.push(seg_meta.clone());
         manifest.save_atomic(&manifest_path)?;
 
@@ -3734,45 +3962,36 @@ impl NativeCollection {
         self.doc_locator
             .retain(|_, loc| !matches!(loc, DocLocation::Memtable(_)));
         for (local_idx, id) in seg.ids.iter().enumerate() {
-            self.doc_locator.insert(
-                id.clone(),
-                DocLocation::Sealed {
-                    segment_id: seg_id,
-                    local_idx,
-                },
-            );
+            if !seg.is_tombstoned(local_idx) {
+                self.doc_locator.insert(
+                    id.clone(),
+                    DocLocation::Sealed {
+                        segment_id: seg_id,
+                        local_idx,
+                    },
+                );
+            }
         }
 
-        let saved_analyzer = self.bm25.analyzer.clone();
-        let saved_k1 = self.bm25.k1;
-        let saved_b = self.bm25.b;
         self.last_hnsw_config = seg.hnsw.as_ref().map(|h| h.config.clone()).or(self.last_hnsw_config.take());
         self.last_hnsw_quantization = seg
             .hnsw
             .as_ref()
             .map(|h| h.quantization)
             .unwrap_or(self.last_hnsw_quantization);
-        self.documents.clear();
-        self.vectors = VectorArena::new(self.dimension);
-        self.mmap_storage = None;
-        self.vectors_evicted = false;
-        self.sq8_vectors = SQ8Arena::new(self.dimension);
-        self.bq_vectors = BQArena::new(self.dimension);
-        self.bq_centroid = None;
-        self.pq_vectors = PQArena::new(0);
-        self.id_to_index.clear();
-        self.tombstones.clear();
-        self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer);
-        self.metadata_index.clear();
-        self.sparse_index = crate::sparse::SparseIndex::new();
-        self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
+        self.reset_memtable_state(false);
         self.hnsw = self
             .last_hnsw_config
             .clone()
             .map(|c| HNSWIndex::new_with_quantization(c, self.last_hnsw_quantization));
-        self.ivf = None;
-        self.dirty_index = false;
         self.lsm_manifest = Some(manifest);
+        if self.current_lsn > 0 && self.memtable_min_lsn == 0 {
+            self.memtable_min_lsn = 1;
+        }
+
+        if !delta_docs.is_empty() {
+            self.insert_internal(delta_docs, delta_vecs, false)?;
+        }
 
         Ok(Some(seg_meta))
     }
@@ -3929,6 +4148,42 @@ impl NativeCollection {
             return Ok(0);
         };
         let replaced_set: HashSet<u64> = replaced_ids.iter().copied().collect();
+
+        // Mark any post-snapshot deletes/overwrites on `new_seg` BEFORE persisting manifest or swapping state
+        let mut surviving_locs: Vec<(String, usize)> = Vec::new();
+        if let Some((ref new_seg, _)) = built {
+            let mut post_tombstones: Vec<usize> = Vec::new();
+            for (local_idx, id) in new_seg.ids.iter().enumerate() {
+                match self.doc_locator.get(id).copied() {
+                    Some(DocLocation::Sealed { segment_id, .. }) if replaced_set.contains(&segment_id) => {
+                        surviving_locs.push((id.clone(), local_idx));
+                    }
+                    _ => {
+                        post_tombstones.push(local_idx);
+                    }
+                }
+            }
+            if !post_tombstones.is_empty() {
+                new_seg.mark_tombstones_batch(&post_tombstones)?;
+            }
+        }
+
+        // Persist updated MANIFEST.json BEFORE mutating in-memory `sealed` / `doc_locator` or deleting old dirs
+        let lsm_dir = lsm_dir_for_storage(sp);
+        let mut manifest_next = self
+            .lsm_manifest
+            .clone()
+            .unwrap_or_else(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
+        manifest_next
+            .segments
+            .retain(|m| !replaced_set.contains(&m.segment_id));
+        if let Some((ref new_seg, _)) = built {
+            manifest_next.segments.push(new_seg.meta());
+            manifest_next.segments.sort_by_key(|m| m.segment_id);
+        }
+        manifest_next.save_atomic(manifest_path_for(&lsm_dir))?;
+        self.lsm_manifest = Some(manifest_next);
+
         let mut old_dirs: Vec<PathBuf> = Vec::new();
         {
             let mut guard = self.sealed.write().map_err(|_| {
@@ -3950,47 +4205,20 @@ impl NativeCollection {
 
         if let Some((ref new_seg, _)) = built {
             let new_seg_id = new_seg.segment_id;
-            for (local_idx, id) in new_seg.ids.iter().enumerate() {
-                match self.doc_locator.get(id).copied() {
-                    Some(DocLocation::Sealed { segment_id, .. }) if replaced_set.contains(&segment_id) => {
-                        self.doc_locator.insert(
-                            id.clone(),
-                            DocLocation::Sealed {
-                                segment_id: new_seg_id,
-                                local_idx,
-                            },
-                        );
-                    }
-                    _ => {
-                        let _ = new_seg.mark_tombstone(local_idx);
-                    }
-                }
+            for (id, local_idx) in surviving_locs {
+                self.doc_locator.insert(
+                    id,
+                    DocLocation::Sealed {
+                        segment_id: new_seg_id,
+                        local_idx,
+                    },
+                );
             }
         } else {
             self.doc_locator.retain(|_, loc| {
                 !matches!(loc, DocLocation::Sealed { segment_id, .. } if replaced_set.contains(segment_id))
             });
         }
-
-        let mut final_meta_opt = built.map(|(seg, _)| seg.meta());
-        if let Some(ref mut meta) = final_meta_opt {
-            if let Ok(guard) = self.sealed.read() {
-                if let Some(s) = guard.iter().find(|x| x.segment_id == meta.segment_id) {
-                    meta.tombstone_count = s.tombstone_count();
-                }
-            }
-        }
-
-        let lsm_dir = lsm_dir_for_storage(sp);
-        let manifest = self
-            .lsm_manifest
-            .get_or_insert_with(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
-        manifest.segments.retain(|m| !replaced_set.contains(&m.segment_id));
-        if let Some(meta) = final_meta_opt {
-            manifest.segments.push(meta);
-            manifest.segments.sort_by_key(|m| m.segment_id);
-        }
-        manifest.save_atomic(manifest_path_for(&lsm_dir))?;
 
         for dir in old_dirs {
             if dir.exists() {
@@ -4044,11 +4272,52 @@ impl NativeCollection {
         };
 
         if self.lsm_manifest.is_some() || self.has_sealed_segments() {
+            let new_lsm = lsm_dir_for_storage(&p);
+            let old_lsm = self.storage_path.as_ref().map(|sp| lsm_dir_for_storage(sp));
+            if old_lsm.as_ref() != Some(&new_lsm) {
+                let new_segs_dir = segments_dir_for(&new_lsm);
+                std::fs::create_dir_all(&new_segs_dir)?;
+                let old_segs: Vec<Arc<SealedSegment>> = self
+                    .sealed
+                    .read()
+                    .map_err(|_| SutraError::InvalidQuery("Sealed segments lock poisoned".into()))?
+                    .clone();
+                let mut relocated: Vec<Arc<SealedSegment>> = Vec::with_capacity(old_segs.len());
+                for seg in &old_segs {
+                    let meta = seg.meta();
+                    let dst_seg_dir = new_segs_dir.join(&meta.dir_name);
+                    if dst_seg_dir.exists() {
+                        std::fs::remove_dir_all(&dst_seg_dir)?;
+                    }
+                    std::fs::create_dir_all(&dst_seg_dir)?;
+                    for entry in std::fs::read_dir(&seg.dir)? {
+                        let entry = entry?;
+                        let ft = entry.file_type()?;
+                        if ft.is_file() {
+                            std::fs::copy(entry.path(), dst_seg_dir.join(entry.file_name()))?;
+                        }
+                    }
+                    relocated.push(SealedSegment::open(
+                        &dst_seg_dir,
+                        Some(meta),
+                        &self.bm25.analyzer,
+                    )?);
+                }
+                {
+                    let mut guard = self.sealed.write().map_err(|_| {
+                        SutraError::InvalidQuery("Sealed segments lock poisoned".into())
+                    })?;
+                    *guard = relocated;
+                }
+                if self.wal.is_some() {
+                    self.wal = Some(WriteAheadLog::open(p.with_extension("wal"))?);
+                }
+            }
             self.storage_path = Some(p.clone());
             self.flush_memtable_to_segment()?;
             let _ = self.compact_segments(None)?;
-            let lsm_dir = lsm_dir_for_storage(&p);
-            let mpath = manifest_path_for(&lsm_dir);
+            self.sync_manifest_disk()?;
+            let mpath = manifest_path_for(&new_lsm);
             return Ok(std::fs::metadata(&mpath).map(|m| m.len()).unwrap_or(0));
         }
 
@@ -4268,32 +4537,19 @@ impl NativeCollection {
             let saved_k1 = self.bm25.k1;
             let saved_b = self.bm25.b;
 
-            self.documents.clear();
-            self.vectors = VectorArena::new(self.dimension);
-            self.mmap_storage = None;
-            self.vectors_evicted = false;
-            self.id_to_index.clear();
+            self.reset_memtable_state(false);
             self.doc_locator.clear();
-            self.tombstones.clear();
             self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer.clone());
-            self.metadata_index.clear();
-            self.sparse_index = crate::sparse::SparseIndex::new();
-            self.colbert_index = crate::colbert::ColbertIndex::new(self.dimension);
-            self.sq8_vectors = SQ8Arena::new(self.dimension);
-            self.bq_vectors = BQArena::new(self.dimension);
-            self.bq_centroid = None;
-            self.pq_vectors = PQArena::new(0);
             self.pq_codebook = None;
             self.use_sq8 = false;
             self.use_bq = false;
             self.use_pq = false;
-            self.hnsw = None;
-            self.ivf = None;
-            self.dirty_index = false;
 
             let segs_root = segments_dir_for(&lsm_dir);
             let mut loaded_segs = Vec::with_capacity(manifest.segments.len());
+            let mut active_seg_dirs: HashSet<String> = HashSet::with_capacity(manifest.segments.len());
             for seg_meta in &manifest.segments {
+                active_seg_dirs.insert(seg_meta.dir_name.clone());
                 let seg_dir = segs_root.join(&seg_meta.dir_name);
                 let seg = SealedSegment::open(&seg_dir, Some(seg_meta.clone()), &saved_analyzer)?;
                 self.dimension = seg.dimension;
@@ -4325,14 +4581,34 @@ impl NativeCollection {
                 }
                 if seg.use_bq {
                     self.use_bq = true;
+                    if let Some(ref c) = seg.bq_centroid {
+                        self.bq_centroid = Some(c.clone());
+                    }
                 }
                 if seg.use_sq8 {
                     self.use_sq8 = true;
                 }
                 if seg.use_pq {
                     self.use_pq = true;
+                    if let Some(ref cb) = seg.pq_codebook {
+                        self.pq_codebook = Some(cb.clone());
+                        self.pq_vectors = PQArena::new(cb.m);
+                    }
                 }
                 loaded_segs.push(seg);
+            }
+
+            // Reclaim orphan `.tmp_*` or unreferenced `seg_*` directories left by prior crash mid-flush/compaction
+            if segs_root.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&segs_root) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if path.is_dir() && (name.starts_with(".tmp_") || !active_seg_dirs.contains(&name)) {
+                            let _ = std::fs::remove_dir_all(&path);
+                        }
+                    }
+                }
             }
 
             {
@@ -4455,9 +4731,7 @@ impl NativeCollection {
             }
 
             if header.quant_mode == 0 {
-                if hnsw_quant_on_disk == HnswQuantization::Fp32 {
-                    self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
-                }
+                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
             } else if is_v4_sq8 {
                 self.vectors.data.reserve(doc_count * self.dimension);
                 for i in 0..doc_count {
@@ -4529,9 +4803,7 @@ impl NativeCollection {
             }
 
             if header.quant_mode == 0 {
-                if hnsw_quant_on_disk == HnswQuantization::Fp32 {
-                    self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
-                }
+                self.vectors = VectorArena::from_mmap(Arc::clone(&storage));
             } else {
                 self.vectors.data.reserve(doc_count * self.dimension);
             }
@@ -4607,7 +4879,6 @@ impl NativeCollection {
             self.doc_locator.insert(id.clone(), DocLocation::Memtable(idx));
         }
 
-        let wal_applied = self.replay_wal_if_present()?;
         if header.quant_mode == 0 {
             self.mmap_storage = Some(Arc::clone(&storage));
         }
@@ -4615,25 +4886,21 @@ impl NativeCollection {
             .hnsw
             .as_ref()
             .map(|h| h.quantization)
-            .unwrap_or(HnswQuantization::Fp32);
+            .unwrap_or(hnsw_quant_on_disk);
+        // Materialize persisted SQ8 codes BEFORE WAL replay so SQ8-HNSW WAL inserts stay slot-aligned
         if self.last_hnsw_quantization == HnswQuantization::Sq8
-            && self.sq8_vectors.len() != self.documents.len()
+            && self.sq8_vectors.len() != doc_count
             && header.quant_mode == 0
         {
             let mut arena = SQ8Arena::new(self.dimension);
-            arena.reserve(self.documents.len());
+            arena.reserve(doc_count);
             for i in 0..doc_count {
                 arena.push_vec(storage.try_get_vector_f32(i)?);
             }
-            if wal_applied > 0 {
-                for i in doc_count..self.documents.len() {
-                    if let Some(v) = self.get_vector(i) {
-                        arena.push_vec(v.as_ref());
-                    }
-                }
-            }
             self.sq8_vectors = arena;
         }
+
+        let wal_applied = self.replay_wal_if_present()?;
         if wal_applied == 0 && self.last_hnsw_quantization != HnswQuantization::Fp32 {
             if header.quant_mode == 0 {
                 self.maybe_evict_fp32_arena();
@@ -5017,23 +5284,32 @@ pub fn merge_segment_query_outputs(
     let mut total_scores: HashMap<String, f32> = HashMap::with_capacity(by_id.len());
 
     if let Some(a) = alpha {
-        let normalize_minmax = |list: &[(String, f32)]| -> HashMap<String, f32> {
+        let a = a.clamp(0.0, 1.0);
+        let normalize_minmax = |list: &[(String, f32)], single_val: f32| -> HashMap<String, f32> {
             if list.is_empty() {
                 return HashMap::new();
             }
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
             for &(_, s) in list {
-                lo = lo.min(s);
-                hi = hi.max(s);
+                if s.is_finite() {
+                    lo = lo.min(s);
+                    hi = hi.max(s);
+                }
             }
-            let span = (hi - lo).max(1e-9);
-            list.iter()
-                .map(|(id, s)| (id.clone(), (s - lo) / span))
-                .collect()
+            if hi > lo {
+                let span = (hi - lo).max(1e-12);
+                list.iter()
+                    .map(|(id, s)| (id.clone(), if s.is_finite() { (s - lo) / span } else { 0.0 }))
+                    .collect()
+            } else if lo.is_finite() {
+                list.iter().map(|(id, _)| (id.clone(), single_val)).collect()
+            } else {
+                HashMap::new()
+            }
         };
-        let dn = normalize_minmax(&dense_list);
-        let bn = normalize_minmax(&bm25_list);
+        let dn = normalize_minmax(&dense_list, 1.0);
+        let bn = normalize_minmax(&bm25_list, 0.0);
         for id in by_id.keys() {
             let ds = dn.get(id).copied().unwrap_or(0.0);
             let bs = bn.get(id).copied().unwrap_or(0.0);

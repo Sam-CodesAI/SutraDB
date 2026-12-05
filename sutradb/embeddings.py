@@ -44,6 +44,8 @@ class DefaultEmbeddingFunction(EmbeddingFunction):
     """
 
     def __init__(self, dimension: int = 384, seed: int = 42):
+        if isinstance(dimension, bool) or int(dimension) <= 0:
+            raise ValueError(f"Embedding dimension must be > 0, got {dimension!r}")
         self.dimension = int(dimension)
         self.seed = seed
 
@@ -129,9 +131,11 @@ class OpenAIEmbeddingFunction(EmbeddingFunction):
         dimension: Optional[int] = None,
         base_url: str = "https://api.openai.com/v1"
     ):
+        from sutradb.core import validate_http_url
+
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
         self.model_name = model_name
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_http_url(base_url, label="OpenAI base_url")
 
         if dimension:
             self.dimension = int(dimension)

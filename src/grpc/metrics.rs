@@ -60,6 +60,9 @@ impl MetricsRegistry {
     }
 
     pub fn record_query(&self, collection: &str, mode: &'static str, duration_secs: f64) {
+        if !duration_secs.is_finite() {
+            return;
+        }
         if let Ok(mut guard) = self.query_histograms.lock() {
             let entry = guard
                 .entry((collection.to_string(), mode))
@@ -235,6 +238,7 @@ fn escape_label(val: &str) -> String {
     val.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Classifies the effective execution mode for Prometheus query latency histograms.

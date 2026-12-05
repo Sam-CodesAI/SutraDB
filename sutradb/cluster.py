@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from sutradb.core import Collection, Document, SearchResult, Metric
+from sutradb.core import Collection, Document, SearchResult, Metric, validate_collection_name
 from sutradb.embeddings import EmbeddingFunction, DefaultEmbeddingFunction
 
 try:
@@ -147,7 +147,9 @@ class DistributedCollection:
         vnodes_per_node: int = 64,
         embedding_function: Optional[Any] = None,
     ):
-        self.name = name
+        self.name = validate_collection_name(name)
+        if isinstance(dimension, bool) or int(dimension) <= 0:
+            raise ValueError(f"Collection dimension must be > 0, got {dimension!r}")
         self.dimension = int(dimension)
         self.metric = Metric(metric) if isinstance(metric, str) else metric
         self.shard_count = max(1, int(shard_count))
@@ -225,6 +227,11 @@ class DistributedCollection:
             meta_list = [metadatas]
         else:
             meta_list = list(metadatas)
+
+        if len(id_list) != n:
+            raise ValueError(f"Length of ids ({len(id_list)}) does not match texts ({n})")
+        if len(meta_list) != n:
+            raise ValueError(f"Length of metadatas ({len(meta_list)}) does not match texts ({n})")
 
         docs = [
             Document(id=doc_id, text=txt, metadata=meta, namespace=namespace)

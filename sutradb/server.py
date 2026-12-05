@@ -6,9 +6,11 @@ and complete document CRUD with vector & lexical query endpoints.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import hmac
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -18,10 +20,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import uvicorn
 
 from sutradb import __version__
@@ -65,15 +68,23 @@ class _RbacPolicy:
             return True
         if self.collections is not None:
             for pat in self.collections:
-                if pat == "*" or pat == name:
+                if pat == "*" or (pat and pat == name):
                     return True
-                if pat.endswith("*") and name.startswith(pat[:-1]):
+                if pat.endswith("*") and len(pat) > 1 and name.startswith(pat[:-1]):
                     return True
         if self.prefixes is not None:
             for pref in self.prefixes:
-                if name.startswith(pref):
+                if pref and name.startswith(pref):
                     return True
         return False
+
+
+def _parse_str_list(val: Any, field_name: str) -> Optional[List[str]]:
+    if val is None:
+        return None
+    if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+        raise ValueError(f"SUTRA_RBAC_CONFIG '{field_name}' must be a list of strings")
+    return list(val)
 
 
 def _load_rbac_policies() -> List[_RbacPolicy]:
@@ -101,13 +112,13 @@ def _load_rbac_policies() -> List[_RbacPolicy]:
                 role = str(spec.get("role", "read")).lower()
                 if role not in _ROLE_RANK:
                     raise ValueError(f"Unsupported RBAC role: {role}")
-                cols = spec.get("collections")
-                prefs = spec.get("prefixes")
+                cols = _parse_str_list(spec.get("collections"), "collections")
+                prefs = _parse_str_list(spec.get("prefixes"), "prefixes")
                 policy_map[key_str] = _RbacPolicy(
                     key=key_str,
                     role=role,
-                    collections=list(cols) if isinstance(cols, list) else None,
-                    prefixes=list(prefs) if isinstance(prefs, list) else None,
+                    collections=cols,
+                    prefixes=prefs,
                 )
             else:
                 raise ValueError("Invalid RBAC entry format")
@@ -315,9 +326,16 @@ def _is_payload_too_large(exc: BaseException) -> bool:
 # Pydantic Schemas
 class CreateCollectionRequest(BaseModel):
     name: str = Field(..., description="Unique collection name")
-    dimension: int = Field(..., gt=0, description="Dense vector dimension")
+    dimension: int = Field(..., gt=0, le=4294967295, description="Dense vector dimension")
     metric: str = Field("cosine", description="Distance metric: cosine, euclidean, dot")
     enable_wal: bool = Field(False, description="Enable Write-Ahead Log durability")
+
+    @field_validator("dimension", mode="before")
+    @classmethod
+    def _reject_bool_dim(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("dimension must be an integer, not a boolean")
+        return v
 
 
 class QueryRequest(BaseModel):
@@ -328,16 +346,47 @@ class QueryRequest(BaseModel):
     top_k: int = Field(10, gt=0, le=10000, description="Max results to return (capped at 10000)")
     hybrid: bool = Field(True, description="Enable hybrid dense + BM25 search")
     alpha: Optional[float] = Field(None, description="Convex linear weight if not using RRF")
-    rrf_constant: int = Field(60, ge=1, description="Reciprocal Rank Fusion smoothing constant")
+    rrf_constant: int = Field(60, ge=1, le=1000000, description="Reciprocal Rank Fusion smoothing constant")
     dense_weight: float = Field(1.0, ge=0.0, description="Dense score weight multiplier")
     bm25_weight: float = Field(1.0, ge=0.0, description="BM25 score weight multiplier")
     use_ann: bool = Field(False, description="Use IVF-Flat ANN index if trained")
 
+    @field_validator("top_k", "rrf_constant", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Integer parameter cannot be a boolean")
+        return v
+
+    @field_validator("vector")
+    @classmethod
+    def _validate_vector_finite(cls, v: Optional[List[float]]) -> Optional[List[float]]:
+        if v is not None:
+            for x in v:
+                if not math.isfinite(x):
+                    raise ValueError("Query vector must contain only finite numbers")
+        return v
+
+    @field_validator("alpha")
+    @classmethod
+    def _validate_alpha(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None:
+            if not math.isfinite(v) or v < 0.0 or v > 1.0:
+                raise ValueError("alpha must be a finite float between 0.0 and 1.0")
+        return v
+
+    @field_validator("dense_weight", "bm25_weight")
+    @classmethod
+    def _validate_weights(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError("Weights must be finite and >= 0.0")
+        return v
+
 
 class HNSWRequest(BaseModel):
     m: int = Field(16, ge=4, le=128, description="Links per node")
-    ef_construction: int = Field(64, ge=8, description="Beam width during construction")
-    ef_search: int = Field(32, ge=4, description="Beam width during search")
+    ef_construction: int = Field(64, ge=8, le=100000, description="Beam width during construction")
+    ef_search: int = Field(32, ge=4, le=100000, description="Beam width during search")
 
 
 class MetadataUpdateRequest(BaseModel):
@@ -348,22 +397,108 @@ class BatchDeleteRequest(BaseModel):
     ids: List[str] = Field(..., min_length=1, description="List of document IDs to delete")
 
 
+def _validate_doc_batch(docs: Any) -> List[Dict[str, Any]]:
+    if not isinstance(docs, list) or not docs:
+        raise HTTPException(status_code=400, detail="Missing 'documents' list")
+    for idx, doc in enumerate(docs):
+        if not isinstance(doc, dict):
+            raise HTTPException(status_code=400, detail=f"Document at index {idx} must be a JSON object")
+        vec = doc.get("vector")
+        if vec is not None:
+            if not isinstance(vec, list) or not all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+                for x in vec
+            ):
+                raise HTTPException(status_code=400, detail=f"Document at index {idx} has invalid or non-finite vector")
+        sv = doc.get("sparse_vector")
+        if sv is not None:
+            if isinstance(sv, dict) and ("indices" in sv or "values" in sv):
+                vals = sv.get("values")
+                if isinstance(vals, list) and not all(
+                    isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+                    for x in vals
+                ):
+                    raise HTTPException(status_code=400, detail=f"Document at index {idx} has non-finite sparse_vector")
+            elif isinstance(sv, dict):
+                if not all(
+                    isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+                    for x in sv.values()
+                ):
+                    raise HTTPException(status_code=400, detail=f"Document at index {idx} has non-finite sparse_vector")
+        cb = doc.get("colbert_tokens")
+        if cb is not None:
+            if not isinstance(cb, list) or any(
+                not isinstance(tok, list)
+                or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in tok)
+                for tok in cb
+            ):
+                raise HTTPException(status_code=400, detail=f"Document at index {idx} has invalid or non-finite colbert_tokens")
+    return docs
+
+
+def _resolve_cors_origin(req_origin: Optional[str]) -> Tuple[Optional[str], bool]:
+    raw = os.getenv("SUTRA_CORS_ORIGINS", "*").strip()
+    if not raw or raw == "*":
+        return "*", False
+    if not req_origin or "\r" in req_origin or "\n" in req_origin:
+        return None, True
+    allowed = [o.strip() for o in raw.split(",") if o.strip()]
+    if "*" in allowed or req_origin in allowed:
+        return req_origin, True
+    return None, True
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    if isinstance(val, BaseException):
+        return str(val)
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(v) for v in val]
+    if val is None or isinstance(val, (str, int, bool, float)):
+        return val
+    return str(val)
+
+
 def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> FastAPI:
     """Creates and configures the production FastAPI ASGI application."""
     import os
     effective_data_dir = data_dir if data_dir is not None else os.getenv("SUTRA_DATA_DIR", "./sutra_data")
     backend_url = os.getenv("SUTRA_BACKEND_URL", "").strip().rstrip("/")
+    proxy_client: Optional[httpx.AsyncClient] = (
+        httpx.AsyncClient(timeout=30.0, follow_redirects=False) if backend_url else None
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if proxy_client is not None:
+                await proxy_client.aclose()
+
     app = FastAPI(
         title="SutraDB API",
         version=__version__,
-        description="High-Performance Hybrid Vector & BM25 Search Engine in pure Python."
+        description="High-Performance Hybrid Vector & BM25 Search Engine in pure Python.",
+        lifespan=lifespan,
     )
 
     # Single-owner invariant: when SUTRA_BACKEND_URL is set, proxy all API operations to sutradb-server
     app.state.db = db if db is not None else (None if backend_url else SutraDB(persist_directory=effective_data_dir))
     app.state.backend_url = backend_url or None
+    app.state.proxy_client = proxy_client
     app.state.auth_policies = _load_rbac_policies()
     app.state.metrics = _PrometheusMetrics()
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_json_value(exc.errors())},
+        )
 
     # CORS Middleware — restrict origins in production via SUTRA_CORS_ORIGINS env
     import os as _os
@@ -381,7 +516,7 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         @app.middleware("http")
         async def proxy_to_backend(request: Request, call_next):
             path = request.url.path.rstrip("/") or "/"
-            if path in ("/ui", "/dashboard"):
+            if request.method.upper() == "OPTIONS" or path in ("/ui", "/dashboard"):
                 return await call_next(request)
 
             forward_headers = {}
@@ -390,45 +525,53 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
                 if val:
                     forward_headers[hdr] = val
 
+            client: httpx.AsyncClient = app.state.proxy_client
+            if client.is_closed:
+                client = httpx.AsyncClient(timeout=30.0, follow_redirects=False)
+                app.state.proxy_client = client
+
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    if path == "/ui/stats":
-                        upstream = await client.get(f"{backend_url}/collections", headers=forward_headers)
-                        if upstream.status_code != 200:
-                            return Response(
-                                content=upstream.content,
-                                status_code=upstream.status_code,
-                                media_type=upstream.headers.get("content-type", "application/json"),
-                            )
-                        data = upstream.json()
-                        cols = data.get("collections", [])
-                        total_docs = sum(int(c.get("count", 0)) for c in cols if isinstance(c, dict))
-                        return JSONResponse(
-                            status_code=200,
-                            content={
-                                "version": __version__,
-                                "total_collections": len(cols),
-                                "total_documents": total_docs,
-                                "collections": cols,
-                            },
+                if path == "/ui/stats":
+                    upstream = await client.get(f"{backend_url}/collections", headers=forward_headers)
+                    if upstream.status_code != 200:
+                        return Response(
+                            content=upstream.content,
+                            status_code=upstream.status_code,
+                            media_type=upstream.headers.get("content-type", "application/json"),
                         )
-
-                    body_bytes = await request.body()
-                    target_url = f"{backend_url}{request.url.path}"
-                    if request.url.query:
-                        target_url = f"{target_url}?{request.url.query}"
-
-                    upstream = await client.request(
-                        method=request.method,
-                        url=target_url,
-                        content=body_bytes,
-                        headers=forward_headers,
+                    try:
+                        data = upstream.json()
+                    except Exception:
+                        return JSONResponse(status_code=502, content={"detail": "Invalid JSON from backend"})
+                    cols = data.get("collections", [])
+                    total_docs = sum(int(c.get("count", 0)) for c in cols if isinstance(c, dict))
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "version": __version__,
+                            "total_collections": len(cols),
+                            "total_documents": total_docs,
+                            "collections": cols,
+                        },
                     )
-                    return Response(
-                        content=upstream.content,
-                        status_code=upstream.status_code,
-                        media_type=upstream.headers.get("content-type", "application/json"),
-                    )
+
+                body_bytes = await request.body()
+                req_path = request.url.path if request.url.path.startswith("/") else f"/{request.url.path}"
+                target_url = f"{backend_url}{req_path}"
+                if request.url.query:
+                    target_url = f"{target_url}?{request.url.query}"
+
+                upstream = await client.request(
+                    method=request.method,
+                    url=target_url,
+                    content=body_bytes,
+                    headers=forward_headers,
+                )
+                return Response(
+                    content=upstream.content,
+                    status_code=upstream.status_code,
+                    media_type=upstream.headers.get("content-type", "application/json"),
+                )
             except httpx.RequestError as exc:
                 return JSONResponse(
                     status_code=503,
@@ -506,18 +649,13 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
     async def enforce_payload_limit(request: Request, call_next):
         content_length = request.headers.get("content-length")
         if content_length is not None:
-            try:
-                parsed_len = int(content_length)
-            except ValueError:
+            cl_str = content_length.strip()
+            if not cl_str.isdigit():
                 return JSONResponse(
                     status_code=400,
                     content={"error": "Invalid Content-Length header"}
                 )
-            if parsed_len < 0:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "Invalid Content-Length header"}
-                )
+            parsed_len = int(cl_str)
             if parsed_len > MAX_PAYLOAD_SIZE:
                 return JSONResponse(
                     status_code=413,
@@ -693,14 +831,16 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
                 raise
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {str(e)}")
 
-        docs = []
+        docs: Any = []
         if isinstance(body, dict):
-            docs = body.get("documents", [body] if ("vector" in body or "text" in body) else [])
+            if "documents" in body:
+                docs = body["documents"]
+            elif "vector" in body or "text" in body:
+                docs = [body]
         elif isinstance(body, list):
             docs = body
 
-        if not docs:
-            raise HTTPException(status_code=400, detail="Missing 'documents' list")
+        docs = _validate_doc_batch(docs)
 
         try:
             total_count = col.insert(docs)
@@ -771,11 +911,14 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {str(e)}")
 
         ids = body.get("ids", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
-        if not ids:
+        if not isinstance(ids, list) or not ids or not all(isinstance(x, str) for x in ids):
             raise HTTPException(status_code=400, detail="Missing 'ids' list for batch deletion")
 
-        deleted = col.delete(ids)
-        return {"deleted": deleted, "message": f"Deleted {deleted} documents"}
+        try:
+            deleted = col.delete(ids)
+            return {"deleted": deleted, "message": f"Deleted {deleted} documents"}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/collections/{name}/query", tags=["Query"])
     def query_collection(name: str, payload: QueryRequest):
@@ -818,14 +961,16 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
                 raise
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {str(e)}")
 
-        docs = []
+        docs: Any = []
         if isinstance(body, dict):
-            docs = body.get("documents", [body] if ("vector" in body or "text" in body) else [])
+            if "documents" in body:
+                docs = body["documents"]
+            elif "vector" in body or "text" in body:
+                docs = [body]
         elif isinstance(body, list):
             docs = body
 
-        if not docs:
-            raise HTTPException(status_code=400, detail="Missing 'documents' list")
+        docs = _validate_doc_batch(docs)
 
         try:
             total_count = col.upsert(docs)
@@ -839,7 +984,10 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         active_db: SutraDB = app.state.db
         col = _resolve_collection(active_db, name)
 
-        updated = col.update_metadata(id, payload.metadata)
+        try:
+            updated = col.update_metadata(id, payload.metadata)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         if not updated:
             raise HTTPException(status_code=404, detail=f"Document '{id}' not found in collection '{name}'")
         return {"updated": True, "message": f"Document '{id}' metadata updated"}
@@ -852,24 +1000,33 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         m = payload.m if payload else 16
         ef_c = payload.ef_construction if payload else 64
         ef_s = payload.ef_search if payload else 32
-        res = col.build_hnsw(m=m, ef_construction=ef_c, ef_search=ef_s)
-        return {"message": "HNSW index built", "config": res}
+        try:
+            res = col.build_hnsw(m=m, ef_construction=ef_c, ef_search=ef_s)
+            return {"message": "HNSW index built", "config": res}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/collections/{name}/sq8", tags=["Indexing"])
     def enable_sq8(name: str):
         active_db: SutraDB = app.state.db
         col = _resolve_collection(active_db, name)
 
-        col.enable_sq8()
-        return {"message": "SQ8 quantization enabled", "stats": col.stats()}
+        try:
+            col.enable_sq8()
+            return {"message": "SQ8 quantization enabled", "stats": col.stats()}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/collections/{name}/bq", tags=["Indexing"])
     def enable_bq(name: str):
         active_db: SutraDB = app.state.db
         col = _resolve_collection(active_db, name)
 
-        col.enable_bq()
-        return {"message": "1-Bit Binary Quantization (BQ) enabled (32x RAM reduction)", "stats": col.stats()}
+        try:
+            col.enable_bq()
+            return {"message": "1-Bit Binary Quantization (BQ) enabled (32x RAM reduction)", "stats": col.stats()}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/collections/{name}/pq", tags=["Indexing"])
     def enable_pq(name: str):
@@ -918,6 +1075,7 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
     """
 
     db: Optional[SutraDB] = None  # Injected on server startup
+    timeout = 30
 
     def _send_security_headers(self, csp: Optional[str] = None) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -925,6 +1083,15 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if csp:
             self.send_header("Content-Security-Policy", csp)
+
+    def _send_cors_headers(self) -> None:
+        origin, add_vary = _resolve_cors_origin(self.headers.get("Origin"))
+        if origin is not None:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
+        if add_vary:
+            self.send_header("Vary", "Origin")
 
     def _authorize(self, required_role: str, target_collection: Optional[str] = None) -> bool:
         policies = _load_rbac_policies()
@@ -955,35 +1122,32 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self._send_security_headers()
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json(self) -> Optional[Dict[str, Any]]:
+    def _read_json(self) -> Optional[Any]:
         """Reads and parses JSON payload from request body with size bounds."""
-        content_length_header = self.headers.get("Content-Length", "0")
-        try:
-            content_length = int(content_length_header)
-        except ValueError as exc:
-            raise ValueError("Invalid Content-Length header") from exc
-        if content_length < 0:
+        raw_cl = str(self.headers.get("Content-Length", "0")).strip()
+        if raw_cl.startswith("-"):
             raise ValueError("Negative Content-Length header")
+        if not raw_cl.isdigit():
+            raise ValueError("Invalid Content-Length header")
+        content_length = int(raw_cl)
         if content_length == 0:
             return None
         if content_length > MAX_PAYLOAD_SIZE:
             raise OverflowError("Payload exceeds maximum allowed size of 10MB")
         body = self.rfile.read(content_length)
+        if len(body) < content_length:
+            raise ValueError("Incomplete request body")
         return json.loads(body.decode("utf-8"))
 
     def do_OPTIONS(self) -> None:
         """Handles CORS pre-flight requests."""
         self.send_response(204)
         self._send_security_headers()
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
+        self._send_cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -1040,6 +1204,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             try:
                 col = self.db.get_collection(col_name)
                 self._send_json(200, col.stats())
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             return
@@ -1058,6 +1224,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                     "offset": 0,
                     "documents": [doc.to_dict(include_vector=False) for doc in docs[:50]]
                 })
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             return
@@ -1075,6 +1243,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(404, {"error": f"Document '{doc_id}' not found in collection '{col_name}'"})
                 else:
                     self._send_json(200, doc.to_dict(include_vector=True))
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             return
@@ -1097,13 +1267,16 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
 
         # POST /collections -> Create collection
         if path == "/collections":
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Request body must be a JSON object"})
+                return
             name = body.get("name")
             if not self._authorize("admin", name if isinstance(name, str) else None):
                 return
             dimension = body.get("dimension")
             metric = body.get("metric", "cosine")
             enable_wal = bool(body.get("enable_wal", False))
-            if not name or not dimension:
+            if not isinstance(name, str) or not name or isinstance(dimension, bool) or dimension is None:
                 self._send_json(400, {"error": "Fields 'name' and 'dimension' are required"})
                 return
             try:
@@ -1121,11 +1294,14 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             try:
                 col = self.db.get_collection(col_name)
                 docs = body.get("documents", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
-                if not docs:
+                if not isinstance(docs, list) or not docs:
                     self._send_json(400, {"error": "Missing 'documents' list"})
                     return
+                _validate_doc_batch(docs)
                 count = col.insert(docs)
                 self._send_json(200, {"inserted": len(docs), "total_count": count})
+            except HTTPException as he:
+                self._send_json(he.status_code, {"error": he.detail})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             except Exception as e:
@@ -1137,20 +1313,42 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             col_name = segs[1]
             if not self._authorize("read", col_name):
                 return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Query body must be a JSON object"})
+                return
             try:
                 col = self.db.get_collection(col_name)
                 vector = body.get("vector")
+                if vector is not None:
+                    if not isinstance(vector, list) or not all(
+                        isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+                        for x in vector
+                    ):
+                        self._send_json(400, {"error": "vector must contain only finite numbers"})
+                        return
                 text = body.get("text")
                 filter_spec = body.get("filter")
-                top_k = int(body.get("top_k", 10))
+                raw_top_k = body.get("top_k", 10)
+                if isinstance(raw_top_k, bool):
+                    self._send_json(400, {"error": "top_k must be an integer"})
+                    return
+                top_k = int(raw_top_k)
                 if top_k < 1 or top_k > 10000:
                     self._send_json(400, {"error": "top_k must be between 1 and 10000"})
                     return
                 hybrid = bool(body.get("hybrid", True))
                 alpha = body.get("alpha")
+                if alpha is not None:
+                    alpha = float(alpha)
+                    if not math.isfinite(alpha) or alpha < 0.0 or alpha > 1.0:
+                        self._send_json(400, {"error": "alpha must be between 0.0 and 1.0"})
+                        return
                 rrf_constant = int(body.get("rrf_constant", 60))
                 dense_weight = float(body.get("dense_weight", 1.0))
                 bm25_weight = float(body.get("bm25_weight", 1.0))
+                if not math.isfinite(dense_weight) or dense_weight < 0.0 or not math.isfinite(bm25_weight) or bm25_weight < 0.0:
+                    self._send_json(400, {"error": "weights must be finite and >= 0.0"})
+                    return
                 use_ann = bool(body.get("use_ann", False))
 
                 results = col.query(
@@ -1159,7 +1357,7 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                     filter=filter_spec,
                     top_k=top_k,
                     hybrid=hybrid,
-                    alpha=float(alpha) if alpha is not None else None,
+                    alpha=alpha,
                     rrf_constant=rrf_constant,
                     dense_weight=dense_weight,
                     bm25_weight=bm25_weight,
@@ -1184,6 +1382,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                 col = self.db.get_collection(col_name)
                 bytes_written = col.save()
                 self._send_json(200, {"message": "Snapshot saved", "bytes": bytes_written})
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             except Exception as e:
@@ -1201,7 +1401,11 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
             col_name = segs[1]
             if not self._authorize("admin", col_name):
                 return
-            dropped = self.db.drop_collection(col_name)
+            try:
+                dropped = self.db.drop_collection(col_name)
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
             if dropped:
                 self._send_json(200, {"message": f"Collection '{col_name}' dropped successfully"})
             else:
@@ -1221,6 +1425,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(200, {"deleted": deleted, "message": f"Document '{doc_id}' deleted successfully"})
                 else:
                     self._send_json(404, {"error": f"Document '{doc_id}' not found in collection '{col_name}'"})
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             return
@@ -1241,11 +1447,13 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": f"Invalid JSON body: {str(e)}"})
                     return
                 ids = body.get("ids", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
-                if not ids:
+                if not isinstance(ids, list) or not ids or not all(isinstance(x, str) for x in ids):
                     self._send_json(400, {"error": "Missing 'ids' list for batch deletion"})
                     return
                 deleted = col.delete(ids)
                 self._send_json(200, {"deleted": deleted, "message": f"Deleted {deleted} documents"})
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
             except KeyError:
                 self._send_json(404, {"error": f"Collection '{col_name}' not found"})
             return

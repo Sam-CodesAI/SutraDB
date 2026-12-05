@@ -361,7 +361,10 @@ impl BM25Index {
             return Vec::new();
         }
 
-        let avg_dl = avg_dl_override.unwrap_or_else(|| self.avg_doc_length()).max(1.0);
+        let avg_dl = avg_dl_override
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| self.avg_doc_length())
+            .max(1.0);
         let mut seen_terms: HashSet<&str, FxBuildHasher> =
             HashSet::with_capacity_and_hasher(query_terms.len(), FxBuildHasher);
         type TermPostings<'a> = (f32, &'a [(u32, u32, u32)]);
@@ -376,7 +379,7 @@ impl BM25Index {
                 Some(map) => *map.get(term).unwrap_or(&0.0),
                 None => self.get_idf(term),
             };
-            if idf <= 0.0 {
+            if !idf.is_finite() || idf <= 0.0 {
                 continue;
             }
             if let Some(postings) = self.inverted_index.get(term) {

@@ -375,7 +375,7 @@
                 const data = await res.json();
                 
                 const clientTimeMs = performance.now() - startTime;
-                const serverTimeMs = data.query_time_ms || 0;
+                const serverTimeMs = Number(data.query_time_ms || 0);
                 
                 timingDisplay.textContent = `${data.results?.length || 0} results in ${serverTimeMs.toFixed(2)}ms (Client: ${clientTimeMs.toFixed(2)}ms)`;
                 
@@ -504,7 +504,8 @@
                 frag.appendChild(document.createTextNode(text || ''));
                 return frag;
             }
-            const terms = query.trim().split(/\s+/).filter(t => t.length > 2).map(escapeRegExp);
+            const rawTerms = query.trim().split(/\s+/).filter(t => t.length > 2);
+            const terms = Array.from(new Set(rawTerms)).slice(0, 20).map(escapeRegExp);
             if (terms.length === 0) {
                 frag.appendChild(document.createTextNode(text));
                 return frag;
@@ -539,8 +540,8 @@
         modeBtns.forEach(btn => {
             btn.addEventListener('click', (e) => {
                 modeBtns.forEach(b => b.classList.remove('active'));
-                e.target.classList.add('active');
-                currentMode = e.target.dataset.mode;
+                e.currentTarget.classList.add('active');
+                currentMode = e.currentTarget.dataset.mode;
                 performSearch();
             });
         });

@@ -86,7 +86,9 @@ class SQ8Vector:
 
     @classmethod
     def quantize(cls, vector: Union[List[float], np.ndarray]) -> "SQ8Vector":
-        vec = np.asarray(vector, dtype=np.float32)
+        vec = np.asarray(vector, dtype=np.float32).ravel()
+        if vec.size == 0:
+            return cls(np.empty(0, dtype=np.uint8), 0.0, 1.0)
         if _native_sq8_quantize is not None:
             data, min_val, scale = _native_sq8_quantize(vec.tolist())
             if isinstance(data, (bytes, bytearray)):
@@ -95,6 +97,7 @@ class SQ8Vector:
                 arr = np.array(data, dtype=np.uint8)
             return cls(arr, min_val, scale)
 
+        vec = np.where(np.isfinite(vec), vec, 0.0)
         min_val = float(np.min(vec))
         max_val = float(np.max(vec))
         diff = max_val - min_val
@@ -122,8 +125,8 @@ class SQ8Vector:
         if m in ("cosine", "dot_product", "dot"):
             return self.asymmetric_dot_product(query, query_sum)
         elif m == "euclidean":
-            dist_sq = self.asymmetric_euclidean_squared(query)
-            return 1.0 / (1.0 + np.sqrt(dist_sq))
+            dist_sq = max(0.0, self.asymmetric_euclidean_squared(query))
+            return float(1.0 / (1.0 + np.sqrt(dist_sq)))
         else:
             return self.asymmetric_dot_product(query, query_sum)
 
@@ -164,6 +167,8 @@ class PQCodebook:
         vecs = np.asarray(vectors, dtype=np.float32)
         if vecs.ndim != 2 or vecs.shape[0] == 0 or vecs.shape[1] == 0:
             raise ValueError("Training vectors must be a non-empty 2D array")
+        if not np.all(np.isfinite(vecs)):
+            raise ValueError("Training vectors contain non-finite value (NaN or Inf)")
         n, dim = vecs.shape
         effective_m = cls.suggest_m(dim) if m is None else int(m)
         if effective_m <= 0 or effective_m > dim:
@@ -195,7 +200,9 @@ class PQCodebook:
         return cls(dim, effective_m, k, all_centroids)
 
     def encode(self, vector: Union[List[float], np.ndarray]) -> PQVector:
-        vec = np.asarray(vector, dtype=np.float32)
+        vec = np.asarray(vector, dtype=np.float32).ravel()
+        if vec.shape[0] != self.dimension:
+            raise ValueError(f"Dimension mismatch: expected {self.dimension}, got {vec.shape[0]}")
         codes = np.empty(self.m, dtype=np.uint8)
         for m_idx in range(self.m):
             sub_v = vec[m_idx * self.sub_dim : (m_idx + 1) * self.sub_dim]
@@ -211,7 +218,9 @@ class PQCodebook:
         return out
 
     def compute_lut(self, query: Union[List[float], np.ndarray], metric: str = "cosine") -> np.ndarray:
-        q = np.asarray(query, dtype=np.float32)
+        q = np.asarray(query, dtype=np.float32).ravel()
+        if q.shape[0] != self.dimension:
+            raise ValueError(f"Dimension mismatch: expected {self.dimension}, got {q.shape[0]}")
         lut = np.empty((self.m, self.k), dtype=np.float32)
         for m_idx in range(self.m):
             q_sub = q[m_idx * self.sub_dim : (m_idx + 1) * self.sub_dim]

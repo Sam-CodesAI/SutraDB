@@ -476,3 +476,150 @@ async fn test_persisted_raft_state_and_snapshot_recovery_across_restart() {
     assert!(col.get_document_by_id("r1").is_some());
     assert!(col.get_document_by_id("r2").is_some());
 }
+
+#[tokio::test]
+async fn test_audit_coordinator_insert_counts_timeouts_missing_shards_and_raft_safety() {
+    use _sutradb::cluster::raft::{spawn_raft_loop, AppendEntriesArgs, LogEntry, RaftNode};
+    use _sutradb::error::SutraError;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // 1. Coordinator missing shards returns CollectionNotFound instead of silent Ok(0)
+    let empty_coord = ClusterCoordinator::new("coord-empty", 16);
+    let doc = NativeDocument {
+        id: "d1".into(),
+        namespace: None,
+        text: "hello".into(),
+        metadata: serde_json::json!({}),
+        sparse_vector: None,
+        colbert_tokens: None,
+    };
+    let err_sync = empty_coord
+        .insert_partitioned("missing_col", vec![doc.clone()], vec![vec![1.0, 0.0]])
+        .unwrap_err();
+    assert!(matches!(err_sync, SutraError::CollectionNotFound(_)));
+
+    let err_async = empty_coord
+        .insert_partitioned_async("missing_col", vec![doc.clone()], vec![vec![1.0, 0.0]])
+        .await
+        .unwrap_err();
+    assert!(matches!(err_async, SutraError::CollectionNotFound(_)));
+
+    // 2. Remote gRPC insert returns exact batch count (not shard total count)
+    let (addr0, tx0, h0) = spawn_shard_server("rem_col", 2, Some("tok0")).await;
+    let coord = ClusterCoordinator::new("coord-1", 16);
+    coord.register_remote_shard("s0", "rem_col", &format!("http://{}", addr0), Some("tok0"), None);
+    let c1 = coord
+        .insert_partitioned_async("rem_col", vec![doc.clone()], vec![vec![1.0, 0.0]])
+        .await
+        .unwrap();
+    assert_eq!(c1, 1);
+    let doc2 = NativeDocument {
+        id: "d2".into(),
+        namespace: None,
+        text: "world".into(),
+        metadata: serde_json::json!({}),
+        sparse_vector: None,
+        colbert_tokens: None,
+    };
+    let c2 = coord
+        .insert_partitioned_async("rem_col", vec![doc2], vec![vec![0.0, 1.0]])
+        .await
+        .unwrap();
+    assert_eq!(c2, 1);
+    assert_eq!(coord.cluster_count_async("rem_col").await.unwrap(), 2);
+
+    // Non-finite query vector rejected cleanly by scatter_gather_query_async
+    assert!(coord
+        .scatter_gather_query_async(
+            "rem_col",
+            Some(&[1.0, f32::NAN]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            false,
+            false,
+        )
+        .await
+        .is_err());
+
+    let _ = tx0.send(true);
+    let _ = h0.await;
+
+    // 3. RaftNode::open_persistent rejects corrupt gapped log and corrupt commit_index
+    let tmp = tempfile::tempdir().unwrap();
+    let corrupt_dir = tmp.path().join("corrupt_raft");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(
+        corrupt_dir.join("raft_state.json"),
+        serde_json::json!({
+            "current_term": 2,
+            "voted_for": null,
+            "commit_index": 0,
+            "snapshot_index": 1,
+            "snapshot_term": 1,
+            "snapshot_collections": [],
+            "log": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(RaftNode::open_persistent("n1", vec![], &corrupt_dir).is_err());
+
+    std::fs::write(
+        corrupt_dir.join("raft_state.json"),
+        serde_json::json!({
+            "current_term": 2,
+            "voted_for": null,
+            "commit_index": 1,
+            "snapshot_index": 0,
+            "snapshot_term": 0,
+            "snapshot_collections": [],
+            "log": [{"index": 5, "term": 2, "command": "Noop"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(RaftNode::open_persistent("n1", vec![], &corrupt_dir).is_err());
+
+    // 4. handle_append_entries rejects gapped entries without panicking later on propose
+    let mut node = RaftNode::new("n1", vec!["n2".into()]);
+    let gap_reply = node.handle_append_entries(&AppendEntriesArgs {
+        term: 1,
+        leader_id: "n2".into(),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![LogEntry {
+            index: 5,
+            term: 1,
+            command: ClusterCommand::Noop,
+        }],
+        leader_commit: 0,
+    });
+    assert!(!gap_reply.success);
+    assert!(node.log.is_empty());
+
+    // 5. MemoryRaftCluster unknown node doesn't panic
+    let mem = MemoryRaftCluster::new(&["a", "b", "c"]);
+    assert!(!mem.elect_leader("nonexistent"));
+    assert!(mem.propose_and_commit("nonexistent", ClusterCommand::Noop).is_err());
+
+    // 6. spawn_raft_loop handles Duration::ZERO and exits cleanly when shutdown sender is dropped
+    let shared = Arc::new(tokio::sync::Mutex::new(RaftNode::new("n1", vec![])));
+    let (tx_drop, rx_drop) = tokio::sync::watch::channel(false);
+    let handle = spawn_raft_loop(
+        shared,
+        Duration::ZERO,
+        Duration::from_millis(50),
+        |_n, _r| async {},
+        rx_drop,
+    );
+    drop(tx_drop);
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("spawn_raft_loop did not exit when shutdown sender dropped")
+        .unwrap();
+}

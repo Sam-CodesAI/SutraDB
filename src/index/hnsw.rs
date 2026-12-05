@@ -143,6 +143,15 @@ impl<'a, V: VectorStore + Sync + ?Sized> HnswVectorSource for Fp32HnswSource<'a,
 
     #[inline]
     fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError> {
+        if self.vectors.vec_len() > 0 {
+            let expected = self.vectors.vec_slice(0).len();
+            if query.len() != expected {
+                return Err(SutraError::DimensionMismatch {
+                    expected,
+                    got: query.len(),
+                });
+            }
+        }
         Ok(query)
     }
 
@@ -191,6 +200,12 @@ impl<'a> HnswVectorSource for Sq8HnswSource<'a> {
 
     #[inline]
     fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError> {
+        if query.len() != self.arena.dim {
+            return Err(SutraError::DimensionMismatch {
+                expected: self.arena.dim,
+                got: query.len(),
+            });
+        }
         let sum = query.iter().sum();
         Ok(Sq8PreparedQuery {
             vec: Cow::Borrowed(query),
@@ -244,6 +259,20 @@ impl<'a> HnswVectorSource for BqHnswSource<'a> {
 
     #[inline]
     fn prepare_query<'q>(&self, query: &'q [f32]) -> Result<Self::NodeQuery<'q>, SutraError> {
+        if query.len() != self.arena.dim {
+            return Err(SutraError::DimensionMismatch {
+                expected: self.arena.dim,
+                got: query.len(),
+            });
+        }
+        if let Some(c) = self.centroid {
+            if c.len() != self.arena.dim {
+                return Err(SutraError::DimensionMismatch {
+                    expected: self.arena.dim,
+                    got: c.len(),
+                });
+            }
+        }
         if self.metric == Metric::Euclidean {
             return Err(SutraError::InvalidQuery(
                 "BQ quantized HNSW is not supported for Euclidean metric".into(),
@@ -446,7 +475,7 @@ impl NeighborSource for [RwLock<Vec<u32>>] {
     fn read_neighbors<'a>(&'a self, id: u32, scratch: &'a mut Vec<u32>) -> &'a [u32] {
         scratch.clear();
         if let Some(lock) = self.get(id as usize) {
-            let guard = lock.read().unwrap();
+            let guard = lock.read().unwrap_or_else(|p| p.into_inner());
             scratch.extend_from_slice(&guard);
         }
         scratch.as_slice()
@@ -1058,13 +1087,13 @@ impl HNSWIndex {
 
                     // Serialize only the O(log N) nodes that raise global `max_level`
                     // so upper-layer hubs never fragment concurrently.
-                    let _rare_guard = if node_level > ep_state.read().unwrap().1 {
-                        Some(ep_bump_mutex.lock().unwrap())
+                    let _rare_guard = if node_level > ep_state.read().unwrap_or_else(|p| p.into_inner()).1 {
+                        Some(ep_bump_mutex.lock().unwrap_or_else(|p| p.into_inner()))
                     } else {
                         None
                     };
 
-                    let (ep_opt, top_level) = *ep_state.read().unwrap();
+                    let (ep_opt, top_level) = *ep_state.read().unwrap_or_else(|p| p.into_inner());
                     let curr_ep = match ep_opt {
                         Some(ep) => ep,
                         None => return Ok(()),
@@ -1295,7 +1324,11 @@ impl HNSWIndex {
         scratch.candidates.clear();
         scratch.layer_out.clear();
 
+        let vec_len = source.vec_len();
         for &ep in enter_points {
+            if (ep as usize) >= vec_len {
+                continue;
+            }
             if !scratch.visited.insert(ep) {
                 continue;
             }
@@ -1323,7 +1356,7 @@ impl HNSWIndex {
             {
                 let nbrs = layer_vecs.read_neighbors(current.id, &mut scratch.nbr_buf);
                 for &nbr in nbrs {
-                    if scratch.visited.insert(nbr) {
+                    if (nbr as usize) < vec_len && scratch.visited.insert(nbr) {
                         scratch.unvisited_buf.push(nbr);
                     }
                 }
@@ -1429,6 +1462,13 @@ impl HNSWIndex {
         };
 
         let q = source.prepare_query(query)?;
+        let vec_len = source.vec_len();
+        if (ep as usize) >= vec_len {
+            return Err(SutraError::InvalidHeader(format!(
+                "HNSW entry point {} out of bounds for vector source len {}",
+                ep, vec_len
+            )));
+        }
         let mut curr_obj = ep;
         let mut curr_score = source.score_query(&q, curr_obj as usize)?;
 
@@ -1437,6 +1477,9 @@ impl HNSWIndex {
             while changed {
                 changed = false;
                 for &nbr in self.neighbors_at(l, curr_obj) {
+                    if (nbr as usize) >= vec_len {
+                        continue;
+                    }
                     let score = source.score_query(&q, nbr as usize)?;
                     if score > curr_score {
                         curr_score = score;
@@ -1494,9 +1537,8 @@ impl HNSWIndex {
                         enter_pts.push(vid);
                     }
                 }
-                effective_ef = ((effective_ef as f32) / selectivity.max(0.02))
-                    .ceil()
-                    .clamp(effective_ef as f32, 1024.0) as usize;
+                let boosted = ((effective_ef as f32) / selectivity.max(0.02)).ceil() as usize;
+                effective_ef = boosted.min(effective_ef.max(1024)).max(effective_ef);
             }
         }
 

@@ -61,6 +61,8 @@ def compute_distances(
 
     if M.ndim == 1:
         M = M.reshape(1, -1)
+    elif M.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D matrix, got {M.ndim}D shape {M.shape}")
 
     if q.shape[0] != M.shape[1]:
         raise ValueError(

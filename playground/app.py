@@ -18,7 +18,7 @@ import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 
@@ -391,6 +391,13 @@ def seed_database(db: SutraDB) -> "Collection":
 # ──────────────────────────────────────────────────────────────────────────────
 
 STATIC_DIR = Path(__file__).resolve().parent
+_ALLOWED_STATIC_FILES = frozenset({"index.html"})
+_PLAYGROUND_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
+    "form-action 'self'; object-src 'none'"
+)
 
 
 class PlaygroundHandler(BaseHTTPRequestHandler):
@@ -399,11 +406,14 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
     db: SutraDB = None  # type: ignore
     collection: "Collection" = None  # type: ignore
     MAX_PAYLOAD_SIZE = 10 * 1024 * 1024
+    timeout = 30
 
-    def _send_security_headers(self) -> None:
+    def _send_security_headers(self, csp: Optional[str] = None) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -417,22 +427,24 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json(self) -> Optional[Dict[str, Any]]:
-        try:
-            content_length = int(self.headers.get("Content-Length", 0))
-        except ValueError as exc:
-            raise ValueError("Invalid Content-Length header") from exc
-        if content_length < 0:
+    def _read_json(self) -> Any:
+        raw_cl = str(self.headers.get("Content-Length", "0")).strip()
+        if raw_cl.startswith("-"):
             raise ValueError("Negative Content-Length header")
+        if not raw_cl.isdigit():
+            raise ValueError("Invalid Content-Length header")
+        content_length = int(raw_cl)
         if content_length > self.MAX_PAYLOAD_SIZE:
             raise OverflowError("Payload exceeds maximum allowed size of 10MB")
         if content_length == 0:
             return None
         body = self.rfile.read(content_length)
+        if len(body) < content_length:
+            raise ValueError("Incomplete request body")
         return json.loads(body.decode("utf-8"))
 
     def _serve_static(self, filepath: Path) -> None:
-        """Serves a static file."""
+        """Serves an allowlisted static file."""
         if not filepath.exists() or not filepath.is_file():
             self.send_error(404, "File not found")
             return
@@ -453,7 +465,7 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ct)
         self.send_header("Content-Length", str(len(data)))
-        self._send_security_headers()
+        self._send_security_headers(csp=_PLAYGROUND_CSP if ext == ".html" else None)
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
@@ -490,11 +502,20 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             self._serve_static(STATIC_DIR / "index.html")
             return
 
-        # Other static files — resolve and confine to STATIC_DIR
-        safe_path = path.lstrip("/")
-        resolved = (STATIC_DIR / safe_path).resolve()
-        if not resolved.is_relative_to(STATIC_DIR.resolve()):
+        # Check traversal on decoded path segments and enforce explicit static allowlist
+        decoded_segs = [unquote(seg) for seg in parsed.path.split("/") if seg]
+        if any(seg in (".", "..") or "/" in seg or "\\" in seg or "\x00" in seg for seg in decoded_segs):
             self.send_error(403, "Forbidden: path traversal detected")
+            return
+
+        safe_path = unquote(path.lstrip("/"))
+        resolved = (STATIC_DIR / safe_path).resolve()
+        static_root = STATIC_DIR.resolve()
+        if not resolved.is_relative_to(static_root):
+            self.send_error(403, "Forbidden: path traversal detected")
+            return
+        if safe_path not in _ALLOWED_STATIC_FILES:
+            self.send_error(404, "File not found")
             return
         self._serve_static(resolved)
 
@@ -504,7 +525,7 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
 
         if path == "/api/search":
             try:
-                body = self._read_json() or {}
+                body = self._read_json()
             except OverflowError as e:
                 self._send_json(413, {"error": str(e)})
                 return
@@ -512,20 +533,47 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"Invalid JSON: {e}"})
                 return
 
-            text = str(body.get("text", "")).strip()
-            mode = str(body.get("mode", "hybrid"))
-            category = str(body.get("category", ""))
+            if body is None:
+                body = {}
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Search payload must be a JSON object"})
+                return
+
+            raw_text = body.get("text", "")
+            if not isinstance(raw_text, str):
+                self._send_json(400, {"error": "Search text must be a string"})
+                return
+            text = raw_text.strip()
+            if not text:
+                self._send_json(400, {"error": "Search text is required"})
+                return
+
+            raw_mode = body.get("mode", "hybrid")
+            if not isinstance(raw_mode, str) or raw_mode not in ("hybrid", "text", "vector"):
+                self._send_json(400, {"error": "mode must be one of 'hybrid', 'text', or 'vector'"})
+                return
+            mode = raw_mode
+
+            raw_category = body.get("category")
+            if raw_category is None:
+                category = ""
+            elif isinstance(raw_category, str):
+                category = raw_category.strip()
+            else:
+                self._send_json(400, {"error": "category must be a string"})
+                return
+
+            raw_top_k = body.get("top_k", 10)
+            if isinstance(raw_top_k, bool):
+                self._send_json(400, {"error": "top_k must be an integer"})
+                return
             try:
-                top_k = int(body.get("top_k", 10))
+                top_k = int(raw_top_k)
             except (TypeError, ValueError):
                 self._send_json(400, {"error": "top_k must be an integer"})
                 return
             if top_k < 1 or top_k > 10000:
                 self._send_json(400, {"error": "top_k must be between 1 and 10000"})
-                return
-
-            if not text:
-                self._send_json(400, {"error": "Search text is required"})
                 return
 
             # Build metadata filter
@@ -581,7 +629,7 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress noisy access logs, print only errors."""
-        if args and str(args[0]).startswith("4") or str(args[0]).startswith("5"):
+        if args and (str(args[0]).startswith("4") or str(args[0]).startswith("5")):
             sys.stderr.write(f"[ERR] {self.path} -> {args[0]}\n")
 
 
@@ -598,6 +646,8 @@ def main() -> None:
             return
         try:
             port = int(sys.argv[1])
+            if not (1 <= port <= 65535):
+                raise ValueError("port out of range")
         except ValueError:
             print(f"Error: Invalid port '{sys.argv[1]}'. Port must be an integer.")
             print("Usage: python playground/app.py [port]")

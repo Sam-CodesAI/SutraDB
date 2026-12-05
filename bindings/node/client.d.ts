@@ -1,6 +1,5 @@
 import type {
   CreateCollectionOptions,
-  DocumentRecord,
   HnswOptions,
   QueryOptions,
   SearchResult,
@@ -11,10 +10,20 @@ export type RemoteVector = Float32Array | Array<number>;
 
 export interface RemoteDocumentInput {
   id?: string;
-  vector: RemoteVector;
+  vector?: RemoteVector;
   text?: string;
   metadata?: Record<string, any>;
   namespace?: string;
+  sparseVector?: Record<string, number>;
+  colbertTokens?: Array<Array<number>>;
+}
+
+export interface RemoteDocumentRecord {
+  id: string;
+  text: string;
+  namespace?: string;
+  metadata: Record<string, any>;
+  vector?: RemoteVector;
   sparseVector?: Record<string, number>;
   colbertTokens?: Array<Array<number>>;
 }
@@ -64,7 +73,7 @@ export declare class SutraClient {
     collection: string,
     documents: Array<RemoteDocumentInput>
   ): Promise<{ upserted: number; total_count: number }>;
-  get(collection: string, docId: string): Promise<DocumentRecord | null>;
+  get(collection: string, docId: string): Promise<RemoteDocumentRecord | null>;
   listDocuments(
     collection: string,
     options?: { limit?: number; offset?: number }
@@ -98,3 +107,5 @@ export declare class SutraClient {
   compact(collection: string): Promise<Record<string, any>>;
   save(collection: string): Promise<Record<string, any>>;
 }
+
+export default SutraClient;

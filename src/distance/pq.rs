@@ -201,6 +201,11 @@ impl PQCodebook {
                 got: flat_vectors.len(),
             });
         }
+        if flat_vectors.iter().any(|x| !x.is_finite()) {
+            return Err(SutraError::InvalidQuery(
+                "PQ training vectors must contain only finite floats".into(),
+            ));
+        }
 
         let m = config.m;
         if m == 0 {

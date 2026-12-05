@@ -78,9 +78,9 @@ impl FilterEngine {
                                         return false;
                                     }
                                 }
-                            } else if let Some(Value::Array(arr)) = field_value {
+                            } else if let Some(v @ Value::Array(arr)) = field_value {
                                 if target.is_array() {
-                                    if !values_equal(field_value.unwrap(), target) {
+                                    if !values_equal(v, target) {
                                         return false;
                                     }
                                 } else if !arr.iter().any(|item| values_equal(item, target)) {
@@ -97,9 +97,9 @@ impl FilterEngine {
                                     Some(v) if v.is_null() => return false,
                                     _ => {}
                                 }
-                            } else if let Some(Value::Array(arr)) = field_value {
+                            } else if let Some(v @ Value::Array(arr)) = field_value {
                                 if target.is_array() {
-                                    if values_equal(field_value.unwrap(), target) {
+                                    if values_equal(v, target) {
                                         return false;
                                     }
                                 } else if arr.iter().any(|item| values_equal(item, target)) {
@@ -269,7 +269,7 @@ impl FilterEngine {
                             };
 
                             let dist = haversine_distance(point.0, point.1, center.0, center.1);
-                            if dist > radius_meters {
+                            if !radius_meters.is_finite() || radius_meters < 0.0 || !dist.is_finite() || dist > radius_meters {
                                 return false;
                             }
                         }
@@ -477,8 +477,9 @@ pub fn haversine_distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let lat1_rad = lat1.to_radians();
     let lat2_rad = lat2.to_radians();
 
-    let a = (d_lat / 2.0).sin().powi(2)
-        + lat1_rad.cos() * lat2_rad.cos() * (d_lon / 2.0).sin().powi(2);
+    let a = ((d_lat / 2.0).sin().powi(2)
+        + lat1_rad.cos() * lat2_rad.cos() * (d_lon / 2.0).sin().powi(2))
+        .clamp(0.0, 1.0);
     let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
 
     EARTH_RADIUS_METERS * c

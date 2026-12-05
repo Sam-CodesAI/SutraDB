@@ -557,3 +557,112 @@ test("Auto-WAL recovery without save(), auto-ANN query routing, and 5k+ chunked 
   assert.equal(colObj.insert(objDocs), 2500);
   assert.equal(colObj.count(), 2500);
 });
+
+test("Regression: 2048-chunk partial-failure atomicity, Float32Array byteOffset != 0, SutraDB WAL/LSM safety, and SutraClient hardening", async (t) => {
+  const dir = makeTempDir("sutradb-node-reg-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Float32Array slice/view with byteOffset != 0 surrounded by NaN sentinels
+  const rawBuf = new ArrayBuffer(16 * 4);
+  const fullView = new Float32Array(rawBuf);
+  fullView.fill(Number.NaN);
+  // Write 2 normalized 4D vectors starting at byteOffset = 8 (index 2)
+  fullView.set([1, 0, 0, 0, 0, 1, 0, 0], 2);
+  const slicedVectors = new Float32Array(rawBuf, 8, 8);
+  assert.equal(slicedVectors.byteOffset, 8);
+
+  const subCol = new Collection("byte_offset_col", 4, { metric: "cosine" });
+  assert.equal(subCol.insertBatch(slicedVectors, ["bo1", "bo2"], ["first", "second"]), 2);
+  assert.deepEqual(Array.from(subCol.get("bo1").vector), [1, 0, 0, 0]);
+  assert.deepEqual(Array.from(subCol.get("bo2").vector), [0, 1, 0, 0]);
+
+  const queryView = fullView.subarray(6, 10); // byteOffset = 24
+  assert.equal(queryView.byteOffset, 24);
+  const qHits = subCol.query({ vector: queryView, topK: 1, hybrid: false });
+  assert.equal(qHits[0].id, "bo2");
+
+  assert.equal(subCol.insert([{ id: "bo3", vector: queryView, text: "view in insert" }]), 3);
+  assert.deepEqual(Array.from(subCol.get("bo3").vector), [0, 1, 0, 0]);
+
+  // 2. Chunked (>2048) insertBatch and insert partial-failure atomicity
+  const db = new SutraDB(dir);
+  const atomicCol = db.createCollection("atomic_chunk_node", 4, { metric: "cosine", enableWal: true });
+  atomicCol.insert([{ id: "seed", vector: [1, 0, 0, 0], text: "seed" }]);
+  assert.equal(atomicCol.count(), 1);
+
+  const n = 2100;
+  const flatGood = new Float32Array(n * 4);
+  const idsBad = [];
+  const textsOk = [];
+  for (let i = 0; i < n; i++) {
+    flatGood[i * 4] = 1.0;
+    idsBad.push(i === 2060 ? "   " : `b_${i}`);
+    textsOk.push("ok");
+  }
+  assert.throws(() => atomicCol.insertBatch(flatGood, idsBad, textsOk), /cannot be empty/);
+  assert.equal(atomicCol.count(), 1);
+  assert.equal(atomicCol.get("b_0"), null);
+
+  const idsOk = Array.from({ length: n }, (_, i) => `s_${i}`);
+  const sparseBad = Array.from({ length: n }, (_, i) => (i === 2060 ? { "-1": 1.0 } : null));
+  assert.throws(() => atomicCol.insertBatch(flatGood, idsOk, textsOk, null, null, sparseBad), /out of u32 range/);
+  assert.equal(atomicCol.count(), 1);
+  assert.equal(atomicCol.get("s_0"), null);
+
+  const cbBad = Array.from({ length: n }, (_, i) => (i === 2060 ? [[1, 2]] : null));
+  assert.throws(() => atomicCol.insertBatch(flatGood, idsOk, textsOk, null, null, null, cbBad), /Dimension mismatch/);
+  assert.equal(atomicCol.count(), 1);
+
+  // insert() with >2048 docs and chunk 1 wrong dim / whitespace id
+  const docInputsBadDim = Array.from({ length: n }, (_, i) => ({
+    id: `ins_${i}`,
+    vector: i === 2060 ? [1, 0] : [1, 0, 0, 0],
+    text: "doc",
+  }));
+  assert.throws(() => atomicCol.insert(docInputsBadDim), /Dimension mismatch/);
+  assert.equal(atomicCol.count(), 1);
+  assert.equal(atomicCol.get("ins_0"), null);
+
+  const docInputsBlankId = Array.from({ length: n }, (_, i) => ({
+    id: i === 2060 ? "  " : `insb_${i}`,
+    vector: [1, 0, 0, 0],
+    text: "doc",
+  }));
+  assert.throws(() => atomicCol.insert(docInputsBlankId), /cannot be empty/);
+  assert.equal(atomicCol.count(), 1);
+
+  // Verify WAL on disk did not get partial chunks committed
+  const dbReload = new SutraDB(dir);
+  const reloadedAtomic = dbReload.getCollection("atomic_chunk_node");
+  assert.equal(reloadedAtomic.count(), 1);
+
+  // 3. Corrupt .sutra causes getOrCreateCollection to propagate error instead of masking with CollectionAlreadyExists
+  const corruptPath = path.join(dir, "corrupt_db.sutra");
+  fs.writeFileSync(corruptPath, Buffer.from("BADMAGIC"));
+  assert.throws(() => dbReload.getOrCreateCollection("corrupt_db", 4), /Invalid header|Invalid magic|Corrupt/i);
+
+  // 4. SutraClient SSRF, URL validation, path segment traversal, and NaN rejection
+  for (const badUrl of [
+    "http://user:pass@127.0.0.1:8765",
+    "http://127.0.0.1:8765/?q=1",
+    "http://169.254.169.254/latest/meta-data",
+    "http://[::ffff:169.254.169.254]",
+    "http://metadata.google.internal",
+  ]) {
+    assert.throws(() => new SutraClient({ baseUrl: badUrl }), SutraClientError);
+  }
+
+  const client = new SutraClient("http://127.0.0.1:8765");
+  for (const badSeg of [".", "..", "a/b", "a\\b", "bad\0id"]) {
+    await assert.rejects(() => client.get("valid", badSeg), SutraClientError);
+    await assert.rejects(() => client.dropCollection(badSeg), SutraClientError);
+  }
+  await assert.rejects(
+    () => client.insert("valid", [{ id: "x", vector: new Float32Array([1, Number.NaN, 0, 0]) }]),
+    SutraClientError
+  );
+  await assert.rejects(
+    () => client.query("valid", { vector: [1, Infinity, 0, 0] }),
+    SutraClientError
+  );
+});

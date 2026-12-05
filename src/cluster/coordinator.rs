@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use serde_json::Value;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
@@ -8,7 +9,7 @@ use crate::bm25::BM25Index;
 use crate::collection::{
     merge_segment_query_outputs, NativeCollection, NativeDocument, NativeSearchResult,
 };
-use crate::cluster::hash_ring::ConsistentHashRing;
+use crate::cluster::hash_ring::{hash_key, ConsistentHashRing};
 use crate::error::SutraError;
 use crate::grpc::proto;
 use crate::grpc::proto::sutra_service_client::SutraServiceClient;
@@ -35,11 +36,48 @@ type PartitionedBatches = HashMap<String, (Vec<NativeDocument>, Vec<Vec<f32>>)>;
 
 fn normalize_grpc_endpoint(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
         format!("http://{}", trimmed)
     }
+}
+
+fn validate_query_inputs(
+    vector: Option<&[f32]>,
+    sparse_vector: Option<&crate::sparse::SparseVector>,
+    colbert_tokens: Option<&[Vec<f32>]>,
+) -> Result<(), SutraError> {
+    if let Some(v) = vector {
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(SutraError::InvalidQuery(
+                "Query vector contains non-finite value (NaN or Inf)".into(),
+            ));
+        }
+    }
+    if let Some(sv) = sparse_vector {
+        if sv.indices.len() != sv.values.len() {
+            return Err(SutraError::DimensionMismatch {
+                expected: sv.indices.len(),
+                got: sv.values.len(),
+            });
+        }
+        if sv.values.iter().any(|x| !x.is_finite()) {
+            return Err(SutraError::InvalidQuery(
+                "Query sparse vector contains non-finite value (NaN or Inf)".into(),
+            ));
+        }
+    }
+    if let Some(ct) = colbert_tokens {
+        for tok in ct {
+            if tok.is_empty() || tok.iter().any(|x| !x.is_finite()) {
+                return Err(SutraError::InvalidQuery(
+                    "Query ColBERT tokens must be non-empty and finite".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn native_doc_to_proto(doc: NativeDocument, vector: Vec<f32>) -> proto::Document {
@@ -147,10 +185,26 @@ pub struct ClusterCoordinator {
     pub shards: Arc<RwLock<HashMap<String, Shard>>>,
     pub remote_shards: Arc<RwLock<HashMap<String, RemoteShard>>>,
     remote_clients: Arc<tokio::sync::RwLock<HashMap<String, SutraServiceClient<Channel>>>>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl ClusterCoordinator {
     pub fn new(node_id: &str, vnodes_per_node: usize) -> Self {
+        Self::with_timeouts(
+            node_id,
+            vnodes_per_node,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+    }
+
+    pub fn with_timeouts(
+        node_id: &str,
+        vnodes_per_node: usize,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
         // Do NOT add the coordinator's own node_id to the hash ring.
         // Only actual shard nodes should be ring members so that routing
         // never lands on the coordinator itself (which holds no data).
@@ -162,6 +216,8 @@ impl ClusterCoordinator {
             shards: Arc::new(RwLock::new(HashMap::new())),
             remote_shards: Arc::new(RwLock::new(HashMap::new())),
             remote_clients: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            connect_timeout: connect_timeout.max(Duration::from_millis(50)),
+            request_timeout: request_timeout.max(Duration::from_millis(50)),
         }
     }
 
@@ -220,7 +276,12 @@ impl ClusterCoordinator {
             }
         }
         let ep = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| SutraError::InvalidQuery(format!("Invalid shard URI '{}': {}", endpoint, e)))?;
+            .map_err(|e| SutraError::InvalidQuery(format!("Invalid shard URI '{}': {}", endpoint, e)))?
+            .connect_timeout(self.connect_timeout)
+            .timeout(self.request_timeout)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .keep_alive_timeout(Duration::from_secs(5));
         let channel = ep
             .connect()
             .await
@@ -233,8 +294,13 @@ impl ClusterCoordinator {
             .clone())
     }
 
-    fn build_request<T>(payload: T, remote: &RemoteShard) -> Result<tonic::Request<T>, SutraError> {
+    fn build_request<T>(
+        &self,
+        payload: T,
+        remote: &RemoteShard,
+    ) -> Result<tonic::Request<T>, SutraError> {
         let mut req = tonic::Request::new(payload);
+        req.set_timeout(self.request_timeout);
         if let Some(ref token) = remote.bearer_token {
             let val = format!("Bearer {}", token);
             let meta_val = MetadataValue::try_from(val.as_str()).map_err(|e| {
@@ -284,26 +350,31 @@ impl ClusterCoordinator {
         vectors: Vec<Vec<f32>>,
     ) -> Result<usize, SutraError> {
         let shard_batches = self.partition_documents(documents, vectors)?;
-        let mut total_inserted = 0;
         let shards = self.shards.read().unwrap_or_else(|p| p.into_inner());
+        let mut matching_ids: Vec<&String> = shards
+            .iter()
+            .filter(|(_, s)| s.collection_name == collection_name)
+            .map(|(k, _)| k)
+            .collect();
+        matching_ids.sort();
+        if matching_ids.is_empty() {
+            return Err(SutraError::CollectionNotFound(collection_name.to_string()));
+        }
 
+        let mut total_inserted = 0;
         for (shard_id, (docs, vecs)) in shard_batches {
             let batch_len = docs.len();
-            if let Some(shard) = shards.get(&shard_id) {
-                if shard.collection_name == collection_name {
-                    let mut col = shard.collection.lock().unwrap_or_else(|p| p.into_inner());
-                    col.insert(docs, vecs)?;
-                    total_inserted += batch_len;
+            let target_key = match shards.get(&shard_id) {
+                Some(s) if s.collection_name == collection_name => &shard_id,
+                _ => {
+                    let idx = (hash_key(&shard_id) as usize) % matching_ids.len();
+                    matching_ids[idx]
                 }
-            } else {
-                for s in shards.values() {
-                    if s.collection_name == collection_name {
-                        let mut col = s.collection.lock().unwrap_or_else(|p| p.into_inner());
-                        col.insert(docs, vecs)?;
-                        total_inserted += batch_len;
-                        break;
-                    }
-                }
+            };
+            if let Some(shard) = shards.get(target_key) {
+                let mut col = shard.collection.lock().unwrap_or_else(|p| p.into_inner());
+                col.insert(docs, vecs)?;
+                total_inserted += batch_len;
             }
         }
 
@@ -339,59 +410,57 @@ impl ClusterCoordinator {
                 .collect()
         };
 
+        if local_snap.is_empty() && remote_snap.is_empty() {
+            return Err(SutraError::CollectionNotFound(collection_name.to_string()));
+        }
+
+        let mut fallback_keys: Vec<String> = local_snap
+            .keys()
+            .chain(remote_snap.keys())
+            .cloned()
+            .collect();
+        fallback_keys.sort();
+
         let mut total_inserted = 0usize;
+        let mut remote_set = tokio::task::JoinSet::new();
+
         for (shard_id, (docs, vecs)) in shard_batches {
-            if let Some(col_arc) = local_snap.get(&shard_id) {
+            let target_id = if local_snap.contains_key(&shard_id) || remote_snap.contains_key(&shard_id) {
+                shard_id
+            } else {
+                let idx = (hash_key(&shard_id) as usize) % fallback_keys.len();
+                fallback_keys[idx].clone()
+            };
+
+            if let Some(col_arc) = local_snap.get(&target_id) {
                 let batch_len = docs.len();
                 let mut col = col_arc.lock().unwrap_or_else(|p| p.into_inner());
                 col.insert(docs, vecs)?;
                 total_inserted += batch_len;
-            } else if let Some(remote) = remote_snap.get(&shard_id) {
+            } else if let Some(remote) = remote_snap.get(&target_id) {
                 let mut client = self.get_remote_client(&remote.endpoint).await?;
                 let proto_docs: Vec<proto::Document> = docs
                     .into_iter()
                     .zip(vecs)
                     .map(|(d, v)| native_doc_to_proto(d, v))
                     .collect();
-                let req = Self::build_request(
+                let req = self.build_request(
                     proto::InsertRequest {
                         collection_name: collection_name.to_string(),
                         documents: proto_docs,
                     },
                     remote,
                 )?;
-                let resp = client
-                    .insert(req)
-                    .await
-                    .map_err(|s| SutraError::Io(std::io::Error::other(format!("Remote insert RPC error: {}", s))))?
-                    .into_inner();
-                total_inserted += resp.inserted_count as usize;
-            } else if let Some(fallback_col) = local_snap.values().next() {
-                let batch_len = docs.len();
-                let mut col = fallback_col.lock().unwrap_or_else(|p| p.into_inner());
-                col.insert(docs, vecs)?;
-                total_inserted += batch_len;
-            } else if let Some(fallback_remote) = remote_snap.values().next() {
-                let mut client = self.get_remote_client(&fallback_remote.endpoint).await?;
-                let proto_docs: Vec<proto::Document> = docs
-                    .into_iter()
-                    .zip(vecs)
-                    .map(|(d, v)| native_doc_to_proto(d, v))
-                    .collect();
-                let req = Self::build_request(
-                    proto::InsertRequest {
-                        collection_name: collection_name.to_string(),
-                        documents: proto_docs,
-                    },
-                    fallback_remote,
-                )?;
-                let resp = client
-                    .insert(req)
-                    .await
-                    .map_err(|s| SutraError::Io(std::io::Error::other(format!("Remote insert RPC error: {}", s))))?
-                    .into_inner();
-                total_inserted += resp.inserted_count as usize;
+                remote_set.spawn(async move { client.insert(req).await });
             }
+        }
+
+        while let Some(joined) = remote_set.join_next().await {
+            let resp = joined
+                .map_err(|e| SutraError::Io(std::io::Error::other(e.to_string())))?
+                .map_err(|s| SutraError::Io(std::io::Error::other(format!("Remote insert RPC error: {}", s))))?
+                .into_inner();
+            total_inserted += resp.inserted_count as usize;
         }
 
         Ok(total_inserted)
@@ -437,22 +506,25 @@ impl ClusterCoordinator {
         };
 
         let mut deleted = 0usize;
-        for col_arc in local_cols {
-            let mut col = col_arc.lock().unwrap_or_else(|p| p.into_inner());
-            deleted += col.delete(ids)?;
-        }
-        for remote in remote_list {
+        let mut remote_set = tokio::task::JoinSet::new();
+        for remote in &remote_list {
             let mut client = self.get_remote_client(&remote.endpoint).await?;
-            let req = Self::build_request(
+            let req = self.build_request(
                 proto::DeleteRequest {
                     collection_name: collection_name.to_string(),
                     ids: ids.to_vec(),
                 },
-                &remote,
+                remote,
             )?;
-            let resp = client
-                .delete(req)
-                .await
+            remote_set.spawn(async move { client.delete(req).await });
+        }
+        for col_arc in local_cols {
+            let mut col = col_arc.lock().unwrap_or_else(|p| p.into_inner());
+            deleted += col.delete(ids)?;
+        }
+        while let Some(joined) = remote_set.join_next().await {
+            let resp = joined
+                .map_err(|e| SutraError::Io(std::io::Error::other(e.to_string())))?
                 .map_err(|s| SutraError::Io(std::io::Error::other(format!("Remote delete RPC error: {}", s))))?
                 .into_inner();
             deleted += resp.deleted_count as usize;
@@ -475,6 +547,11 @@ impl ClusterCoordinator {
         top_k: usize,
         hybrid: bool,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        validate_query_inputs(vector, sparse_vector, colbert_tokens)?;
+
         let matching_shards: Vec<Arc<Mutex<NativeCollection>>> = {
             let shards = self.shards.read().unwrap_or_else(|p| p.into_inner());
             shards
@@ -484,7 +561,7 @@ impl ClusterCoordinator {
                 .collect()
         };
 
-        if matching_shards.is_empty() || top_k == 0 {
+        if matching_shards.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -566,6 +643,7 @@ impl ClusterCoordinator {
         if top_k == 0 {
             return Ok(Vec::new());
         }
+        validate_query_inputs(vector, sparse_vector, colbert_tokens)?;
         let local_shards: Vec<Arc<Mutex<NativeCollection>>> = {
             let shards = self.shards.read().unwrap_or_else(|p| p.into_inner());
             shards
@@ -615,7 +693,7 @@ impl ClusterCoordinator {
             let mut ts_set = tokio::task::JoinSet::new();
             for remote in &remote_list {
                 let mut client = self.get_remote_client(&remote.endpoint).await?;
-                let req = Self::build_request(
+                let req = self.build_request(
                     proto::TermStatsRequest {
                         collection_name: collection_name.to_string(),
                         query_text: q_text.clone(),
@@ -637,7 +715,7 @@ impl ClusterCoordinator {
             }
 
             let idf = BM25Index::compute_global_idf(total_docs, &total_dfs);
-            let avg_dl = (total_len as f32) / (total_docs.max(1) as f32);
+            let avg_dl = ((total_len as f32) / (total_docs.max(1) as f32)).max(1.0);
             Some((idf, avg_dl))
         } else {
             None
@@ -648,7 +726,10 @@ impl ClusterCoordinator {
 
         // Phase 2: Scatter queries concurrently across remote Tonic clients & local shards
         let mut remote_set = tokio::task::JoinSet::new();
-        let filter_json = filter.and_then(|v| serde_json::to_string(v).ok());
+        let filter_json = filter
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| SutraError::Serialization(format!("Invalid filter JSON: {}", e)))?;
         let proto_sparse = sparse_vector.map(|sv| proto::SparseVector {
             indices: sv.indices.clone(),
             values: sv.values.clone(),
@@ -659,6 +740,7 @@ impl ClusterCoordinator {
                 .map(|v| proto::Vector { values: v.clone() })
                 .collect(),
         });
+        let proto_top_k = u32::try_from(top_k).unwrap_or(u32::MAX);
 
         for remote in &remote_list {
             let mut client = self.get_remote_client(&remote.endpoint).await?;
@@ -669,7 +751,7 @@ impl ClusterCoordinator {
                 sparse_vector: proto_sparse.clone(),
                 namespace: namespace.map(|s| s.to_string()),
                 filter_json: filter_json.clone(),
-                top_k: top_k as u32,
+                top_k: proto_top_k,
                 hybrid,
                 dense_weight: 1.0,
                 bm25_weight: 1.0,
@@ -684,7 +766,7 @@ impl ClusterCoordinator {
                 avg_doc_length: avg_dl_opt,
                 return_raw_modalities: true,
             };
-            let req = Self::build_request(q_req, remote)?;
+            let req = self.build_request(q_req, remote)?;
             remote_set.spawn(async move { client.query(req).await });
         }
 
@@ -739,22 +821,26 @@ impl ClusterCoordinator {
             (has_vector as usize) + (has_text as usize) + (has_sparse as usize) + (has_colbert as usize);
 
         if !hybrid || num_modalities < 2 {
-            let mut merged: Vec<NativeSearchResult> = Vec::new();
-            let mut seen_ids: HashSet<String> = HashSet::new();
+            let mut all_hits: Vec<NativeSearchResult> = Vec::new();
             for out in outputs {
-                for item in out.direct_hits {
-                    if seen_ids.insert(item.id.clone()) {
-                        merged.push(item);
+                all_hits.extend(out.direct_hits);
+            }
+            // Sort highest-score-first before deduplication so network arrival order never alters results.
+            all_hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut merged: Vec<NativeSearchResult> = Vec::with_capacity(top_k);
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            for item in all_hits {
+                if seen_ids.insert(item.id.clone()) {
+                    merged.push(item);
+                    if merged.len() >= top_k {
+                        break;
                     }
                 }
             }
-            merged.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            merged.truncate(top_k);
             return Ok(merged);
         }
 
@@ -788,17 +874,20 @@ impl ClusterCoordinator {
                 .cloned()
                 .collect()
         };
-        for remote in remote_list {
+        let mut remote_set = tokio::task::JoinSet::new();
+        for remote in &remote_list {
             let mut client = self.get_remote_client(&remote.endpoint).await?;
-            let req = Self::build_request(
+            let req = self.build_request(
                 proto::CollectionStatsRequest {
                     collection_name: collection_name.to_string(),
                 },
-                &remote,
+                remote,
             )?;
-            let resp = client
-                .get_stats(req)
-                .await
+            remote_set.spawn(async move { client.get_stats(req).await });
+        }
+        while let Some(joined) = remote_set.join_next().await {
+            let resp = joined
+                .map_err(|e| SutraError::Io(std::io::Error::other(e.to_string())))?
                 .map_err(|s| SutraError::Io(std::io::Error::other(format!("Remote GetStats RPC error: {}", s))))?
                 .into_inner();
             total += resp.count as usize;

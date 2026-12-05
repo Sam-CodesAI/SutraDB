@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher;
@@ -14,6 +14,7 @@ use crate::error::SutraError;
 use crate::filter::SecondaryMetadataIndex;
 use crate::index::hnsw::{HNSWConfig, HNSWIndex, HnswQuantization};
 use crate::index::ivf::{IVFConfig, IVFIndex};
+use crate::storage::{atomic_write_with, sync_parent_dir};
 
 pub const IDX_MAGIC: &[u8; 8] = b"SUTRAIDX";
 pub const IDX_VERSION_V1: u32 = 1;
@@ -33,12 +34,6 @@ const SECTION_DOC_DIRECTORY: u8 = 8;
 pub fn index_sidecar_path<P: AsRef<Path>>(primary_path: P) -> PathBuf {
     let mut os = primary_path.as_ref().as_os_str().to_os_string();
     os.push(".idx");
-    PathBuf::from(os)
-}
-
-fn temp_sidecar_path(idx_path: &Path) -> PathBuf {
-    let mut os = idx_path.as_os_str().to_os_string();
-    os.push(".tmp");
     PathBuf::from(os)
 }
 
@@ -215,15 +210,22 @@ impl<'a> ByteReader<'a> {
     }
 }
 
+fn push_u32_count(out: &mut Vec<u8>, val: usize, label: &str) -> Result<(), SutraError> {
+    let v = u32::try_from(val)
+        .map_err(|_| SutraError::InvalidHeader(format!("{} overflows u32", label)))?;
+    out.extend_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
 fn push_u32_slice(out: &mut Vec<u8>, slice: &[u32]) {
-    out.reserve(slice.len() * 4);
+    out.reserve(slice.len().saturating_mul(4));
     for &v in slice {
         out.extend_from_slice(&v.to_le_bytes());
     }
 }
 
 fn push_f32_slice(out: &mut Vec<u8>, slice: &[f32]) {
-    out.reserve(slice.len() * 4);
+    out.reserve(slice.len().saturating_mul(4));
     for &v in slice {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -231,10 +233,10 @@ fn push_f32_slice(out: &mut Vec<u8>, slice: &[f32]) {
 
 fn encode_hnsw(hnsw: &HNSWIndex) -> Result<Vec<u8>, SutraError> {
     let mut out = Vec::with_capacity(1024);
-    out.extend_from_slice(&(hnsw.config.m as u32).to_le_bytes());
-    out.extend_from_slice(&(hnsw.config.m0 as u32).to_le_bytes());
-    out.extend_from_slice(&(hnsw.config.ef_construction as u32).to_le_bytes());
-    out.extend_from_slice(&(hnsw.config.ef_search as u32).to_le_bytes());
+    push_u32_count(&mut out, hnsw.config.m, "HNSW m")?;
+    push_u32_count(&mut out, hnsw.config.m0, "HNSW m0")?;
+    push_u32_count(&mut out, hnsw.config.ef_construction, "HNSW ef_construction")?;
+    push_u32_count(&mut out, hnsw.config.ef_search, "HNSW ef_search")?;
     out.extend_from_slice(&hnsw.config.ml.to_le_bytes());
     out.extend_from_slice(&hnsw.config.seed.to_le_bytes());
 
@@ -248,9 +250,9 @@ fn encode_hnsw(hnsw: &HNSWIndex) -> Result<Vec<u8>, SutraError> {
             out.extend_from_slice(&0u32.to_le_bytes());
         }
     }
-    out.extend_from_slice(&(hnsw.max_level as u32).to_le_bytes());
+    push_u32_count(&mut out, hnsw.max_level, "HNSW max_level")?;
 
-    out.extend_from_slice(&(hnsw.node_levels.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, hnsw.node_levels.len(), "HNSW node_levels")?;
     for lvl_opt in &hnsw.node_levels {
         let encoded: i32 = match lvl_opt {
             Some(l) => i32::try_from(*l)
@@ -260,11 +262,11 @@ fn encode_hnsw(hnsw: &HNSWIndex) -> Result<Vec<u8>, SutraError> {
         out.extend_from_slice(&encoded.to_le_bytes());
     }
 
-    out.extend_from_slice(&(hnsw.layers.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, hnsw.layers.len(), "HNSW layers")?;
     for layer in &hnsw.layers {
-        out.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+        push_u32_count(&mut out, layer.len(), "HNSW layer nodes")?;
         for nbrs in layer {
-            out.extend_from_slice(&(nbrs.len() as u32).to_le_bytes());
+            push_u32_count(&mut out, nbrs.len(), "HNSW neighbor degree")?;
             push_u32_slice(&mut out, nbrs);
         }
     }
@@ -273,7 +275,7 @@ fn encode_hnsw(hnsw: &HNSWIndex) -> Result<Vec<u8>, SutraError> {
     hnsw.tombstones
         .serialize_into(&mut bitmap_bytes)
         .map_err(|e| SutraError::Serialization(e.to_string()))?;
-    out.extend_from_slice(&(bitmap_bytes.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, bitmap_bytes.len(), "HNSW tombstone bitmap")?;
     out.extend_from_slice(&bitmap_bytes);
     out.push(hnsw.quantization.to_u8());
     Ok(out)
@@ -286,6 +288,11 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
     let ef_construction = r.read_usize_checked()?;
     let ef_search = r.read_usize_checked()?;
     let ml = r.read_f64()?;
+    if !ml.is_finite() || ml < 0.0 {
+        return Err(SutraError::InvalidHeader(
+            "Invalid non-finite or negative HNSW ml parameter".into(),
+        ));
+    }
     let seed = r.read_u64()?;
     let config = HNSWConfig {
         m,
@@ -342,7 +349,11 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
     };
 
     if let Some(ep) = entry_point {
-        if (ep as usize) >= node_levels.len() || layers.is_empty() || max_level >= layers.len() {
+        if (ep as usize) >= node_levels.len()
+            || layers.is_empty()
+            || max_level >= layers.len()
+            || node_levels[ep as usize].is_none()
+        {
             return Err(SutraError::InvalidHeader(
                 "HNSW entry_point or max_level out of bounds".into(),
             ));
@@ -376,33 +387,37 @@ fn decode_hnsw(payload: &[u8]) -> Result<HNSWIndex, SutraError> {
     ))
 }
 
-fn encode_ivf(ivf: &IVFIndex) -> Vec<u8> {
+fn encode_ivf(ivf: &IVFIndex) -> Result<Vec<u8>, SutraError> {
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(&(ivf.config.n_lists as u32).to_le_bytes());
-    out.extend_from_slice(&(ivf.config.nprobe as u32).to_le_bytes());
-    out.extend_from_slice(&(ivf.config.kmeans_iters as u32).to_le_bytes());
+    push_u32_count(&mut out, ivf.config.n_lists, "IVF n_lists")?;
+    push_u32_count(&mut out, ivf.config.nprobe, "IVF nprobe")?;
+    push_u32_count(&mut out, ivf.config.kmeans_iters, "IVF kmeans_iters")?;
     out.extend_from_slice(&ivf.config.seed.to_le_bytes());
     out.push(ivf.metric.to_u8());
     out.push(u8::from(ivf.is_trained));
-    out.extend_from_slice(&(ivf.n_vectors as u32).to_le_bytes());
+    push_u32_count(&mut out, ivf.n_vectors, "IVF n_vectors")?;
 
-    let num_centroids = ivf.centroids.len() as u32;
-    let centroid_dim = ivf.centroids.first().map_or(0, Vec::len) as u32;
-    out.extend_from_slice(&num_centroids.to_le_bytes());
-    out.extend_from_slice(&centroid_dim.to_le_bytes());
+    let centroid_dim = ivf.centroids.first().map_or(0, Vec::len);
+    push_u32_count(&mut out, ivf.centroids.len(), "IVF num_centroids")?;
+    push_u32_count(&mut out, centroid_dim, "IVF centroid_dim")?;
     for c in &ivf.centroids {
+        if c.len() != centroid_dim {
+            return Err(SutraError::InvalidHeader(
+                "IVF centroid dimension mismatch".into(),
+            ));
+        }
         push_f32_slice(&mut out, c);
     }
 
     let mut list_entries: Vec<(&usize, &Vec<u32>)> = ivf.inverted_lists.iter().collect();
     list_entries.sort_by_key(|(&k, _)| k);
-    out.extend_from_slice(&(list_entries.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, list_entries.len(), "IVF inverted_lists")?;
     for (&list_id, docs) in list_entries {
-        out.extend_from_slice(&(list_id as u32).to_le_bytes());
-        out.extend_from_slice(&(docs.len() as u32).to_le_bytes());
+        push_u32_count(&mut out, list_id, "IVF list_id")?;
+        push_u32_count(&mut out, docs.len(), "IVF list doc count")?;
         push_u32_slice(&mut out, docs);
     }
-    out
+    Ok(out)
 }
 
 fn decode_ivf(payload: &[u8]) -> Result<IVFIndex, SutraError> {
@@ -419,6 +434,11 @@ fn decode_ivf(payload: &[u8]) -> Result<IVFIndex, SutraError> {
 
     let num_centroids = r.read_usize_checked()?;
     let centroid_dim = r.read_usize_checked()?;
+    if num_centroids > 0 && centroid_dim == 0 {
+        return Err(SutraError::InvalidHeader(
+            "IVF centroid_dim cannot be zero when num_centroids > 0".into(),
+        ));
+    }
     let min_cent_bytes = num_centroids
         .checked_mul(centroid_dim)
         .and_then(|n| n.checked_mul(4))
@@ -457,10 +477,10 @@ fn decode_ivf(payload: &[u8]) -> Result<IVFIndex, SutraError> {
     })
 }
 
-fn encode_bq(arena: &BQArena, centroid: Option<&[f32]>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + arena.bits.len() * 8);
-    out.extend_from_slice(&(arena.dim as u32).to_le_bytes());
-    out.extend_from_slice(&(arena.words_per_vec as u32).to_le_bytes());
+fn encode_bq(arena: &BQArena, centroid: Option<&[f32]>) -> Result<Vec<u8>, SutraError> {
+    let mut out = Vec::with_capacity(24usize.saturating_add(arena.bits.len().saturating_mul(8)));
+    push_u32_count(&mut out, arena.dim, "BQ dim")?;
+    push_u32_count(&mut out, arena.words_per_vec, "BQ words_per_vec")?;
     out.extend_from_slice(&(arena.bits.len() as u64).to_le_bytes());
     for &w in &arena.bits {
         out.extend_from_slice(&w.to_le_bytes());
@@ -468,22 +488,36 @@ fn encode_bq(arena: &BQArena, centroid: Option<&[f32]>) -> Vec<u8> {
     match centroid {
         Some(c) => {
             out.push(1);
-            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            push_u32_count(&mut out, c.len(), "BQ centroid len")?;
             push_f32_slice(&mut out, c);
         }
         None => {
             out.push(0);
         }
     }
-    out
+    Ok(out)
 }
 
 fn decode_bq(payload: &[u8]) -> Result<(BQArena, Option<Vec<f32>>), SutraError> {
     let mut r = ByteReader::new(payload);
     let dim = r.read_usize_checked()?;
     let words_per_vec = r.read_usize_checked()?;
+    let expected_wpv = dim.div_ceil(64);
+    if words_per_vec != expected_wpv {
+        return Err(SutraError::InvalidHeader(format!(
+            "BQ words_per_vec mismatch: expected {}, got {}",
+            expected_wpv, words_per_vec
+        )));
+    }
     let num_words = usize::try_from(r.read_u64()?)
         .map_err(|_| SutraError::InvalidHeader("BQ word count overflows usize".into()))?;
+    if (words_per_vec == 0 && num_words != 0)
+        || (words_per_vec > 0 && !num_words.is_multiple_of(words_per_vec))
+    {
+        return Err(SutraError::InvalidHeader(
+            "BQ word count is not a multiple of words_per_vec".into(),
+        ));
+    }
     let raw_words_bytes = num_words
         .checked_mul(8)
         .ok_or_else(|| SutraError::InvalidHeader("BQ byte length overflow".into()))?;
@@ -497,6 +531,12 @@ fn decode_bq(payload: &[u8]) -> Result<(BQArena, Option<Vec<f32>>), SutraError> 
     let has_centroid = r.read_u8()?;
     let centroid = if has_centroid != 0 {
         let len = r.read_usize_checked()?;
+        if len != dim {
+            return Err(SutraError::InvalidHeader(format!(
+                "BQ centroid dimension mismatch: expected {}, got {}",
+                dim, len
+            )));
+        }
         Some(r.read_f32_vec(len)?)
     } else {
         None
@@ -518,22 +558,26 @@ fn decode_bq(payload: &[u8]) -> Result<(BQArena, Option<Vec<f32>>), SutraError> 
     ))
 }
 
-fn encode_pq(arena: &PQArena, cb: &PQCodebook) -> Vec<u8> {
+fn encode_pq(arena: &PQArena, cb: &PQCodebook) -> Result<Vec<u8>, SutraError> {
     let codebook_floats: usize = cb.centroids.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(32 + codebook_floats * 4 + arena.codes.len());
-    out.extend_from_slice(&(cb.dimension as u32).to_le_bytes());
-    out.extend_from_slice(&(cb.m as u32).to_le_bytes());
-    out.extend_from_slice(&(cb.k as u32).to_le_bytes());
-    out.extend_from_slice(&(cb.sub_dim as u32).to_le_bytes());
-    out.extend_from_slice(&(cb.centroids.len() as u32).to_le_bytes());
+    let mut out = Vec::with_capacity(
+        32usize
+            .saturating_add(codebook_floats.saturating_mul(4))
+            .saturating_add(arena.codes.len()),
+    );
+    push_u32_count(&mut out, cb.dimension, "PQ dimension")?;
+    push_u32_count(&mut out, cb.m, "PQ m")?;
+    push_u32_count(&mut out, cb.k, "PQ k")?;
+    push_u32_count(&mut out, cb.sub_dim, "PQ sub_dim")?;
+    push_u32_count(&mut out, cb.centroids.len(), "PQ num_subs")?;
     for sub in &cb.centroids {
-        out.extend_from_slice(&(sub.len() as u32).to_le_bytes());
+        push_u32_count(&mut out, sub.len(), "PQ subvector len")?;
         push_f32_slice(&mut out, sub);
     }
-    out.extend_from_slice(&(arena.m as u32).to_le_bytes());
+    push_u32_count(&mut out, arena.m, "PQ arena m")?;
     out.extend_from_slice(&(arena.codes.len() as u64).to_le_bytes());
     out.extend_from_slice(&arena.codes);
-    out
+    Ok(out)
 }
 
 fn decode_pq(payload: &[u8]) -> Result<(PQArena, PQCodebook), SutraError> {
@@ -559,7 +603,14 @@ fn decode_pq(payload: &[u8]) -> Result<(PQArena, PQCodebook), SutraError> {
         ));
     }
 
-    if m == 0 || k == 0 || k > 256 || sub_dim == 0 || num_subs != m || arena_m != m || dimension != m.saturating_mul(sub_dim) {
+    if m == 0
+        || k == 0
+        || k > 256
+        || sub_dim == 0
+        || num_subs != m
+        || arena_m != m
+        || m.checked_mul(sub_dim) != Some(dimension)
+    {
         return Err(SutraError::InvalidHeader(
             "Invalid PQ codebook geometry".into(),
         ));
@@ -592,25 +643,29 @@ fn decode_pq(payload: &[u8]) -> Result<(PQArena, PQCodebook), SutraError> {
     ))
 }
 
-fn encode_colbert_centroids(token_dim: usize, cc: &ColbertCentroids) -> Vec<u8> {
+fn encode_colbert_centroids(token_dim: usize, cc: &ColbertCentroids) -> Result<Vec<u8>, SutraError> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&(token_dim as u32).to_le_bytes());
-    let num_centroids = cc.centroids.len() as u32;
-    let centroid_dim = cc.centroids.first().map_or(0, Vec::len) as u32;
-    out.extend_from_slice(&num_centroids.to_le_bytes());
-    out.extend_from_slice(&centroid_dim.to_le_bytes());
+    push_u32_count(&mut out, token_dim, "ColBERT token_dim")?;
+    let centroid_dim = cc.centroids.first().map_or(0, Vec::len);
+    push_u32_count(&mut out, cc.centroids.len(), "ColBERT num_centroids")?;
+    push_u32_count(&mut out, centroid_dim, "ColBERT centroid_dim")?;
     for c in &cc.centroids {
+        if c.len() != centroid_dim {
+            return Err(SutraError::InvalidHeader(
+                "ColBERT centroid dimension mismatch".into(),
+            ));
+        }
         push_f32_slice(&mut out, c);
     }
     let mut postings_entries: Vec<(&usize, &Vec<u32>)> = cc.postings.iter().collect();
     postings_entries.sort_by_key(|(&k, _)| k);
-    out.extend_from_slice(&(postings_entries.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, postings_entries.len(), "ColBERT postings")?;
     for (&c_idx, docs) in postings_entries {
-        out.extend_from_slice(&(c_idx as u32).to_le_bytes());
-        out.extend_from_slice(&(docs.len() as u32).to_le_bytes());
+        push_u32_count(&mut out, c_idx, "ColBERT centroid idx")?;
+        push_u32_count(&mut out, docs.len(), "ColBERT posting doc count")?;
         push_u32_slice(&mut out, docs);
     }
-    out
+    Ok(out)
 }
 
 fn decode_colbert_centroids(payload: &[u8]) -> Result<(usize, ColbertCentroids), SutraError> {
@@ -618,6 +673,17 @@ fn decode_colbert_centroids(payload: &[u8]) -> Result<(usize, ColbertCentroids),
     let token_dim = r.read_usize_checked()?;
     let num_centroids = r.read_usize_checked()?;
     let centroid_dim = r.read_usize_checked()?;
+    if num_centroids > 0 && centroid_dim == 0 {
+        return Err(SutraError::InvalidHeader(
+            "ColBERT centroid_dim cannot be zero when num_centroids > 0".into(),
+        ));
+    }
+    if num_centroids > 0 && token_dim > 0 && centroid_dim != token_dim {
+        return Err(SutraError::InvalidHeader(format!(
+            "ColBERT centroid_dim ({}) != token_dim ({})",
+            centroid_dim, token_dim
+        )));
+    }
     let min_cent_bytes = num_centroids
         .checked_mul(centroid_dim)
         .and_then(|n| n.checked_mul(4))
@@ -689,10 +755,10 @@ fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraE
     push_roaring(&mut out, idx.all_docs())?;
 
     let cat = idx.categorical_map();
-    out.extend_from_slice(&(cat.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, cat.len(), "Metadata categorical fields")?;
     for (field, val_map) in cat {
         push_string(&mut out, field)?;
-        out.extend_from_slice(&(val_map.len() as u32).to_le_bytes());
+        push_u32_count(&mut out, val_map.len(), "Metadata categorical values")?;
         for (val, bm) in val_map {
             push_string(&mut out, val)?;
             push_roaring(&mut out, bm)?;
@@ -700,10 +766,10 @@ fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraE
     }
 
     let num = idx.numerical_map();
-    out.extend_from_slice(&(num.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, num.len(), "Metadata numerical fields")?;
     for (field, btree) in num {
         push_string(&mut out, field)?;
-        out.extend_from_slice(&(btree.len() as u32).to_le_bytes());
+        push_u32_count(&mut out, btree.len(), "Metadata numerical keys")?;
         for (&sort_key, bm) in btree {
             out.extend_from_slice(&sort_key.to_le_bytes());
             push_roaring(&mut out, bm)?;
@@ -711,7 +777,7 @@ fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraE
     }
 
     let exists = idx.field_exists_map();
-    out.extend_from_slice(&(exists.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, exists.len(), "Metadata exists fields")?;
     for (field, bm) in exists {
         push_string(&mut out, field)?;
         push_roaring(&mut out, bm)?;
@@ -824,7 +890,7 @@ fn encode_bm25(bm25: &BM25Index) -> Result<Vec<u8>, SutraError> {
         let p_len = u32::try_from(postings.len())
             .map_err(|_| SutraError::InvalidHeader("BM25 postings length overflows u32".into()))?;
         out.extend_from_slice(&p_len.to_le_bytes());
-        out.reserve(postings.len() * 12);
+        out.reserve(postings.len().saturating_mul(12));
         for &(doc_idx, tf, gen) in postings {
             out.extend_from_slice(&doc_idx.to_le_bytes());
             out.extend_from_slice(&tf.to_le_bytes());
@@ -839,7 +905,7 @@ fn encode_bm25(bm25: &BM25Index) -> Result<Vec<u8>, SutraError> {
             extra_dfs.push((term, df));
         }
     }
-    out.extend_from_slice(&(extra_dfs.len() as u32).to_le_bytes());
+    push_u32_count(&mut out, extra_dfs.len(), "BM25 extra_df")?;
     for (term, df) in extra_dfs {
         push_string(&mut out, term)?;
         out.extend_from_slice(&df.to_le_bytes());
@@ -852,6 +918,11 @@ fn decode_bm25(payload: &[u8]) -> Result<BM25Index, SutraError> {
     let mut r = ByteReader::new(payload);
     let k1 = r.read_f32()?;
     let b = r.read_f32()?;
+    if !k1.is_finite() || !b.is_finite() {
+        return Err(SutraError::InvalidHeader(
+            "Invalid non-finite BM25 parameters".into(),
+        ));
+    }
 
     let lowercase = r.read_u8()? != 0;
     let stemmer = r.read_u8()? != 0;
@@ -874,6 +945,12 @@ fn decode_bm25(payload: &[u8]) -> Result<BM25Index, SutraError> {
         .map_err(|_| SutraError::InvalidHeader("BM25 stale_postings overflows usize".into()))?;
 
     let slots = r.read_usize_checked()?;
+    if (doc_count as usize) > slots {
+        return Err(SutraError::InvalidHeader(format!(
+            "BM25 doc_count ({}) exceeds slot count ({})",
+            doc_count, slots
+        )));
+    }
     let doc_lengths = r.read_u32_vec(slots)?;
     let doc_generations = r.read_u32_vec(slots)?;
     let packed_bytes = r.read_exact(slots.div_ceil(8))?;
@@ -910,7 +987,7 @@ fn decode_bm25(payload: &[u8]) -> Result<BM25Index, SutraError> {
         inverted_index.insert(term, postings);
     }
 
-    let extra_df_count = r.read_usize_checked()?;
+    let extra_df_count = r.read_bounded_count(8, "BM25 extra_df")?;
     for _ in 0..extra_df_count {
         let term = r.read_string()?;
         let df = r.read_u32()?;
@@ -948,7 +1025,7 @@ fn encode_doc_directory(dir: &PersistedDocDirectory<'_>) -> Result<Vec<u8>, Sutr
     let count = u32::try_from(dir.ids.len())
         .map_err(|_| SutraError::InvalidHeader("Doc directory count overflows u32".into()))?;
 
-    let mut out = Vec::with_capacity(dir.ids.len() * 28 + 64);
+    let mut out = Vec::with_capacity(dir.ids.len().saturating_mul(28).saturating_add(64));
     out.extend_from_slice(&count.to_le_bytes());
 
     for &(off, len) in dir.payload_offsets {
@@ -1052,8 +1129,10 @@ impl IndexStorage {
     ) -> Result<u64, SutraError> {
         let idx_path = index_sidecar_path(&primary_path);
         if indexes.is_empty() {
-            if idx_path.exists() {
-                std::fs::remove_file(&idx_path)?;
+            match std::fs::remove_file(&idx_path) {
+                Ok(()) => sync_parent_dir(&idx_path)?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(SutraError::Io(e)),
             }
             return Ok(0);
         }
@@ -1063,16 +1142,19 @@ impl IndexStorage {
             sections.push((SECTION_HNSW, encode_hnsw(hnsw)?));
         }
         if let Some(ivf) = indexes.ivf {
-            sections.push((SECTION_IVF, encode_ivf(ivf)));
+            sections.push((SECTION_IVF, encode_ivf(ivf)?));
         }
         if let Some((arena, centroid)) = indexes.bq {
-            sections.push((SECTION_BQ, encode_bq(arena, centroid)));
+            sections.push((SECTION_BQ, encode_bq(arena, centroid)?));
         }
         if let Some((arena, cb)) = indexes.pq {
-            sections.push((SECTION_PQ, encode_pq(arena, cb)));
+            sections.push((SECTION_PQ, encode_pq(arena, cb)?));
         }
         if let Some((token_dim, cc)) = indexes.colbert_centroids {
-            sections.push((SECTION_COLBERT_CENTROIDS, encode_colbert_centroids(token_dim, cc)));
+            sections.push((
+                SECTION_COLBERT_CENTROIDS,
+                encode_colbert_centroids(token_dim, cc)?,
+            ));
         }
         if let Some(meta_idx) = indexes.metadata_index {
             sections.push((SECTION_METADATA_INDEX, encode_metadata_index(meta_idx)?));
@@ -1098,22 +1180,13 @@ impl IndexStorage {
         let h_crc = h_hasher.finalize();
         header[60..64].copy_from_slice(&h_crc.to_le_bytes());
 
-        if let Some(parent) = idx_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temp_path = temp_sidecar_path(&idx_path);
-        {
-            let file = File::create(&temp_path)?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        atomic_write_with(&idx_path, 256 * 1024, |writer| {
             writer.write_all(&header)?;
             for (tag, payload) in &sections {
-                write_section(&mut writer, *tag, payload)?;
+                write_section(writer, *tag, payload)?;
             }
-            writer.flush()?;
-            writer.get_ref().sync_data()?;
-        }
-
-        std::fs::rename(&temp_path, &idx_path)?;
+            Ok(())
+        })?;
         Ok(std::fs::metadata(&idx_path)?.len())
     }
 
@@ -1127,11 +1200,18 @@ impl IndexStorage {
         expected_parent_crc32: u32,
     ) -> Result<Option<RestoredIndexes>, SutraError> {
         let idx_path = index_sidecar_path(&primary_path);
-        if !idx_path.exists() {
-            return Ok(None);
+        let file = match File::open(&idx_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(SutraError::Io(e)),
+        };
+        if file.metadata()?.len() < IDX_HEADER_SIZE as u64 {
+            return Err(SutraError::InvalidHeader(
+                "Index sidecar smaller than 64-byte header".into(),
+            ));
         }
-
-        let file = File::open(&idx_path)?;
+        // SAFETY: `.sutra.idx` sidecars are published atomically via temp-file + rename and never
+        // truncated or mutated in place while mapped; `file` is verified >= 64 bytes above.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         if mmap.len() < IDX_HEADER_SIZE {
             return Err(SutraError::InvalidHeader(
@@ -1191,6 +1271,7 @@ impl IndexStorage {
         };
 
         let mut offset = IDX_HEADER_SIZE;
+        let mut seen_tags = [false; 256];
         for _ in 0..section_count {
             let hdr_end = offset
                 .checked_add(16)
@@ -1201,6 +1282,13 @@ impl IndexStorage {
                 ));
             }
             let tag = mmap[offset];
+            if seen_tags[tag as usize] {
+                return Err(SutraError::InvalidHeader(format!(
+                    "Duplicate index sidecar section tag: {}",
+                    tag
+                )));
+            }
+            seen_tags[tag as usize] = true;
             let payload_len = usize::try_from(u64::from_le_bytes(
                 mmap[offset + 4..offset + 12].try_into().unwrap(),
             ))
@@ -1296,5 +1384,104 @@ mod tests {
         let mut dir_bad = Vec::new();
         dir_bad.extend_from_slice(&u32::MAX.to_le_bytes()); // doc_count
         assert!(decode_doc_directory(&dir_bad).is_err());
+    }
+
+    #[test]
+    fn corrupt_zero_dim_centroids_fail_without_oom() {
+        // IVF: num_centroids = u32::MAX, centroid_dim = 0 previously bypassed byte check and OOM'd
+        let mut ivf_zero_dim = Vec::new();
+        for _ in 0..3 {
+            ivf_zero_dim.extend_from_slice(&4u32.to_le_bytes());
+        }
+        ivf_zero_dim.extend_from_slice(&1u64.to_le_bytes());
+        ivf_zero_dim.push(0u8);
+        ivf_zero_dim.push(1u8);
+        ivf_zero_dim.extend_from_slice(&0u32.to_le_bytes());
+        ivf_zero_dim.extend_from_slice(&u32::MAX.to_le_bytes());
+        ivf_zero_dim.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_ivf(&ivf_zero_dim).is_err());
+
+        // ColBERT: num_centroids = u32::MAX, centroid_dim = 0
+        let mut cb_zero_dim = Vec::new();
+        cb_zero_dim.extend_from_slice(&64u32.to_le_bytes());
+        cb_zero_dim.extend_from_slice(&u32::MAX.to_le_bytes());
+        cb_zero_dim.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_colbert_centroids(&cb_zero_dim).is_err());
+    }
+
+    #[test]
+    fn corrupt_bq_hnsw_bm25_and_duplicate_sections_rejected() {
+        use tempfile::tempdir;
+
+        // BQ: wrong words_per_vec and mismatched centroid length
+        let mut bad_bq = Vec::new();
+        bad_bq.extend_from_slice(&64u32.to_le_bytes()); // dim = 64 => words_per_vec should be 1
+        bad_bq.extend_from_slice(&2u32.to_le_bytes()); // bad words_per_vec
+        bad_bq.extend_from_slice(&0u64.to_le_bytes());
+        bad_bq.push(0u8);
+        assert!(decode_bq(&bad_bq).is_err());
+
+        let mut bad_bq_cent = Vec::new();
+        bad_bq_cent.extend_from_slice(&64u32.to_le_bytes());
+        bad_bq_cent.extend_from_slice(&1u32.to_le_bytes());
+        bad_bq_cent.extend_from_slice(&1u64.to_le_bytes());
+        bad_bq_cent.extend_from_slice(&0u64.to_le_bytes());
+        bad_bq_cent.push(1u8);
+        bad_bq_cent.extend_from_slice(&32u32.to_le_bytes()); // centroid dim 32 != 64
+        for _ in 0..32 {
+            bad_bq_cent.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        assert!(decode_bq(&bad_bq_cent).is_err());
+
+        // HNSW: NaN ml and deleted entry_point
+        let mut nan_hnsw = Vec::new();
+        for _ in 0..4 {
+            nan_hnsw.extend_from_slice(&16u32.to_le_bytes());
+        }
+        nan_hnsw.extend_from_slice(&f64::NAN.to_le_bytes());
+        nan_hnsw.extend_from_slice(&1u64.to_le_bytes());
+        nan_hnsw.push(0u8);
+        nan_hnsw.extend_from_slice(&0u32.to_le_bytes());
+        nan_hnsw.extend_from_slice(&0u32.to_le_bytes());
+        nan_hnsw.extend_from_slice(&0u32.to_le_bytes());
+        nan_hnsw.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_hnsw(&nan_hnsw).is_err());
+
+        // Duplicate section tag in .idx file rejected
+        let dir = tempdir().unwrap();
+        let parent = dir.path().join("dup.sutra");
+        let idx_path = index_sidecar_path(&parent);
+        let bq_payload = encode_bq(&BQArena::new(8), None).unwrap();
+        let mut hdr = [0u8; IDX_HEADER_SIZE];
+        hdr[0..8].copy_from_slice(IDX_MAGIC);
+        hdr[8..12].copy_from_slice(&IDX_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&8u32.to_le_bytes());
+        hdr[20..24].copy_from_slice(&123u32.to_le_bytes());
+        hdr[24..28].copy_from_slice(&2u32.to_le_bytes());
+        let mut hh = Hasher::new();
+        hh.update(&hdr[0..60]);
+        hdr[60..64].copy_from_slice(&hh.finalize().to_le_bytes());
+
+        let mut file_bytes = hdr.to_vec();
+        write_section(&mut file_bytes, SECTION_BQ, &bq_payload).unwrap();
+        write_section(&mut file_bytes, SECTION_BQ, &bq_payload).unwrap();
+        std::fs::write(&idx_path, file_bytes).unwrap();
+        assert!(IndexStorage::read_for_parent(&parent, 0, 8, 123).is_err());
+
+        // Empty PersistedIndexes removes stale sidecar
+        let empty = PersistedIndexes {
+            hnsw: None,
+            ivf: None,
+            bq: None,
+            pq: None,
+            colbert_centroids: None,
+            metadata_index: None,
+            bm25: None,
+            doc_directory: None,
+            dirty_index: false,
+        };
+        assert_eq!(IndexStorage::write_for_parent(&parent, 0, 8, 123, &empty).unwrap(), 0);
+        assert!(!idx_path.exists());
     }
 }

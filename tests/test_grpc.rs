@@ -2221,3 +2221,292 @@ async fn test_security_hardening_http_headers_rbac_dos_and_grpc_bounds() {
     let _ = gh.await;
     let _ = bh.await;
 }
+
+#[tokio::test]
+async fn test_audit_auth_utf8_empty_prefix_and_grpc_validation_hardening() {
+    use _sutradb::grpc::auth::AuthConfig;
+
+    // 1. UTF-8 multi-byte Authorization header must NOT panic on byte index 7
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("authorization".to_string(), "aaaaaaé".to_string());
+    assert_eq!(AuthConfig::extract_token_from_http_headers(&hdrs), None);
+    hdrs.insert("authorization".to_string(), "€€€€".to_string());
+    assert_eq!(AuthConfig::extract_token_from_http_headers(&hdrs), None);
+
+    // 2. Empty prefix in RBAC config must fail closed (never wildcard)
+    let rbac_empty_pref = r#"{"limited":{"role":"read","prefixes":[""]}}"#;
+    let auth = AuthConfig::from_parts(Some("admin-secret"), Some(rbac_empty_pref)).unwrap();
+    let (grpc_addr, bridge_addr, tx, gh, bh) = spawn_test_server_with_auth(None, auth).await;
+    let mut client = SutraServiceClient::connect(format!("http://{}", grpc_addr))
+        .await
+        .unwrap();
+
+    client
+        .create_collection(grpc_req_with_bearer(
+            CreateCollectionRequest {
+                collection_name: "secret_col".into(),
+                dimension: 3,
+                metric: "cosine".into(),
+                data_dir: None,
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap();
+
+    // Limited key with empty prefix must NOT access secret_col
+    let pref_err = client
+        .get_stats(grpc_req_with_bearer(
+            CollectionStatsRequest {
+                collection_name: "secret_col".into(),
+            },
+            Some("limited"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(pref_err.code(), Code::PermissionDenied);
+
+    // HTTP bridge UTF-8 Authorization header returns 401 cleanly (no task panic / EOF)
+    let (utf8_code, _, _) = http_json_with_headers(
+        bridge_addr,
+        "GET",
+        "/collections",
+        None,
+        &[("Authorization", "aaaaaaé")],
+    )
+    .await;
+    assert_eq!(utf8_code, 401);
+
+    // 3. Unauthenticated BatchQuery with invalid collection_name must return Unauthenticated (auth before validation)
+    let bq_unauth = client
+        .batch_query(BatchQueryRequest {
+            collection_name: "../evil".into(),
+            queries: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bq_unauth.code(), Code::Unauthenticated);
+
+    // 4. Insert returns batch inserted_count, not cumulative total_count
+    let ins1 = client
+        .insert(grpc_req_with_bearer(
+            InsertRequest {
+                collection_name: "secret_col".into(),
+                documents: vec![
+                    Document {
+                        id: "d1".into(),
+                        vector: vec![1.0, 0.0, 0.0],
+                        text: Some("rust vector engine".into()),
+                        sparse_vector: None,
+                        metadata_json: None,
+                        namespace: None,
+                        colbert_tokens: None,
+                    },
+                    Document {
+                        id: "d2".into(),
+                        vector: vec![0.0, 1.0, 0.0],
+                        text: Some("tonic grpc cluster".into()),
+                        sparse_vector: None,
+                        metadata_json: None,
+                        namespace: None,
+                        colbert_tokens: None,
+                    },
+                ],
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ins1.inserted_count, 2);
+
+    let ins2 = client
+        .insert(grpc_req_with_bearer(
+            InsertRequest {
+                collection_name: "secret_col".into(),
+                documents: vec![Document {
+                    id: "d3".into(),
+                    vector: vec![0.0, 0.0, 1.0],
+                    text: Some("raft consensus".into()),
+                    sparse_vector: None,
+                    metadata_json: None,
+                    namespace: None,
+                    colbert_tokens: None,
+                }],
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ins2.inserted_count, 1);
+
+    // 5. gRPC Query rejects NaN/Inf/negative idf_overrides, avg_doc_length, negative weights, and NaN in return_raw_modalities
+    let mut bad_idf = std::collections::HashMap::new();
+    bad_idf.insert("rust".to_string(), f32::NAN);
+    let err_idf_nan = client
+        .query(grpc_req_with_bearer(
+            QueryRequest {
+                collection_name: "secret_col".into(),
+                text: Some("rust".into()),
+                idf_overrides: bad_idf,
+                top_k: 2,
+                ..Default::default()
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_idf_nan.code(), Code::InvalidArgument);
+
+    let mut neg_idf = std::collections::HashMap::new();
+    neg_idf.insert("rust".to_string(), -0.5);
+    let err_idf_neg = client
+        .query(grpc_req_with_bearer(
+            QueryRequest {
+                collection_name: "secret_col".into(),
+                text: Some("rust".into()),
+                idf_overrides: neg_idf,
+                top_k: 2,
+                ..Default::default()
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_idf_neg.code(), Code::InvalidArgument);
+
+    for bad_avg in [f32::NAN, f32::INFINITY, -1.0] {
+        let err_avg = client
+            .query(grpc_req_with_bearer(
+                QueryRequest {
+                    collection_name: "secret_col".into(),
+                    text: Some("rust".into()),
+                    avg_doc_length: Some(bad_avg),
+                    top_k: 2,
+                    ..Default::default()
+                },
+                Some("admin-secret"),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_avg.code(), Code::InvalidArgument);
+    }
+
+    let err_raw_nan = client
+        .query(grpc_req_with_bearer(
+            QueryRequest {
+                collection_name: "secret_col".into(),
+                vector: vec![1.0, f32::NAN, 0.0],
+                return_raw_modalities: true,
+                top_k: 2,
+                ..Default::default()
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_raw_nan.code(), Code::InvalidArgument);
+
+    let err_neg_w = client
+        .query(grpc_req_with_bearer(
+            QueryRequest {
+                collection_name: "secret_col".into(),
+                vector: vec![1.0, 0.0, 0.0],
+                dense_weight: -1.0,
+                top_k: 2,
+                ..Default::default()
+            },
+            Some("admin-secret"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_neg_w.code(), Code::InvalidArgument);
+
+    let _ = tx.send(true);
+    let _ = gh.await;
+    let _ = bh.await;
+}
+
+#[tokio::test]
+async fn test_audit_http_bridge_smuggling_bounds_and_shutdown() {
+    let tmp = tempdir().unwrap();
+    let (grpc_addr, bridge_addr, tx, gh, bh) =
+        spawn_test_server_with_dir(Some(tmp.path().to_path_buf())).await;
+
+    // 1. Conflicting Transfer-Encoding + Content-Length -> 400
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        let raw = "POST /collections HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n";
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "Expected 400 for CL+TE, got: {}", resp);
+    }
+
+    // 2. Duplicate conflicting Content-Length -> 400
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        let raw = "POST /collections HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}";
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "Expected 400 for duplicate CL, got: {}", resp);
+    }
+
+    // 3. Space before colon in header name -> 400
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        let raw = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 0\r\nConnection: close\r\n\r\n";
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "Expected 400 for obs-space header, got: {}", resp);
+    }
+
+    // 4. Signed Content-Length (+2) -> 400
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        let raw = "POST /collections HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\nConnection: close\r\n\r\n{}";
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "Expected 400 for +CL, got: {}", resp);
+    }
+
+    // 5. Dimension overflow u32 (> u32::MAX) rejected with 400
+    let (ovf_code, _) = http_json(
+        bridge_addr,
+        "POST",
+        "/collections",
+        Some(serde_json::json!({"name": "ovf_col", "dimension": 4294967297u64})),
+    )
+    .await;
+    assert_eq!(ovf_code, 400);
+
+    // 6. Excessive HNSW ef_construction rejected with 400
+    let _ = http_json(
+        bridge_addr,
+        "POST",
+        "/collections",
+        Some(serde_json::json!({"name": "hnsw_col", "dimension": 4})),
+    )
+    .await;
+    let (hnsw_bad, _) = http_json(
+        bridge_addr,
+        "POST",
+        "/collections/hnsw_col/hnsw",
+        Some(serde_json::json!({"m": 16, "ef_construction": 999999999u64})),
+    )
+    .await;
+    assert_eq!(hnsw_bad, 400);
+
+    // 7. Dropping shutdown sender terminates bridge cleanly without busy-loop
+    let _ = grpc_addr;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(2), bh)
+        .await
+        .expect("bridge did not exit when shutdown sender dropped")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), gh).await;
+}

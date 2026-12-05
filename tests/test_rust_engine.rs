@@ -4479,3 +4479,649 @@ fn test_query_with_options_auto_ann_and_explicit_false() {
     assert_eq!(auto_hits[0].id, "a_42");
     assert_eq!(exact_hits[0].id, "a_42");
 }
+
+// ============================================================================
+// Core Engine Audit Regression Tests (TDD RED -> GREEN)
+// ============================================================================
+
+#[test]
+fn test_audit_insert_chunking_validation_atomic_across_memtable_boundary() {
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("chunk_atomic.sutra");
+    let mut col = NativeCollection::new(
+        "chunk_atomic".into(),
+        4,
+        Metric::Cosine,
+        Some(col_path.clone()),
+        true,
+    )
+    .unwrap();
+    col.set_memtable_max_docs(3);
+
+    // 5 docs (> memtable_max_docs = 3): doc 4 (chunk 1) has NaN -> entire batch MUST fail atomically
+    let docs_nan: Vec<NativeDocument> = (0..5)
+        .map(|i| NativeDocument {
+            id: format!("d_{i}"),
+            namespace: None,
+            text: format!("doc {i}"),
+            metadata: json!({"i": i}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        })
+        .collect();
+    let mut vecs_nan = vec![vec![1.0, 0.0, 0.0, 0.0]; 5];
+    vecs_nan[4][2] = f32::NAN;
+
+    assert!(col.insert(docs_nan, vecs_nan).is_err());
+    assert_eq!(col.count(), 0, "Chunk 0 must NOT commit when Chunk 1 fails validation");
+    assert_eq!(col.sealed_segment_count(), 0);
+
+    // Same for bad ColBERT dimension in chunk 1
+    let mut docs_cb: Vec<NativeDocument> = (0..5)
+        .map(|i| NativeDocument {
+            id: format!("cb_{i}"),
+            namespace: None,
+            text: format!("cb {i}"),
+            metadata: json!({}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        })
+        .collect();
+    docs_cb[4].colbert_tokens = Some(vec![vec![1.0, 2.0]]);
+    let vecs_cb = vec![vec![1.0, 0.0, 0.0, 0.0]; 5];
+    assert!(col.insert(docs_cb, vecs_cb).is_err());
+    assert_eq!(col.count(), 0);
+    assert_eq!(col.sealed_segment_count(), 0);
+
+    // Reopening from disk must also see 0 records (nothing written to WAL)
+    drop(col);
+    let mut reopened =
+        NativeCollection::new("chunk_atomic".into(), 4, Metric::Cosine, Some(col_path), true)
+            .unwrap();
+    let _ = reopened.load::<PathBuf>(None);
+    assert_eq!(reopened.count(), 0);
+}
+
+#[test]
+fn test_audit_flush_memtable_all_tombstoned_and_wal_disabled_lsn_invariant() {
+    use _sutradb::storage::{lsm_dir_for_storage, manifest_path_for, CollectionManifest};
+
+    let tmp = tempdir().unwrap();
+    let path_wal = tmp.path().join("tomb_flush.sutra");
+    {
+        let mut col = NativeCollection::new(
+            "tomb_flush".into(),
+            4,
+            Metric::Cosine,
+            Some(path_wal.clone()),
+            true,
+        )
+        .unwrap();
+        let docs: Vec<NativeDocument> = (0..4)
+            .map(|i| NativeDocument {
+                id: format!("a_{i}"),
+                namespace: None,
+                text: format!("alpha {i}"),
+                metadata: json!({}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        col.insert(docs, vec![vec![1.0, 0.0, 0.0, 0.0]; 4]).unwrap();
+        col.flush_memtable_to_segment().unwrap();
+
+        let docs2: Vec<NativeDocument> = (0..3)
+            .map(|i| NativeDocument {
+                id: format!("b_{i}"),
+                namespace: None,
+                text: format!("beta {i}"),
+                metadata: json!({}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        col.insert(docs2, vec![vec![0.0, 1.0, 0.0, 0.0]; 3]).unwrap();
+        col.delete(&["b_0".into(), "b_1".into(), "b_2".into()]).unwrap();
+
+        // All memtable docs are tombstoned; flush must reclaim dead memtable slots & advance flushed_lsn
+        assert!(col.flush_memtable_to_segment().unwrap().is_none());
+        assert_eq!(col.documents.len(), 0, "All-tombstoned memtable slots should be cleared");
+        assert_eq!(col.count(), 4);
+
+        let lsm_dir = lsm_dir_for_storage(&path_wal);
+        let manifest = CollectionManifest::load(manifest_path_for(&lsm_dir)).unwrap().unwrap();
+        assert_eq!(manifest.flushed_lsn, col.current_lsn);
+    }
+
+    // WAL disabled: repeated flushes must keep min_lsn <= max_lsn (both 0)
+    let path_nowal = tmp.path().join("nowal_flush.sutra");
+    let mut col_nw = NativeCollection::new(
+        "nowal_flush".into(),
+        4,
+        Metric::Cosine,
+        Some(path_nowal),
+        false,
+    )
+    .unwrap();
+    for batch in 0..2 {
+        let doc = NativeDocument {
+            id: format!("nw_{batch}"),
+            namespace: None,
+            text: "nw".into(),
+            metadata: json!({}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        };
+        col_nw.insert(vec![doc], vec![vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        let meta = col_nw.flush_memtable_to_segment().unwrap().unwrap();
+        assert!(
+            meta.min_lsn <= meta.max_lsn,
+            "min_lsn ({}) must never exceed max_lsn ({})",
+            meta.min_lsn,
+            meta.max_lsn
+        );
+    }
+}
+
+#[test]
+fn test_audit_update_metadata_sealed_crash_recovery_preserves_doc() {
+    let tmp = tempdir().unwrap();
+    let col_path = tmp.path().join("upd_sealed_crash.sutra");
+
+    {
+        let mut col = NativeCollection::new(
+            "upd_sealed_crash".into(),
+            4,
+            Metric::Cosine,
+            Some(col_path.clone()),
+            true,
+        )
+        .unwrap();
+        col.insert(
+            vec![NativeDocument {
+                id: "s1".into(),
+                namespace: Some("ns1".into()),
+                text: "persistent sealed payload".into(),
+                metadata: json!({"v": 1}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![vec![0.0, 1.0, 0.0, 0.0]],
+        )
+        .unwrap();
+        col.flush_memtable_to_segment().unwrap();
+
+        // Mutate metadata of sealed doc; promotes to memtable + tombstones sealed slot + logs WAL "update"
+        assert!(col.update_metadata("s1", json!({"v": 2})).unwrap());
+        // Simulate crash before next flush/save!
+    }
+
+    let mut recovered = NativeCollection::new(
+        "upd_sealed_crash".into(),
+        4,
+        Metric::Cosine,
+        Some(col_path),
+        true,
+    )
+    .unwrap();
+    assert_eq!(recovered.load::<PathBuf>(None).unwrap(), 1);
+    let doc = recovered
+        .get_document_by_id("s1")
+        .expect("Sealed doc updated via update_metadata must NOT vanish after crash");
+    assert_eq!(doc.metadata["v"], 2);
+    assert_eq!(doc.text, "persistent sealed payload");
+    assert_eq!(doc.namespace.as_deref(), Some("ns1"));
+    assert!(recovered.get_vector_by_id("s1").is_some());
+}
+
+#[test]
+fn test_audit_migrate_legacy_snapshot_preserves_wal_and_memtable_deltas() {
+    let tmp = tempdir().unwrap();
+    let legacy_path = tmp.path().join("leg_delta.sutra");
+
+    // Step 1: Write legacy v5.6 snapshot with 4 docs
+    {
+        let mut leg = NativeCollection::new(
+            "leg_delta".into(),
+            4,
+            Metric::Cosine,
+            Some(legacy_path.clone()),
+            false,
+        )
+        .unwrap();
+        let docs: Vec<NativeDocument> = (0..4)
+            .map(|i| NativeDocument {
+                id: format!("leg_{i}"),
+                namespace: None,
+                text: format!("legacy {i}"),
+                metadata: json!({"gen": 1}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        leg.insert(docs, vec![vec![1.0, 0.0, 0.0, 0.0]; 4]).unwrap();
+        leg.save::<PathBuf>(None).unwrap();
+    }
+
+    // Step 2: Load with WAL enabled, apply delete + update + insert WITHOUT saving, then migrate!
+    {
+        let mut col = NativeCollection::new(
+            "leg_delta".into(),
+            4,
+            Metric::Cosine,
+            Some(legacy_path.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(col.load::<PathBuf>(None).unwrap(), 4);
+        col.delete(&["leg_0".into()]).unwrap();
+        col.update_metadata("leg_1", json!({"gen": 2})).unwrap();
+        col.insert(
+            vec![NativeDocument {
+                id: "new_wal".into(),
+                namespace: None,
+                text: "new unflushed doc".into(),
+                metadata: json!({"gen": 3}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![vec![0.0, 1.0, 0.0, 0.0]],
+        )
+        .unwrap();
+
+        col.migrate_legacy_snapshot_to_segment().unwrap();
+
+        assert_eq!(col.count(), 4);
+        assert!(col.get_document_by_id("leg_0").is_none());
+        assert_eq!(col.get_document_by_id("leg_1").unwrap().metadata["gen"], 2);
+        assert!(col.get_document_by_id("new_wal").is_some());
+    }
+
+    // Step 3: Crash before flushing memtable -> cold restart MUST still preserve all deltas!
+    let mut reopened =
+        NativeCollection::new("leg_delta".into(), 4, Metric::Cosine, Some(legacy_path), true)
+            .unwrap();
+    assert_eq!(reopened.load::<PathBuf>(None).unwrap(), 4);
+    assert!(reopened.get_document_by_id("leg_0").is_none());
+    assert_eq!(reopened.get_document_by_id("leg_1").unwrap().metadata["gen"], 2);
+    assert!(reopened.get_document_by_id("new_wal").is_some());
+}
+
+#[test]
+fn test_audit_load_cleans_orphan_dirs_and_restores_pq_codebook() {
+    use _sutradb::storage::{lsm_dir_for_storage, segments_dir_for};
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("lsm_pq_orphan.sutra");
+    let dim = 8;
+
+    {
+        let mut col =
+            NativeCollection::new("lsm_pq_orphan".into(), dim, Metric::Cosine, Some(path.clone()), true)
+                .unwrap();
+        let docs: Vec<NativeDocument> = (0..16)
+            .map(|i| NativeDocument {
+                id: format!("p_{i}"),
+                namespace: None,
+                text: format!("pq doc {i}"),
+                metadata: json!({}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            })
+            .collect();
+        let vecs: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                let mut v = vec![0.1f32; dim];
+                v[i % dim] = 1.0;
+                normalize_copy(&v)
+            })
+            .collect();
+        col.insert(docs, vecs).unwrap();
+        col.train_pq(Some(2), Some(16)).unwrap();
+        col.flush_memtable_to_segment().unwrap();
+    }
+
+    // Plant orphan .tmp and unreferenced seg_000099 dirs simulating crash mid-flush/compaction
+    let segs_dir = segments_dir_for(&lsm_dir_for_storage(&path));
+    let orphan_tmp = segs_dir.join(".tmp_seg_000099");
+    let orphan_seg = segs_dir.join("seg_000099");
+    std::fs::create_dir_all(&orphan_tmp).unwrap();
+    std::fs::create_dir_all(&orphan_seg).unwrap();
+    std::fs::write(orphan_tmp.join("junk"), b"x").unwrap();
+    std::fs::write(orphan_seg.join("junk"), b"y").unwrap();
+
+    let mut loaded =
+        NativeCollection::new("lsm_pq_orphan".into(), dim, Metric::Cosine, Some(path), true)
+            .unwrap();
+    assert_eq!(loaded.load::<PathBuf>(None).unwrap(), 16);
+    assert!(!orphan_tmp.exists(), "Orphan .tmp_* dir must be cleaned on load()");
+    assert!(!orphan_seg.exists(), "Unreferenced seg_* dir must be cleaned on load()");
+    assert!(loaded.use_pq);
+    assert!(
+        loaded.pq_codebook.is_some(),
+        "LSM load() must restore pq_codebook when sealed segments use PQ"
+    );
+
+    // Insert into memtable and query across sealed + memtable with PQ active
+    let mut mv = vec![0.0f32; dim];
+    mv[0] = 1.0;
+    loaded
+        .insert(
+            vec![NativeDocument {
+                id: "mem_pq".into(),
+                namespace: None,
+                text: "mem pq".into(),
+                metadata: json!({}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![mv.clone()],
+        )
+        .unwrap();
+    let hits = loaded
+        .query(Some(&mv), None, None, None, None, None, 5, false, None, 60, 1.0, 0.0, 0.0, 0.0, false)
+        .unwrap();
+    assert!(hits.iter().any(|r| r.id == "mem_pq"));
+}
+
+#[test]
+fn test_audit_load_quantized_hnsw_with_unflushed_wal_no_panic() {
+    use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
+
+    for quant in [HnswQuantization::Sq8, HnswQuantization::Bq] {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join(format!("qhnsw_wal_{}.sutra", quant.as_str()));
+        let dim = 32;
+        let n = 40;
+        let (vecs, _) = gen_clustered_unit_dataset(n, dim, 4, 77);
+        let docs = build_docs_for_vectors(n, "base");
+
+        {
+            let mut col = NativeCollection::new(
+                "qhnsw_wal".into(),
+                dim,
+                Metric::Cosine,
+                Some(path.clone()),
+                true,
+            )
+            .unwrap();
+            col.insert(docs, vecs.clone()).unwrap();
+            col.build_hnsw_with_quantization(Some(HNSWConfig::default()), quant)
+                .unwrap();
+            col.save::<PathBuf>(None).unwrap();
+        }
+
+        // Write 3 more docs ONLY to WAL (no save!)
+        {
+            let mut col2 = NativeCollection::new(
+                "qhnsw_wal".into(),
+                dim,
+                Metric::Cosine,
+                Some(path.clone()),
+                true,
+            )
+            .unwrap();
+            col2.load::<PathBuf>(None).unwrap();
+            let mut qv = vec![0.0f32; dim];
+            qv[0] = 1.0;
+            col2.insert(
+                vec![NativeDocument {
+                    id: "wal_tail_0".into(),
+                    namespace: None,
+                    text: "wal tail".into(),
+                    metadata: json!({}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                }],
+                vec![qv],
+            )
+            .unwrap();
+        }
+
+        // Cold load with quantized HNSW + WAL tail must NOT panic on OOB VectorArena/SQ8Arena
+        let mut recovered = NativeCollection::new(
+            "qhnsw_wal".into(),
+            dim,
+            Metric::Cosine,
+            Some(path),
+            true,
+        )
+        .unwrap();
+        assert_eq!(recovered.load::<PathBuf>(None).unwrap(), n + 1);
+        let mut q = vec![0.0f32; dim];
+        q[0] = 1.0;
+        let hits = recovered
+            .query(Some(&q), None, None, None, None, None, 5, false, None, 60, 1.0, 0.0, 0.0, 0.0, true)
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(recovered.get_vector_by_id("wal_tail_0").is_some());
+    }
+}
+
+#[test]
+fn test_audit_hnsw_acorn_large_k_and_quantized_dim_check() {
+    use _sutradb::index::hnsw::{BqHnswSource, HNSWConfig, HNSWIndex, HnswVectorSource, Sq8HnswSource};
+    use _sutradb::distance::{BQArena, SQ8Arena};
+    use roaring::RoaringBitmap;
+
+    let mut hnsw = HNSWIndex::new(HNSWConfig {
+        m: 8,
+        m0: 16,
+        ef_construction: 32,
+        ef_search: 16,
+        ..Default::default()
+    });
+    let vecs: Vec<Vec<f32>> = (0..50)
+        .map(|i| {
+            let angle = (i as f32) * 0.1;
+            vec![angle.cos(), angle.sin(), 0.0, 0.0]
+        })
+        .collect();
+    for (i, v) in vecs.iter().enumerate() {
+        hnsw.insert(i as u32, v, &vecs, Metric::Cosine, true).unwrap();
+    }
+    // 5/50 = 10% selectivity (< 0.25) with k = 1500 (> 1024) previously panicked in f32::clamp(1500.0, 1024.0)!
+    let mut bm = RoaringBitmap::new();
+    for i in 0..5u32 {
+        bm.insert(i);
+    }
+    let res = hnsw
+        .search_with_bitmap(&vecs[0], &vecs, 1500, 16, Metric::Cosine, true, Some(&bm))
+        .unwrap();
+    assert_eq!(res.len(), 5);
+
+    // Dimension mismatch checks on Sq8HnswSource & BqHnswSource prepare_query
+    let sq8 = SQ8Arena::new(4);
+    let sq8_src = Sq8HnswSource { arena: &sq8, metric: Metric::Cosine };
+    assert!(sq8_src.prepare_query(&[1.0, 2.0]).is_err());
+
+    let bq = BQArena::new(4);
+    let bq_src = BqHnswSource { arena: &bq, centroid: None, metric: Metric::Cosine };
+    assert!(bq_src.prepare_query(&[1.0, 2.0]).is_err());
+}
+
+#[test]
+fn test_audit_wand_no_infinite_loop_and_nan_safety() {
+    use _sutradb::sparse::{SparseIndex, SparseVector};
+
+    // Reproduce exact WAND infinite-loop case:
+    // top_k = 1; doc 0 sets threshold = 0.8 via dim 10 (weight=0.8, max=0.8).
+    // Next cursors: dim 10 finishes; dim 11 has doc 1 (ub=0.4, rem=1), dim 12 has doc 5 (ub=0.4, rem=50),
+    // dim 13 has doc 5 (ub=0.4, rem=2). At p_idx=2, cursors[1] (dim 12) already has current_doc=5 == pivot_doc
+    // and longer remaining list than cursors[0], causing jump_idx=1 seek_to(5) to be a no-op forever!
+    let mut idx = SparseIndex::new();
+    idx.add_document(0, &SparseVector::new(vec![10], vec![0.8]));
+    idx.add_document(1, &SparseVector::new(vec![11], vec![0.4]));
+    for d in 5..60u32 {
+        let w = if d == 5 { 0.4 } else { 0.1 };
+        idx.add_document(d, &SparseVector::new(vec![12], vec![w]));
+    }
+    idx.add_document(5, &SparseVector::new(vec![13], vec![0.4]));
+    idx.add_document(6, &SparseVector::new(vec![13], vec![0.1]));
+
+    let query = SparseVector::new(vec![10, 11, 12, 13], vec![1.0, 1.0, 1.0, 1.0]);
+    let hits = idx.search(&query, 1, None);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, 0);
+    assert!((hits[0].1 - 0.8).abs() < 1e-5);
+
+    // NaN query weight must not break WAND
+    let nan_query = SparseVector::new(vec![10, 11], vec![f32::NAN, 1.0]);
+    let nan_hits = idx.search(&nan_query, 2, None);
+    assert_eq!(nan_hits.len(), 1);
+    assert_eq!(nan_hits[0].0, 1);
+}
+
+#[test]
+fn test_audit_non_hybrid_multimodal_lsm_linear_fusion_and_geo_antipodal() {
+    use _sutradb::collection::{merge_segment_query_outputs, NativeSearchResult};
+    use _sutradb::distance::pq::{PQCodebook, PQConfig};
+    use _sutradb::distance::simd::compute_vector_score;
+    use _sutradb::distance::sq8::quantize_sq8_into;
+    use _sutradb::filter::{haversine_distance, SecondaryMetadataIndex};
+    use _sutradb::sparse::SparseVector;
+    use _sutradb::storage::SegmentQueryOutput;
+
+    // 1. Antipodal coordinates must NOT return NaN in haversine_distance or match $geo_within
+    let d_anti = haversine_distance(0.0, 0.0, 0.0, 180.0);
+    assert!(d_anti.is_finite() && d_anti > 19_000_000.0);
+    let meta = json!({"loc": [0.0, 180.0]});
+    let filter_geo = json!({
+        "loc": {"$geo_within": {"center": [0.0, 0.0], "radius_meters": 1000.0}}
+    });
+    assert!(!FilterEngine::evaluate(Some(&meta), Some(&filter_geo)));
+
+    // 2. SecondaryMetadataIndex re-indexing same doc_id cleans old keys & $and preserves pruning
+    let mut sidx = SecondaryMetadataIndex::new();
+    sidx.index_document(0, &json!({"tenant": "old", "name": "alice"}));
+    sidx.index_document(0, &json!({"tenant": "new", "name": "alice"}));
+    assert!(sidx
+        .evaluate_filter(Some(&json!({"tenant": "old"})))
+        .unwrap()
+        .is_empty());
+    let (bm, exact) = sidx
+        .evaluate_filter_checked(Some(&json!({
+            "$and": [{"tenant": "new"}, {"name": {"$regex": "^al"}}]
+        })))
+        .unwrap();
+    assert!(!exact);
+    assert!(bm.contains(0));
+
+    // 3. Large-scale finite cosine & SQ8 scale overflow guards
+    let big = vec![1e20f32, 1e20f32, 0.0, 0.0];
+    let cos = compute_vector_score(&big, &big, Metric::Cosine, false).unwrap();
+    assert!((cos - 1.0).abs() < 1e-5, "Expected ~1.0, got {cos}");
+
+    let mut sq8_out = Vec::new();
+    let (_min, scale) = quantize_sq8_into(&[-1e38f32, 1e38f32], &mut sq8_out);
+    assert!(scale > 0.0 && scale.is_finite());
+    assert_ne!(sq8_out[0], sq8_out[1]);
+
+    // 4. PQ rejects NaN training vectors
+    assert!(PQCodebook::train_flat(&[1.0, f32::NAN, 2.0, 3.0], 2, 2, PQConfig { m: 1, k: 2, ..Default::default() }).is_err());
+
+    // 5. merge_segment_query_outputs single-item linear fusion matches fusion::linear_score_fusion
+    let single_out = SegmentQueryOutput {
+        direct_hits: Vec::new(),
+        dense_candidates: vec![(
+            NativeSearchResult {
+                id: "only".into(),
+                score: 0.9,
+                text: "".into(),
+                metadata: json!({}),
+                dense_score: Some(0.9),
+                bm25_score: None,
+                sparse_score: None,
+                colbert_score: None,
+                namespace: None,
+            },
+            0.9,
+        )],
+        bm25_candidates: Vec::new(),
+        sparse_candidates: Vec::new(),
+        colbert_candidates: Vec::new(),
+    };
+    let fused = merge_segment_query_outputs(vec![single_out], 1, Some(0.6), 60, 1.0, 1.0, 0.0, 0.0);
+    assert!((fused[0].score - 0.6).abs() < 1e-5);
+
+    // 6. Non-hybrid multimodal query on LSM collection must return dense hits (not empty)
+    let tmp = tempdir().unwrap();
+    let lsm_path = tmp.path().join("nonhybrid_lsm.sutra");
+    let mut col = NativeCollection::new(
+        "nonhybrid_lsm".into(),
+        4,
+        Metric::Cosine,
+        Some(lsm_path),
+        true,
+    )
+    .unwrap();
+    col.set_memtable_max_docs(2);
+    let sp = SparseVector::new(vec![1], vec![1.0]);
+    let docs: Vec<NativeDocument> = (0..3)
+        .map(|i| NativeDocument {
+            id: format!("nh_{i}"),
+            namespace: None,
+            text: format!("text {i}"),
+            metadata: json!({}),
+            sparse_vector: Some(sp.clone()),
+            colbert_tokens: None,
+        })
+        .collect();
+    col.insert(docs, vec![vec![1.0, 0.0, 0.0, 0.0]; 3]).unwrap();
+    let nh_hits = col
+        .query(
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            Some("text"),
+            Some(&sp),
+            None,
+            None,
+            None,
+            3,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            false,
+        )
+        .unwrap();
+    assert_eq!(nh_hits.len(), 3, "Non-hybrid multimodal query across LSM tiers must return hits");
+}
+
+#[test]
+fn test_audit_lsm_save_relocate_and_all_tombstoned_compaction() {
+    let tmp = tempdir().unwrap();
+    let path1 = tmp.path().join("loc1.sutra");
+    let path2 = tmp.path().join("loc2.sutra");
+
+    let mut col =
+        NativeCollection::new("reloc".into(), 4, Metric::Cosine, Some(path1), true).unwrap();
+    col.set_memtable_max_docs(4);
+    let docs: Vec<NativeDocument> = (0..6)
+        .map(|i| NativeDocument {
+            id: format!("r_{i}"),
+            namespace: None,
+            text: format!("reloc {i}"),
+            metadata: json!({}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        })
+        .collect();
+    col.insert(docs, vec![vec![1.0, 0.0, 0.0, 0.0]; 6]).unwrap();
+
+    // Save to a different path must copy sealed segments cleanly
+    col.save(Some(&path2)).unwrap();
+    let mut loaded2 =
+        NativeCollection::new("reloc".into(), 4, Metric::Cosine, Some(path2), true).unwrap();
+    assert_eq!(loaded2.load::<PathBuf>(None).unwrap(), 6);
+
+    // All-tombstoned compaction removes segment cleanly
+    loaded2
+        .delete(&["r_0".into(), "r_1".into(), "r_2".into(), "r_3".into(), "r_4".into(), "r_5".into()])
+        .unwrap();
+    loaded2.compact_segments(Some(0.5)).unwrap();
+    assert_eq!(loaded2.sealed_segment_count(), 0);
+    assert_eq!(loaded2.count(), 0);
+}

@@ -22,7 +22,9 @@ use crate::sparse::SparseVector;
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BATCH_QUERIES: usize = 1000;
+const MAX_HNSW_EF: u64 = 100_000;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKBENCH_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 const WORKBENCH_HTML_TEMPLATE: &str = include_str!("../ui_assets/workbench.html");
@@ -113,11 +115,13 @@ fn reason_phrase(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         _ => "Unknown",
     }
 }
@@ -144,8 +148,8 @@ pub async fn serve_http_bridge(
             break;
         }
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -157,7 +161,13 @@ pub async fn serve_http_bridge(
                         tokio::spawn(async move {
                             tokio::select! {
                                 _ = handle_connection(stream, svc) => {}
-                                _ = conn_shutdown.changed() => {}
+                                _ = async {
+                                    while !*conn_shutdown.borrow() {
+                                        if conn_shutdown.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => {}
                             }
                         });
                     }
@@ -218,10 +228,49 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+async fn read_with_deadline(
+    stream: &mut TcpStream,
+    tmp: &mut [u8],
+    deadline: Option<tokio::time::Instant>,
+) -> Result<usize, bool> {
+    let wait = match deadline {
+        Some(dl) => {
+            let now = tokio::time::Instant::now();
+            if now >= dl {
+                return Err(true);
+            }
+            IDLE_READ_TIMEOUT.min(dl.duration_since(now))
+        }
+        None => IDLE_READ_TIMEOUT,
+    };
+    match tokio::time::timeout(wait, stream.read(tmp)).await {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(_)) => Err(false),
+        Err(_) => Err(true),
+    }
+}
+
 async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
 ) -> Result<Option<HttpRequest>, HttpResponse> {
+    let mut deadline: Option<tokio::time::Instant> = if buf.is_empty() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + REQUEST_READ_TIMEOUT)
+    };
+
     let header_end = loop {
         if let Some(pos) = find_header_end(buf) {
             break pos;
@@ -234,9 +283,16 @@ async fn read_http_request(
         }
 
         let mut tmp = [0u8; 4096];
-        let n = match tokio::time::timeout(IDLE_READ_TIMEOUT, stream.read(&mut tmp)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => return Ok(None),
+        let n = match read_with_deadline(stream, &mut tmp, deadline).await {
+            Ok(n) => n,
+            Err(timed_out) => {
+                if buf.is_empty() || !timed_out {
+                    return Ok(None);
+                }
+                return Err(
+                    HttpResponse::error(408, "Request header read timeout").with_force_close()
+                );
+            }
         };
         if n == 0 {
             if buf.is_empty() {
@@ -244,9 +300,13 @@ async fn read_http_request(
             }
             return Err(HttpResponse::error(400, "Incomplete HTTP request").with_force_close());
         }
+        if deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + REQUEST_READ_TIMEOUT);
+        }
         buf.extend_from_slice(&tmp[..n]);
     };
 
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + REQUEST_READ_TIMEOUT);
     let head_bytes = buf[..header_end].to_vec();
     buf.drain(..header_end + 4);
 
@@ -279,20 +339,62 @@ async fn read_http_request(
         if line.is_empty() {
             continue;
         }
-        let Some((k, v)) = line.split_once(':') else {
+        let Some((raw_k, raw_v)) = line.split_once(':') else {
             return Err(HttpResponse::error(400, "Malformed HTTP header").with_force_close());
         };
-        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        if !is_valid_header_name(raw_k) {
+            return Err(HttpResponse::error(400, "Invalid HTTP header name").with_force_close());
+        }
+        let key = raw_k.to_ascii_lowercase();
+        let val = raw_v.trim().to_string();
+        if let Some(prev) = headers.get(&key) {
+            if matches!(
+                key.as_str(),
+                "content-length" | "transfer-encoding" | "authorization" | "x-api-key" | "host"
+            ) {
+                if key == "content-length" && prev == &val {
+                    continue;
+                }
+                return Err(HttpResponse::error(
+                    400,
+                    format!("Duplicate '{}' header is not allowed", key),
+                )
+                .with_force_close());
+            }
+        }
+        headers.insert(key, val);
     }
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .map(|te| te.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
+    let has_te = headers.contains_key("transfer-encoding");
+    let has_cl = headers.contains_key("content-length");
+    if has_te && has_cl {
+        return Err(HttpResponse::error(
+            400,
+            "Conflicting Transfer-Encoding and Content-Length headers",
+        )
+        .with_force_close());
+    }
+
+    let is_chunked = if let Some(te) = headers.get("transfer-encoding") {
+        if te.eq_ignore_ascii_case("chunked") {
+            true
+        } else {
+            return Err(
+                HttpResponse::error(501, "Unsupported Transfer-Encoding").with_force_close()
+            );
+        }
+    } else {
+        false
+    };
 
     let body = if is_chunked {
-        read_chunked_body(stream, buf).await?
+        read_chunked_body(stream, buf, deadline).await?
     } else if let Some(cl_str) = headers.get("content-length") {
+        if cl_str.is_empty() || !cl_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(
+                HttpResponse::error(400, "Invalid Content-Length header").with_force_close()
+            );
+        }
         let content_length = cl_str.parse::<usize>().map_err(|_| {
             HttpResponse::error(400, "Invalid Content-Length header").with_force_close()
         })?;
@@ -303,7 +405,7 @@ async fn read_http_request(
             )
             .with_force_close());
         }
-        read_exact_body(stream, buf, content_length).await?
+        read_exact_body(stream, buf, content_length, deadline).await?
     } else {
         Vec::new()
     };
@@ -321,12 +423,18 @@ async fn read_exact_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     content_length: usize,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, HttpResponse> {
     while buf.len() < content_length {
         let mut tmp = [0u8; 8192];
-        let n = match tokio::time::timeout(IDLE_READ_TIMEOUT, stream.read(&mut tmp)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => {
+        let n = match read_with_deadline(stream, &mut tmp, Some(deadline)).await {
+            Ok(n) => n,
+            Err(true) => {
+                return Err(
+                    HttpResponse::error(408, "Timeout reading request body").with_force_close()
+                );
+            }
+            Err(false) => {
                 return Err(
                     HttpResponse::error(400, "Connection closed while reading body")
                         .with_force_close(),
@@ -345,6 +453,7 @@ async fn read_exact_body(
 async fn read_line_from_buf(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
 ) -> Result<String, HttpResponse> {
     loop {
         if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
@@ -358,10 +467,10 @@ async fn read_line_from_buf(
             return Err(HttpResponse::error(400, "Chunk header too large").with_force_close());
         }
         let mut tmp = [0u8; 4096];
-        let n = match tokio::time::timeout(IDLE_READ_TIMEOUT, stream.read(&mut tmp)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => {
-                return Err(HttpResponse::error(400, "Timeout reading chunked body").with_force_close());
+        let n = match read_with_deadline(stream, &mut tmp, Some(deadline)).await {
+            Ok(n) => n,
+            Err(_) => {
+                return Err(HttpResponse::error(408, "Timeout reading chunked body").with_force_close());
             }
         };
         if n == 0 {
@@ -374,11 +483,16 @@ async fn read_line_from_buf(
 async fn read_chunked_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, HttpResponse> {
     let mut decoded = Vec::new();
     loop {
-        let size_line = read_line_from_buf(stream, buf).await?;
+        let size_line = read_line_from_buf(stream, buf, deadline).await?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpResponse::error(400, "Invalid chunk size in Transfer-Encoding: chunked")
+                .with_force_close());
+        }
         let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
             HttpResponse::error(400, "Invalid chunk size in Transfer-Encoding: chunked")
                 .with_force_close()
@@ -387,7 +501,7 @@ async fn read_chunked_body(
             // Drain trailing headers until empty line with strict cumulative cap
             let mut trailer_bytes: usize = 0;
             loop {
-                let trailer = read_line_from_buf(stream, buf).await?;
+                let trailer = read_line_from_buf(stream, buf, deadline).await?;
                 if trailer.is_empty() {
                     break;
                 }
@@ -409,10 +523,10 @@ async fn read_chunked_body(
             )
             .with_force_close());
         }
-        let chunk_bytes = read_exact_body(stream, buf, chunk_size).await?;
+        let chunk_bytes = read_exact_body(stream, buf, chunk_size, deadline).await?;
         decoded.extend_from_slice(&chunk_bytes);
         // Consume CRLF after chunk payload
-        let crlf = read_exact_body(stream, buf, 2).await?;
+        let crlf = read_exact_body(stream, buf, 2, deadline).await?;
         if crlf != b"\r\n" {
             return Err(HttpResponse::error(400, "Malformed chunk terminator").with_force_close());
         }
@@ -699,7 +813,11 @@ fn parse_colbert_tokens_json(val: &Value) -> Result<Option<Vec<Vec<f32>>>, Strin
         .ok_or_else(|| "colbert_tokens must be an array of token vectors".to_string())?;
     let mut tokens = Vec::with_capacity(arr.len());
     for tok_val in arr {
-        tokens.push(parse_f32_vec(tok_val, "colbert_tokens[]")?);
+        let vec = parse_f32_vec(tok_val, "colbert_tokens[]")?;
+        if vec.is_empty() {
+            return Err("colbert_tokens[] cannot contain empty token vectors".to_string());
+        }
+        tokens.push(vec);
     }
     Ok(Some(tokens))
 }
@@ -832,8 +950,8 @@ async fn execute_json_query(
             let c = v
                 .as_u64()
                 .ok_or_else(|| HttpResponse::error(400, "'rrf_constant' must be >= 1"))?;
-            if c == 0 {
-                return Err(HttpResponse::error(400, "'rrf_constant' must be >= 1"));
+            if c == 0 || c > 1_000_000 {
+                return Err(HttpResponse::error(400, "'rrf_constant' must be between 1 and 1000000"));
             }
             c as usize
         }
@@ -938,6 +1056,9 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
         Ok(qp) => qp,
         Err(()) => return HttpResponse::error(400, "Malformed query string encoding"),
     };
+    if query_params.iter().any(|(k, v)| k.contains('\0') || v.contains('\0')) {
+        return HttpResponse::error(400, "Malformed NUL byte in query parameters");
+    }
 
     let trimmed_path = raw_path.trim_end_matches('/');
     let segments: Vec<String> = if trimmed_path.is_empty() || trimmed_path == "/" {
@@ -946,7 +1067,8 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
         let mut decoded = Vec::new();
         for seg in trimmed_path.trim_start_matches('/').split('/') {
             match percent_decode(seg, false) {
-                Ok(s) => decoded.push(s),
+                Ok(s) if !s.contains('\0') => decoded.push(s),
+                Ok(_) => return HttpResponse::error(400, "Malformed NUL byte in URL path"),
                 Err(()) => return HttpResponse::error(400, "Malformed percent-encoding in URL path"),
             }
         }
@@ -1091,9 +1213,9 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             let Some(dim_u64) = obj.get("dimension").and_then(|v| v.as_u64()) else {
                 return HttpResponse::error(400, "Field 'dimension' (positive integer) is required");
             };
-            let dimension = match usize::try_from(dim_u64) {
-                Ok(d) if d > 0 => d,
-                _ => return HttpResponse::error(400, "Field 'dimension' must be > 0"),
+            let dimension = match u32::try_from(dim_u64).ok().and_then(|d| usize::try_from(d).ok()) {
+                Some(d) if d > 0 => d,
+                _ => return HttpResponse::error(400, "Field 'dimension' must be between 1 and u32::MAX"),
             };
             let metric = match obj.get("metric") {
                 Some(v) if !v.is_null() => match v.as_str() {
@@ -1689,15 +1811,25 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             };
             let ef_construction: usize = match obj.get("ef_construction") {
                 Some(v) if !v.is_null() => match v.as_u64() {
-                    Some(n) if n >= 8 => n as usize,
-                    _ => return HttpResponse::error(400, "'ef_construction' must be >= 8"),
+                    Some(n) if (8..=MAX_HNSW_EF).contains(&n) => n as usize,
+                    _ => {
+                        return HttpResponse::error(
+                            400,
+                            format!("'ef_construction' must be between 8 and {}", MAX_HNSW_EF),
+                        )
+                    }
                 },
                 _ => 64,
             };
             let ef_search: usize = match obj.get("ef_search") {
                 Some(v) if !v.is_null() => match v.as_u64() {
-                    Some(n) if n >= 4 => n as usize,
-                    _ => return HttpResponse::error(400, "'ef_search' must be >= 4"),
+                    Some(n) if (4..=MAX_HNSW_EF).contains(&n) => n as usize,
+                    _ => {
+                        return HttpResponse::error(
+                            400,
+                            format!("'ef_search' must be between 4 and {}", MAX_HNSW_EF),
+                        )
+                    }
                 },
                 _ => 32,
             };
@@ -1809,15 +1941,15 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 return HttpResponse::error(400, "PQ train payload must be a JSON object");
             };
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => match v.as_u64() {
-                    Some(n) => Some(n as usize),
-                    None => return HttpResponse::error(400, "'m' must be a non-negative integer"),
+                Some(v) if !v.is_null() => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n > 0 => Some(n),
+                    _ => return HttpResponse::error(400, "'m' must be a positive integer"),
                 },
                 _ => None,
             };
             let max_samples = match obj.get("max_samples") {
-                Some(v) if !v.is_null() => match v.as_u64() {
-                    Some(n) if n > 0 => Some(n as usize),
+                Some(v) if !v.is_null() => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n > 0 => Some(n),
                     _ => return HttpResponse::error(400, "'max_samples' must be > 0"),
                 },
                 _ => None,

@@ -9,24 +9,113 @@ class SutraClientError extends Error {
   }
 }
 
-function normalizeVector(vec) {
+const BLOCKED_METADATA_HOSTS = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "169.254.169.254",
+  "169.254.170.2",
+]);
+
+function validateBaseUrl(rawBaseUrl) {
+  if (typeof rawBaseUrl !== "string" || rawBaseUrl.trim().length === 0) {
+    throw new SutraClientError(`Invalid SutraDB baseUrl: ${rawBaseUrl}`);
+  }
+  const normalized = rawBaseUrl.trim().replace(/\/+$/, "");
+  if (/[\x00-\x1f\x7f\s]/.test(normalized)) {
+    throw new SutraClientError(`Invalid SutraDB baseUrl: contains whitespace or control characters`);
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(normalized);
+  } catch {
+    throw new SutraClientError(`Invalid SutraDB baseUrl: ${rawBaseUrl}`);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new SutraClientError(
+      `Unsupported baseUrl protocol '${parsedUrl.protocol}'; expected http: or https:`
+    );
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new SutraClientError("Invalid SutraDB baseUrl: embedded credentials are not allowed");
+  }
+  if (parsedUrl.search || parsedUrl.hash) {
+    throw new SutraClientError("Invalid SutraDB baseUrl: query or hash is not allowed");
+  }
+  const host = parsedUrl.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!host) {
+    throw new SutraClientError(`Invalid SutraDB baseUrl: missing hostname`);
+  }
+  if (
+    BLOCKED_METADATA_HOSTS.has(host) ||
+    host.startsWith("169.254.") ||
+    host.startsWith("fe80:") ||
+    host === "fd00:ec2::254" ||
+    host.startsWith("::ffff:a9fe:") ||
+    host.startsWith("::ffff:169.254.")
+  ) {
+    throw new SutraClientError(
+      `Blocked SutraDB baseUrl host '${host}': cloud metadata/link-local endpoint is not allowed`
+    );
+  }
+  return normalized;
+}
+
+function assertFiniteVector(arr, label) {
+  for (let i = 0; i < arr.length; i++) {
+    if (typeof arr[i] !== "number" || !Number.isFinite(arr[i])) {
+      throw new SutraClientError(`${label} contains non-finite value at index ${i}`);
+    }
+  }
+}
+
+function normalizeVector(vec, label = "vector") {
   if (vec == null) return undefined;
-  return Array.isArray(vec) ? vec : Array.from(vec);
+  const arr = Array.isArray(vec) ? vec : Array.from(vec);
+  assertFiniteVector(arr, label);
+  return arr;
+}
+
+function normalizeSparseVector(sparse) {
+  if (sparse == null) return undefined;
+  if (typeof sparse !== "object" || Array.isArray(sparse)) {
+    throw new SutraClientError("sparseVector must be an object map");
+  }
+  for (const [k, v] of Object.entries(sparse)) {
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new SutraClientError(`sparseVector['${k}'] must be a finite number`);
+    }
+  }
+  return sparse;
+}
+
+function normalizeColbertTokens(tokens) {
+  if (tokens == null) return undefined;
+  if (!Array.isArray(tokens)) {
+    throw new SutraClientError("colbertTokens must be an array of vectors");
+  }
+  return tokens.map((tok, idx) => normalizeVector(tok, `colbertTokens[${idx}]`));
 }
 
 function normalizeDocument(doc) {
+  if (!doc || typeof doc !== "object") {
+    throw new SutraClientError("Document entry must be an object");
+  }
   const out = {
-    vector: normalizeVector(doc.vector),
     text: doc.text ?? "",
     metadata: doc.metadata ?? {},
   };
+  if (doc.vector !== undefined) {
+    out.vector = normalizeVector(doc.vector, "vector");
+  }
   if (doc.id !== undefined) out.id = doc.id;
   if (doc.namespace !== undefined) out.namespace = doc.namespace;
-  if (doc.sparseVector !== undefined || doc.sparse_vector !== undefined) {
-    out.sparse_vector = doc.sparseVector ?? doc.sparse_vector;
+  const sp = doc.sparseVector ?? doc.sparse_vector;
+  if (sp !== undefined) {
+    out.sparse_vector = normalizeSparseVector(sp);
   }
-  if (doc.colbertTokens !== undefined || doc.colbert_tokens !== undefined) {
-    out.colbert_tokens = doc.colbertTokens ?? doc.colbert_tokens;
+  const cb = doc.colbertTokens ?? doc.colbert_tokens;
+  if (cb !== undefined) {
+    out.colbert_tokens = normalizeColbertTokens(cb);
   }
   return out;
 }
@@ -34,6 +123,15 @@ function normalizeDocument(doc) {
 function requirePathSegment(value, label) {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new SutraClientError(`${label} must be a non-empty string`);
+  }
+  if (
+    value === "." ||
+    value === ".." ||
+    value.includes("/") ||
+    value.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(value)
+  ) {
+    throw new SutraClientError(`Invalid ${label}: unsafe path characters`);
   }
   return encodeURIComponent(value);
 }
@@ -44,20 +142,14 @@ class SutraClient {
       typeof optionsOrUrl === "string"
         ? { baseUrl: optionsOrUrl }
         : optionsOrUrl || {};
-    const rawBaseUrl = (opts.baseUrl || "http://localhost:8765").replace(/\/+$/, "");
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(rawBaseUrl);
-    } catch {
-      throw new SutraClientError(`Invalid SutraDB baseUrl: ${rawBaseUrl}`);
-    }
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new SutraClientError(
-        `Unsupported baseUrl protocol '${parsedUrl.protocol}'; expected http: or https:`
-      );
-    }
-    this.baseUrl = rawBaseUrl;
+    this.baseUrl = validateBaseUrl(opts.baseUrl ?? "http://localhost:8765");
     this.apiKey = opts.apiKey;
+    if (
+      opts.timeoutMs !== undefined &&
+      (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)
+    ) {
+      throw new SutraClientError(`Invalid timeoutMs: ${opts.timeoutMs}`);
+    }
     this.timeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : 30000;
     this.defaultHeaders = Object.assign({}, opts.headers || {});
     this.fetchImpl = opts.fetch || globalThis.fetch;
@@ -89,24 +181,16 @@ class SutraClient {
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
+        redirect: "error",
       });
 
-      const contentType = response.headers.get("content-type") || "";
       const text = await response.text();
       let parsed = null;
       if (text) {
-        if (contentType.includes("application/json")) {
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            parsed = text;
-          }
-        } else {
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            parsed = text;
-          }
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = text;
         }
       }
 
@@ -124,6 +208,9 @@ class SutraClient {
       }
 
       return parsed;
+    } catch (err) {
+      if (err instanceof SutraClientError) throw err;
+      throw new SutraClientError(`Request failed: ${err && err.message ? err.message : String(err)}`);
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
@@ -139,11 +226,13 @@ class SutraClient {
   }
 
   async createCollection(name, dimension = 384, options = {}) {
+    const opts = options || {};
+    requirePathSegment(name, "collection");
     return this._request("POST", "/collections", {
       name,
       dimension,
-      metric: options.metric ?? "cosine",
-      enable_wal: Boolean(options.enableWal),
+      metric: opts.metric ?? "cosine",
+      enable_wal: Boolean(opts.enableWal),
     });
   }
 
@@ -159,6 +248,9 @@ class SutraClient {
   }
 
   async insert(collection, documents) {
+    if (!Array.isArray(documents)) {
+      throw new SutraClientError("documents must be an array");
+    }
     return this._request(
       "POST",
       `/collections/${requirePathSegment(collection, "collection")}/insert`,
@@ -167,6 +259,9 @@ class SutraClient {
   }
 
   async upsert(collection, documents) {
+    if (!Array.isArray(documents)) {
+      throw new SutraClientError("documents must be an array");
+    }
     return this._request(
       "POST",
       `/collections/${requirePathSegment(collection, "collection")}/upsert`,
@@ -176,13 +271,23 @@ class SutraClient {
 
   async get(collection, docId) {
     try {
-      return await this._request(
+      const doc = await this._request(
         "GET",
         `/collections/${requirePathSegment(collection, "collection")}/documents/${requirePathSegment(
           docId,
           "docId"
         )}`
       );
+      if (!doc) return null;
+      return {
+        id: doc.id,
+        text: doc.text ?? "",
+        namespace: doc.namespace ?? undefined,
+        metadata: doc.metadata ?? {},
+        vector: doc.vector ?? undefined,
+        sparseVector: doc.sparseVector ?? doc.sparse_vector ?? undefined,
+        colbertTokens: doc.colbertTokens ?? doc.colbert_tokens ?? undefined,
+      };
     } catch (err) {
       if (err instanceof SutraClientError && err.status === 404) {
         return null;
@@ -192,10 +297,11 @@ class SutraClient {
   }
 
   async listDocuments(collection, options = {}) {
+    const opts = options || {};
     const params = new URLSearchParams();
-    if (options.limit !== undefined) params.set("limit", String(options.limit));
-    if (options.offset !== undefined) {
-      params.set("offset", String(options.offset));
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.offset !== undefined) {
+      params.set("offset", String(opts.offset));
     }
     const qs = params.toString();
     const suffix = qs ? `?${qs}` : "";
@@ -226,39 +332,53 @@ class SutraClient {
   }
 
   async query(collection, options = {}) {
+    const opts = options || {};
+    for (const [k, v] of [
+      ["denseWeight", opts.denseWeight],
+      ["bm25Weight", opts.bm25Weight],
+      ["sparseWeight", opts.sparseWeight],
+      ["colbertWeight", opts.colbertWeight],
+      ["alpha", opts.alpha],
+    ]) {
+      if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) {
+        throw new SutraClientError(`Query option '${k}' must be a finite number`);
+      }
+    }
+
     const payload = {
-      top_k: options.topK ?? 10,
-      hybrid: options.hybrid ?? true,
-      use_ann: options.useAnn ?? false,
+      top_k: opts.topK ?? 10,
+      hybrid: opts.hybrid ?? true,
+      use_ann: opts.useAnn ?? false,
     };
-    if (options.vector !== undefined) {
-      payload.vector = normalizeVector(options.vector);
+    if (opts.vector !== undefined) {
+      payload.vector = normalizeVector(opts.vector, "query.vector");
     }
-    if (options.text !== undefined) payload.text = options.text;
-    if (options.filter !== undefined) payload.filter = options.filter;
-    if (options.namespace !== undefined) payload.namespace = options.namespace;
-    if (options.sparseVector !== undefined) {
-      payload.sparse_vector = options.sparseVector;
+    if (opts.text !== undefined) payload.text = opts.text;
+    if (opts.filter !== undefined) payload.filter = opts.filter;
+    if (opts.namespace !== undefined) payload.namespace = opts.namespace;
+    if (opts.sparseVector !== undefined) {
+      payload.sparse_vector = normalizeSparseVector(opts.sparseVector);
     }
-    if (options.colbertTokens !== undefined) {
-      payload.colbert_tokens = options.colbertTokens;
+    if (opts.colbertTokens !== undefined) {
+      payload.colbert_tokens = normalizeColbertTokens(opts.colbertTokens);
     }
-    if (options.rrfConstant !== undefined) {
-      payload.rrf_constant = options.rrfConstant;
+    if (opts.rrfConstant !== undefined) {
+      payload.rrf_constant = opts.rrfConstant;
     }
-    if (options.denseWeight !== undefined) {
-      payload.dense_weight = options.denseWeight;
+    if (opts.denseWeight !== undefined) {
+      payload.dense_weight = opts.denseWeight;
     }
-    if (options.bm25Weight !== undefined) {
-      payload.bm25_weight = options.bm25Weight;
+    if (opts.bm25Weight !== undefined) {
+      payload.bm25_weight = opts.bm25Weight;
     }
-    if (options.sparseWeight !== undefined) {
-      payload.sparse_weight = options.sparseWeight;
+    if (opts.sparseWeight !== undefined) {
+      payload.sparse_weight = opts.sparseWeight;
     }
-    if (options.colbertWeight !== undefined) {
-      payload.colbert_weight = options.colbertWeight;
+    if (opts.colbertWeight !== undefined) {
+      payload.colbert_weight = opts.colbertWeight;
     }
-    if (options.alpha !== undefined) payload.alpha = options.alpha;
+    if (opts.alpha !== undefined) payload.alpha = opts.alpha;
+    if (opts.rerankK !== undefined) payload.rerank_k = opts.rerankK;
 
     const data = await this._request(
       "POST",
@@ -280,13 +400,14 @@ class SutraClient {
   }
 
   async buildHnsw(collection, options = {}) {
+    const opts = options || {};
     return this._request(
       "POST",
       `/collections/${requirePathSegment(collection, "collection")}/hnsw`,
       {
-        m: options.m ?? 16,
-        ef_construction: options.efConstruction ?? 200,
-        ef_search: options.efSearch ?? 64,
+        m: opts.m ?? 16,
+        ef_construction: opts.efConstruction ?? 200,
+        ef_search: opts.efSearch ?? 64,
       }
     );
   }
@@ -308,12 +429,13 @@ class SutraClient {
   }
 
   async trainPq(collection, options = {}) {
+    const opts = options || {};
     return this._request(
       "POST",
       `/collections/${requirePathSegment(collection, "collection")}/pq/train`,
       {
-        m: options.m ?? null,
-        max_samples: options.maxSamples ?? null,
+        m: opts.m ?? null,
+        max_samples: opts.maxSamples ?? null,
       }
     );
   }

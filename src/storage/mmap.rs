@@ -31,6 +31,12 @@ impl MmapVectorStorage {
     /// Avoids touching data pages until they are explicitly read or `verify_checksum()` is called.
     pub fn open_lazy<P: AsRef<Path>>(path: P) -> Result<Self, SutraError> {
         let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < HEADER_SIZE as u64 {
+            return Err(SutraError::InvalidHeader("File size smaller than header".into()));
+        }
+        // SAFETY: `.sutra` files are published atomically via temp-file + rename and never mutated
+        // or truncated in place while mapped; `file` is verified >= HEADER_SIZE bytes above.
         let mmap = unsafe { Mmap::map(&file)? };
 
         if mmap.len() < HEADER_SIZE {
@@ -187,10 +193,20 @@ impl MmapVectorStorage {
             return Err(SutraError::InvalidHeader("Vector slice out of bounds".into()));
         }
         let slice = &self.mmap[offset..end];
+        let ptr = slice.as_ptr();
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            return Err(SutraError::InvalidHeader(
+                "Unaligned float32 vector offset in mmap".into(),
+            ));
+        }
+        #[cfg(not(target_endian = "little"))]
+        return Err(SutraError::InvalidHeader(
+            "Zero-copy mmap float32 requires little-endian host".into(),
+        ));
 
-        Ok(unsafe {
-            std::slice::from_raw_parts(slice.as_ptr() as *const f32, dim)
-        })
+        // SAFETY: `ptr` is verified 4-byte aligned, non-null (within `self.mmap`),
+        // `slice.len() == dim * 4`, and the returned slice is tied to `&self`.
+        Ok(unsafe { std::slice::from_raw_parts(ptr as *const f32, dim) })
     }
 
     /// Returns a zero-copy slice of float32 for doc at index `doc_idx`.
@@ -263,12 +279,43 @@ impl MmapVectorStorage {
         }
         let min_val = f32::from_le_bytes(self.mmap[start..start + 4].try_into().unwrap());
         let scale = f32::from_le_bytes(self.mmap[start + 4..end].try_into().unwrap());
+        if !min_val.is_finite() || !scale.is_finite() {
+            return Err(SutraError::InvalidHeader(format!(
+                "Non-finite SQ8 params at doc index {}",
+                doc_idx
+            )));
+        }
         Ok((min_val, scale))
     }
 
     /// Returns metadata JSON bytes.
     pub fn metadata_bytes(&self) -> &[u8] {
-        let end = self.metadata_offset + self.header.metadata_length as usize;
-        &self.mmap[self.metadata_offset..end]
+        &self.mmap[self.metadata_offset..self.payload_end]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::BinaryStorage;
+    use tempfile::tempdir;
+
+    #[test]
+    fn mmap_rejects_short_files_and_non_finite_sq8_params() {
+        let dir = tempdir().unwrap();
+        let short_path = dir.path().join("short.sutra");
+        std::fs::write(&short_path, b"SUTRA").unwrap();
+        assert!(MmapVectorStorage::open_lazy(&short_path).is_err());
+
+        let sq8_path = dir.path().join("bad_params.sutra");
+        BinaryStorage::write_sq8_v4(&sq8_path, &[(f32::NAN, 1.0)], &[0u8, 1u8], 1, 2, "cosine", b"[{}]").unwrap();
+        let mmap = MmapVectorStorage::open_lazy(&sq8_path).unwrap();
+        assert!(mmap.get_sq8_params(0).is_err());
+
+        let valid_sq8 = dir.path().join("good_sq8.sutra");
+        BinaryStorage::write_sq8_v4(&valid_sq8, &[(1.5, 0.0)], &[42u8, 42u8], 1, 2, "cosine", b"[{}]").unwrap();
+        let mmap_ok = MmapVectorStorage::open(&valid_sq8).unwrap();
+        assert_eq!(mmap_ok.get_sq8_params(0).unwrap(), (1.5, 0.0));
+        assert_eq!(mmap_ok.metadata_bytes(), b"[{}]");
     }
 }
