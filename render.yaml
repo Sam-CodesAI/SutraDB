@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: sutradb-playground
+    runtime: docker
+    dockerfilePath: ./Dockerfile.playground
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "7860"

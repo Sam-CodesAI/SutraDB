@@ -15,7 +15,7 @@ import math
 import os
 import sys
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlparse
@@ -367,22 +367,29 @@ def seed_database(db: SutraDB) -> "Collection":
         metric="cosine"
     )
 
-    if collection.count() > 0:
+    if collection.count() == 0:
+        docs = []
+        for entry in KNOWLEDGE_BASE:
+            vec = text_to_vector(entry["text"])
+            docs.append(Document(
+                id=entry["id"],
+                vector=vec,
+                text=entry["text"],
+                metadata=entry["metadata"]
+            ))
+
+        collection.insert(docs)
+        print(f"  \u2713 Seeded {collection.count()} documents into 'knowledge_base' collection")
+    else:
         print(f"  \u2713 Collection already seeded with {collection.count()} documents")
-        return collection
 
-    docs = []
-    for entry in KNOWLEDGE_BASE:
-        vec = text_to_vector(entry["text"])
-        docs.append(Document(
-            id=entry["id"],
-            vector=vec,
-            text=entry["text"],
-            metadata=entry["metadata"]
-        ))
-
-    collection.insert(docs)
-    print(f"  \u2713 Seeded {collection.count()} documents into 'knowledge_base' collection")
+    stats = collection.stats()
+    if not stats.get("quantized_bq"):
+        collection.enable_bq()
+    if not stats.get("has_hnsw"):
+        collection.build_hnsw(m=16, ef_construction=200, ef_search=64, quantization="bq")
+    collection.flush()
+    print("  \u2713 Enabled 1-bit BQ + HNSW + BM25 LSM segment")
     return collection
 
 
@@ -395,25 +402,36 @@ _ALLOWED_STATIC_FILES = frozenset({"index.html"})
 _PLAYGROUND_CSP = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
-    "form-action 'self'; object-src 'none'"
+    "connect-src 'self'; frame-ancestors 'self' https://huggingface.co https://*.hf.space; "
+    "base-uri 'self'; form-action 'self'; object-src 'none'"
 )
+_API_CSP = "default-src 'none'; frame-ancestors 'self' https://huggingface.co https://*.hf.space"
+
+
+class _PlaygroundServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 class PlaygroundHandler(BaseHTTPRequestHandler):
-    """HTTP handler for the SutraSearch Playground."""
+    """Read-only HTTP handler for the public SutraSearch Playground."""
 
     db: SutraDB = None  # type: ignore
     collection: "Collection" = None  # type: ignore
-    MAX_PAYLOAD_SIZE = 10 * 1024 * 1024
+    categories: Optional[List[str]] = None
+    MAX_PAYLOAD_SIZE = 64 * 1024
+    MAX_QUERY_CHARS = 2000
+    MAX_TOP_K = 50
     timeout = 30
+
+    def version_string(self) -> str:
+        return "SutraDB-Playground"
 
     def _send_security_headers(self, csp: Optional[str] = None) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        if csp:
-            self.send_header("Content-Security-Policy", csp)
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", csp or _API_CSP)
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -435,7 +453,7 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid Content-Length header")
         content_length = int(raw_cl)
         if content_length > self.MAX_PAYLOAD_SIZE:
-            raise OverflowError("Payload exceeds maximum allowed size of 10MB")
+            raise OverflowError("Payload exceeds maximum allowed size of 64KB")
         if content_length == 0:
             return None
         body = self.rfile.read(content_length)
@@ -468,7 +486,22 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         self._send_security_headers(csp=_PLAYGROUND_CSP if ext == ".html" else None)
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        if path in ("", "/", "/index.html"):
+            self._serve_static(STATIC_DIR / "index.html")
+            return
+        if path in ("/health", "/healthz", "/api/stats"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self._send_security_headers()
+            self.end_headers()
+            return
+        self.send_error(404, "Not found")
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -482,14 +515,20 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
+        # API: /health (read-only liveness)
+        if path in ("/health", "/healthz"):
+            self._send_json(200, {"status": "ok", "documents": self.collection.count()})
+            return
+
         # API: /api/stats
         if path == "/api/stats":
             col = self.collection
             stats = col.stats()
-            categories = sorted(set(
-                d.metadata.get("category", "unknown")
-                for d in col.documents
-            ))
+            if self.categories is not None:
+                categories = list(self.categories)
+            else:
+                docs_iter = col.get_all() if hasattr(col, "get_all") else getattr(col, "documents", [])
+                categories = sorted(set(d.metadata.get("category", "unknown") for d in docs_iter))
             self._send_json(200, {
                 "collections": [stats],
                 "categories": categories,
@@ -529,8 +568,11 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             except OverflowError as e:
                 self._send_json(413, {"error": str(e)})
                 return
-            except Exception as e:
-                self._send_json(400, {"error": f"Invalid JSON: {e}"})
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                self._send_json(400, {"error": "Invalid JSON request body"})
+                return
+            except Exception:
+                self._send_json(400, {"error": "Malformed request body"})
                 return
 
             if body is None:
@@ -547,6 +589,9 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             if not text:
                 self._send_json(400, {"error": "Search text is required"})
                 return
+            if len(text) > self.MAX_QUERY_CHARS:
+                self._send_json(400, {"error": f"Search text exceeds {self.MAX_QUERY_CHARS} characters"})
+                return
 
             raw_mode = body.get("mode", "hybrid")
             if not isinstance(raw_mode, str) or raw_mode not in ("hybrid", "text", "vector"):
@@ -559,6 +604,9 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
                 category = ""
             elif isinstance(raw_category, str):
                 category = raw_category.strip()
+                if len(category) > 100:
+                    self._send_json(400, {"error": "category exceeds maximum length"})
+                    return
             else:
                 self._send_json(400, {"error": "category must be a string"})
                 return
@@ -572,8 +620,8 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send_json(400, {"error": "top_k must be an integer"})
                 return
-            if top_k < 1 or top_k > 10000:
-                self._send_json(400, {"error": "top_k must be between 1 and 10000"})
+            if top_k < 1 or top_k > self.MAX_TOP_K:
+                self._send_json(400, {"error": f"top_k must be between 1 and {self.MAX_TOP_K}"})
                 return
 
             # Build metadata filter
@@ -638,11 +686,18 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
 # ──────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    port = 7860
+    env_port = os.environ.get("PORT", "7860").strip()
+    try:
+        port = int(env_port)
+        if not (1 <= port <= 65535):
+            raise ValueError("port out of range")
+    except ValueError:
+        port = 7860
+
     if len(sys.argv) > 1:
         if sys.argv[1] in ("--help", "-h", "help"):
             print("Usage: python playground/app.py [port]")
-            print("Starts the SutraSearch Playground web UI (default port: 7860).")
+            print("Starts the SutraSearch Playground web UI (default port: 7860 or $PORT).")
             return
         try:
             port = int(sys.argv[1])
@@ -662,22 +717,27 @@ def main() -> None:
     print()
 
     # Initialize SutraDB
-    data_dir = STATIC_DIR / "sutra_data"
+    data_dir = Path(os.environ.get("SUTRADB_DATA_DIR", str(STATIC_DIR / "sutra_data")))
     db = SutraDB(persist_directory=str(data_dir))
     print("  → Initializing SutraDB...")
     collection = seed_database(db)
 
     stats = collection.stats()
     print(f"  → Collection: {stats['name']} | {stats['count']} docs | {stats['dimension']}D | {stats['metric']}")
-    print(f"  → Vector memory: {stats['vector_memory_mb']} MB")
+    print(f"  → Vector memory: {stats['vector_memory_mb']} MB | BQ: {stats.get('quantized_bq')} | HNSW: {stats.get('has_hnsw')}")
     print()
 
     # Inject into handler
     PlaygroundHandler.db = db
     PlaygroundHandler.collection = collection
+    docs_iter = collection.get_all() if hasattr(collection, "get_all") else getattr(collection, "documents", [])
+    PlaygroundHandler.categories = sorted(set(
+        d.metadata.get("category", "unknown")
+        for d in docs_iter
+    ))
 
     # Start server
-    server = HTTPServer(("0.0.0.0", port), PlaygroundHandler)
+    server = _PlaygroundServer(("0.0.0.0", port), PlaygroundHandler)
     print(f"  🌐 Server running at: http://localhost:{port}")
     print(f"  📡 API endpoint:      http://localhost:{port}/api/search")
     print(f"  📊 Stats endpoint:    http://localhost:{port}/api/stats")
