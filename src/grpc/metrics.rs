@@ -45,6 +45,8 @@ pub struct CollectionMetricSnapshot {
     pub memory_bytes: u64,
     pub vector_memory_bytes: u64,
     pub wal_pending_records: u64,
+    pub r2_synced_lsn: u64,
+    pub r2_last_sync_ts: u64,
 }
 
 #[derive(Default)]
@@ -210,6 +212,34 @@ impl MetricsRegistry {
                 out,
                 "sutradb_wal_pending_records{{collection=\"{}\"}} {}",
                 safe, snap.wal_pending_records
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP sutradb_r2_synced_lsn Highest LSN acknowledged by R2 object storage per collection"
+        );
+        let _ = writeln!(out, "# TYPE sutradb_r2_synced_lsn gauge");
+        for snap in snapshots {
+            let safe = escape_label(&snap.name);
+            let _ = writeln!(
+                out,
+                "sutradb_r2_synced_lsn{{collection=\"{}\"}} {}",
+                safe, snap.r2_synced_lsn
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP sutradb_r2_last_sync_ts Unix epoch timestamp seconds of the latest R2 sync per collection"
+        );
+        let _ = writeln!(out, "# TYPE sutradb_r2_last_sync_ts gauge");
+        for snap in snapshots {
+            let safe = escape_label(&snap.name);
+            let _ = writeln!(
+                out,
+                "sutradb_r2_last_sync_ts{{collection=\"{}\"}} {}",
+                safe, snap.r2_last_sync_ts
             );
         }
 

@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
@@ -28,9 +29,11 @@ use crate::sparse::SparseIndex;
 use crate::storage::index_file::index_sidecar_path;
 use crate::storage::manifest::{CollectionManifest, SegmentMeta};
 use crate::storage::{
-    atomic_write_with, sync_dir, BinaryStorage, IndexStorage, MmapVectorStorage,
-    PersistedDocDirectory, PersistedIndexes, HEADER_MAGIC_V4, HEADER_SIZE,
+    atomic_write_with, bytes_crc32, file_crc32, sync_dir, BinaryStorage, IndexStorage,
+    MmapVectorStorage, PersistedDocDirectory, PersistedIndexes, HEADER_MAGIC_V4, HEADER_SIZE,
 };
+
+pub const TOMBSTONE_MAGIC: [u8; 4] = *b"STRB";
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -39,29 +42,174 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn tombstone_file_name(version: u64) -> String {
+    format!("tombstones_v{:04}.rb", version)
+}
+
 fn tombstones_path_for(seg_dir: &Path) -> PathBuf {
     seg_dir.join("tombstones.rb")
 }
 
-fn save_roaring_atomic(path: &Path, bm: &RoaringBitmap) -> Result<(), SutraError> {
-    let mut bytes = Vec::with_capacity(bm.serialized_size().max(16));
-    bm.serialize_into(&mut bytes)
-        .map_err(|e| SutraError::Serialization(e.to_string()))?;
-    atomic_write_with(path, 64 * 1024, |writer| {
-        writer.write_all(&bytes)?;
-        Ok(())
-    })
+fn versioned_tombstones_path_for(seg_dir: &Path, version: u64) -> PathBuf {
+    seg_dir.join(tombstone_file_name(version))
 }
 
-fn load_roaring(path: &Path) -> Result<RoaringBitmap, SutraError> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RoaringBitmap::new()),
-        Err(e) => return Err(SutraError::Io(e)),
-    };
+fn parse_tombstone_version_filename(fname: &str) -> Option<u64> {
+    let stem = fname.strip_prefix("tombstones_v")?.strip_suffix(".rb")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse::<u64>().ok()
+}
+
+pub fn parse_and_verify_versioned_tombstones(bytes: &[u8]) -> Result<(RoaringBitmap, u32), SutraError> {
+    if bytes.len() < 8 {
+        return Err(SutraError::InvalidHeader(
+            "Truncated versioned tombstone file (< 8 bytes)".into(),
+        ));
+    }
+    if bytes[0..4] != TOMBSTONE_MAGIC {
+        return Err(SutraError::InvalidHeader(
+            "Invalid tombstone magic header (expected STRB)".into(),
+        ));
+    }
+    let stored_crc = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let payload = &bytes[8..];
+    let computed_crc = bytes_crc32(payload);
+    if stored_crc != computed_crc {
+        return Err(SutraError::InvalidHeader(format!(
+            "Tombstone CRC32 mismatch (stored={:#010x}, computed={:#010x})",
+            stored_crc, computed_crc
+        )));
+    }
+    let bm = RoaringBitmap::deserialize_from(payload).map_err(|e| {
+        SutraError::InvalidHeader(format!("Corrupt versioned tombstone roaring payload: {}", e))
+    })?;
+    Ok((bm, stored_crc))
+}
+
+fn save_versioned_tombstones_atomic(path: &Path, bm: &RoaringBitmap) -> Result<u32, SutraError> {
+    let mut rb_bytes = Vec::with_capacity(bm.serialized_size().max(16));
+    bm.serialize_into(&mut rb_bytes)
+        .map_err(|e| SutraError::Serialization(e.to_string()))?;
+    let crc = bytes_crc32(&rb_bytes);
+    atomic_write_with(path, 64 * 1024, |writer| {
+        writer.write_all(&TOMBSTONE_MAGIC)?;
+        writer.write_all(&crc.to_le_bytes())?;
+        writer.write_all(&rb_bytes)?;
+        Ok(())
+    })?;
+    Ok(crc)
+}
+
+fn load_legacy_roaring(path: &Path) -> Result<RoaringBitmap, SutraError> {
+    let bytes = std::fs::read(path)?;
     RoaringBitmap::deserialize_from(&bytes[..]).map_err(|e| {
         SutraError::InvalidHeader(format!("Corrupt segment tombstones '{}': {}", path.display(), e))
     })
+}
+
+fn load_segment_tombstones(
+    seg_dir: &Path,
+    meta: Option<&SegmentMeta>,
+) -> Result<(RoaringBitmap, u64, u32), SutraError> {
+    if let Some(m) = meta {
+        if m.tombstone_version > 0 {
+            let p = versioned_tombstones_path_for(seg_dir, m.tombstone_version);
+            let bytes = std::fs::read(&p)?;
+            let (bm, crc) = parse_and_verify_versioned_tombstones(&bytes).map_err(|e| {
+                SutraError::InvalidHeader(format!("{}: {}", p.display(), e))
+            })?;
+            if m.tombstone_crc32 != 0 && crc != m.tombstone_crc32 {
+                return Err(SutraError::InvalidHeader(format!(
+                    "Segment {} tombstones_v{:04}.rb CRC32 ({:#010x}) disagrees with MANIFEST ({:#010x})",
+                    m.segment_id, m.tombstone_version, crc, m.tombstone_crc32
+                )));
+            }
+            return Ok((bm, m.tombstone_version, crc));
+        }
+
+        let v0_path = versioned_tombstones_path_for(seg_dir, 0);
+        if v0_path.is_file() {
+            let bytes = std::fs::read(&v0_path)?;
+            let (bm, crc) = parse_and_verify_versioned_tombstones(&bytes).map_err(|e| {
+                SutraError::InvalidHeader(format!("{}: {}", v0_path.display(), e))
+            })?;
+            if m.tombstone_crc32 != 0 && crc != m.tombstone_crc32 {
+                return Err(SutraError::InvalidHeader(format!(
+                    "Segment {} tombstones_v0000.rb CRC32 ({:#010x}) disagrees with MANIFEST ({:#010x})",
+                    m.segment_id, crc, m.tombstone_crc32
+                )));
+            }
+            return Ok((bm, 0, crc));
+        }
+
+        let legacy = tombstones_path_for(seg_dir);
+        if legacy.is_file() {
+            let bm = load_legacy_roaring(&legacy)?;
+            return Ok((bm, 0, 0));
+        }
+
+        if m.tombstone_crc32 != 0 {
+            return Err(SutraError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("Missing tombstone file for segment {}", m.dir_name),
+            )));
+        }
+        return Ok((RoaringBitmap::new(), 0, 0));
+    }
+
+    // `meta == None`: inspect segment directory for highest versioned tombstone file or legacy `tombstones.rb`
+    let mut max_ver: Option<(u64, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(seg_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if let Some(v) = parse_tombstone_version_filename(fname) {
+                        if max_ver.as_ref().is_none_or(|(best, _)| v > *best) {
+                            max_ver = Some((v, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((ver, p)) = max_ver {
+        let bytes = std::fs::read(&p)?;
+        let (bm, crc) = parse_and_verify_versioned_tombstones(&bytes)?;
+        return Ok((bm, ver, crc));
+    }
+    let legacy = tombstones_path_for(seg_dir);
+    if legacy.is_file() {
+        let bm = load_legacy_roaring(&legacy)?;
+        return Ok((bm, 0, 0));
+    }
+    Ok((RoaringBitmap::new(), 0, 0))
+}
+
+/// Verifies all CRC32 checksums recorded in `SegmentMeta` against files in `seg_dir`.
+pub fn verify_segment_files_crc(seg_dir: &Path, meta: &SegmentMeta) -> Result<(), SutraError> {
+    if meta.sutra_crc32 != 0 {
+        let actual = file_crc32(&seg_dir.join("segment.sutra"))?;
+        if actual != meta.sutra_crc32 {
+            return Err(SutraError::InvalidHeader(format!(
+                "Segment {} segment.sutra CRC32 mismatch (expected={:#010x}, actual={:#010x})",
+                meta.dir_name, meta.sutra_crc32, actual
+            )));
+        }
+    }
+    if meta.idx_crc32 != 0 {
+        let actual = file_crc32(&seg_dir.join("segment.sutra.idx"))?;
+        if actual != meta.idx_crc32 {
+            return Err(SutraError::InvalidHeader(format!(
+                "Segment {} segment.sutra.idx CRC32 mismatch (expected={:#010x}, actual={:#010x})",
+                meta.dir_name, meta.idx_crc32, actual
+            )));
+        }
+    }
+    let _ = load_segment_tombstones(seg_dir, Some(meta))?;
+    Ok(())
 }
 
 fn copy_file_synced(src: &Path, dst: &Path) -> Result<(), SutraError> {
@@ -148,6 +296,10 @@ pub struct SealedSegment {
     pub sparse_index: SparseIndex,
     pub colbert_index: ColbertIndex,
     pub tombstones: RwLock<RoaringBitmap>,
+    pub sutra_crc32: u32,
+    pub idx_crc32: u32,
+    pub tombstone_version: AtomicU64,
+    pub tombstone_crc32: AtomicU32,
     pub dirty_index: bool,
 }
 
@@ -436,7 +588,17 @@ impl SealedSegment {
                 &persisted,
             )?;
 
-            save_roaring_atomic(&tombstones_path_for(&staging_dir), &RoaringBitmap::new())?;
+            let tomb_crc = save_versioned_tombstones_atomic(
+                &versioned_tombstones_path_for(&staging_dir, 0),
+                &RoaringBitmap::new(),
+            )?;
+            let sutra_crc32 = file_crc32(&sutra_path)?;
+            let idx_staging = staging_dir.join("segment.sutra.idx");
+            let idx_crc32 = if idx_staging.is_file() {
+                file_crc32(&idx_staging)?
+            } else {
+                0
+            };
             sync_dir(&staging_dir)?;
             if final_dir.exists() {
                 std::fs::remove_dir_all(&final_dir)?;
@@ -465,6 +627,10 @@ impl SealedSegment {
                 min_lsn: cfg.min_lsn,
                 max_lsn: cfg.max_lsn,
                 created_at_ms,
+                tombstone_version: 0,
+                sutra_crc32,
+                idx_crc32,
+                tombstone_crc32: tomb_crc,
             };
 
             let seg = Arc::new(Self {
@@ -505,6 +671,10 @@ impl SealedSegment {
                 sparse_index,
                 colbert_index,
                 tombstones: RwLock::new(RoaringBitmap::new()),
+                sutra_crc32,
+                idx_crc32,
+                tombstone_version: AtomicU64::new(0),
+                tombstone_crc32: AtomicU32::new(tomb_crc),
                 dirty_index: false,
             });
             Ok((seg, meta))
@@ -543,11 +713,19 @@ impl SealedSegment {
         let res = (|| -> Result<(Arc<Self>, SegmentMeta), SutraError> {
             let dst_sutra = staging_dir.join("segment.sutra");
             copy_file_synced(src_sutra_path, &dst_sutra)?;
+            let sutra_crc32 = file_crc32(&dst_sutra)?;
             let src_idx = index_sidecar_path(src_sutra_path);
-            if src_idx.is_file() {
-                copy_file_synced(&src_idx, &staging_dir.join("segment.sutra.idx"))?;
-            }
-            save_roaring_atomic(&tombstones_path_for(&staging_dir), &RoaringBitmap::new())?;
+            let idx_crc32 = if src_idx.is_file() {
+                let dst_idx = staging_dir.join("segment.sutra.idx");
+                copy_file_synced(&src_idx, &dst_idx)?;
+                file_crc32(&dst_idx)?
+            } else {
+                0
+            };
+            let tomb_crc = save_versioned_tombstones_atomic(
+                &versioned_tombstones_path_for(&staging_dir, 0),
+                &RoaringBitmap::new(),
+            )?;
             sync_dir(&staging_dir)?;
             if final_dir.exists() {
                 std::fs::remove_dir_all(&final_dir)?;
@@ -563,6 +741,10 @@ impl SealedSegment {
                 min_lsn,
                 max_lsn,
                 created_at_ms: now_epoch_ms(),
+                tombstone_version: 0,
+                sutra_crc32,
+                idx_crc32,
+                tombstone_crc32: tomb_crc,
             };
             let seg = Self::open(&final_dir, Some(meta_seed), expected_analyzer)?;
             let meta = seg.meta();
@@ -593,7 +775,7 @@ impl SealedSegment {
         let metric = Metric::from_str(&header.metric)?;
         let doc_count = header.doc_count as usize;
 
-        let tombstones = load_roaring(&tombstones_path_for(seg_dir))?;
+        let (tombstones, tombstone_ver, tombstone_crc) = load_segment_tombstones(seg_dir, meta.as_ref())?;
         if let Some(max_tomb) = tombstones.max() {
             if (max_tomb as usize) >= doc_count {
                 return Err(SutraError::InvalidHeader(format!(
@@ -871,6 +1053,8 @@ impl SealedSegment {
             .filter(|&t| t > 0)
             .unwrap_or_else(now_epoch_ms);
 
+        let sutra_crc32 = meta.as_ref().map(|m| m.sutra_crc32).unwrap_or(0);
+        let idx_crc32 = meta.as_ref().map(|m| m.idx_crc32).unwrap_or(0);
         Ok(Arc::new(Self {
             segment_id: seg_id,
             dir_name,
@@ -904,12 +1088,24 @@ impl SealedSegment {
             sparse_index,
             colbert_index,
             tombstones: RwLock::new(tombstones),
+            sutra_crc32,
+            idx_crc32,
+            tombstone_version: AtomicU64::new(tombstone_ver),
+            tombstone_crc32: AtomicU32::new(tombstone_crc),
             dirty_index,
         }))
     }
 
     pub fn tombstone_count(&self) -> usize {
         self.tombstones.read().map(|t| t.len() as usize).unwrap_or(0)
+    }
+
+    pub fn tombstone_version(&self) -> u64 {
+        self.tombstone_version.load(Ordering::Acquire)
+    }
+
+    pub fn tombstone_crc32(&self) -> u32 {
+        self.tombstone_crc32.load(Ordering::Acquire)
     }
 
     pub fn active_count(&self) -> usize {
@@ -935,10 +1131,14 @@ impl SealedSegment {
             min_lsn: self.min_lsn,
             max_lsn: self.max_lsn,
             created_at_ms: self.created_at_ms,
+            tombstone_version: self.tombstone_version.load(Ordering::Acquire),
+            sutra_crc32: self.sutra_crc32,
+            idx_crc32: self.idx_crc32,
+            tombstone_crc32: self.tombstone_crc32.load(Ordering::Acquire),
         }
     }
 
-    /// Marks `local_idx` as deleted in memory and atomically persists `tombstones.rb`.
+    /// Marks `local_idx` as deleted in memory and writes an immutable `tombstones_v<N+1>.rb`.
     pub fn mark_tombstone(&self, local_idx: usize) -> Result<bool, SutraError> {
         if local_idx >= self.doc_count {
             return Ok(false);
@@ -951,15 +1151,22 @@ impl SealedSegment {
             .map_err(|_| SutraError::InvalidQuery("Segment tombstone lock poisoned".into()))?;
         let inserted = guard.insert(idx_u32);
         if inserted {
-            if let Err(e) = save_roaring_atomic(&tombstones_path_for(&self.dir), &guard) {
-                guard.remove(idx_u32);
-                return Err(e);
-            }
+            let next_ver = self.tombstone_version.load(Ordering::Acquire).saturating_add(1).max(1);
+            let next_path = versioned_tombstones_path_for(&self.dir, next_ver);
+            let next_crc = match save_versioned_tombstones_atomic(&next_path, &guard) {
+                Ok(c) => c,
+                Err(e) => {
+                    guard.remove(idx_u32);
+                    return Err(e);
+                }
+            };
+            self.tombstone_version.store(next_ver, Ordering::Release);
+            self.tombstone_crc32.store(next_crc, Ordering::Release);
         }
         Ok(inserted)
     }
 
-    /// Marks multiple local indices as deleted and persists `tombstones.rb` in a single atomic write.
+    /// Marks multiple local indices as deleted and persists `tombstones_v<N+1>.rb` atomically.
     pub fn mark_tombstones_batch(&self, local_indices: &[usize]) -> Result<usize, SutraError> {
         if local_indices.is_empty() {
             return Ok(0);
@@ -979,14 +1186,52 @@ impl SealedSegment {
             }
         }
         if !added.is_empty() {
-            if let Err(e) = save_roaring_atomic(&tombstones_path_for(&self.dir), &guard) {
-                for id in added {
-                    guard.remove(id);
+            let next_ver = self.tombstone_version.load(Ordering::Acquire).saturating_add(1).max(1);
+            let next_path = versioned_tombstones_path_for(&self.dir, next_ver);
+            let next_crc = match save_versioned_tombstones_atomic(&next_path, &guard) {
+                Ok(c) => c,
+                Err(e) => {
+                    for id in added {
+                        guard.remove(id);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
+            self.tombstone_version.store(next_ver, Ordering::Release);
+            self.tombstone_crc32.store(next_crc, Ordering::Release);
         }
         Ok(added.len())
+    }
+
+    /// Safely unlinks older local tombstone files strictly `< min_keep_version` and `< current_version`.
+    pub fn prune_tombstones_below(&self, min_keep_version: u64) -> usize {
+        let cur_ver = self.tombstone_version.load(Ordering::Acquire);
+        let safe_bound = min_keep_version.min(cur_ver);
+        if safe_bound == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if fname == "tombstones.rb" {
+                    if std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                } else if let Some(v) = parse_tombstone_version_filename(fname) {
+                    if v < safe_bound && std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
     }
 
     pub fn get_document_raw(&self, local_idx: usize) -> Result<Option<NativeDocument>, SutraError> {
@@ -1826,10 +2071,19 @@ mod tests {
         )
         .unwrap();
 
-        // Tamper tombstones.rb to contain an out-of-bounds slot ID (>= doc_count=3)
+        // Tamper versioned tombstones_v0001.rb to contain an out-of-bounds slot ID (>= doc_count=3)
         let mut bad_bm = RoaringBitmap::new();
         bad_bm.insert(99);
-        save_roaring_atomic(&tombstones_path_for(&seg.dir), &bad_bm).unwrap();
+        save_versioned_tombstones_atomic(&versioned_tombstones_path_for(&seg.dir, 1), &bad_bm).unwrap();
+        assert!(SealedSegment::open(&seg.dir, None, &crate::bm25::Analyzer::default()).is_err());
+        let _ = std::fs::remove_file(versioned_tombstones_path_for(&seg.dir, 1));
+
+        // Corrupt CRC in versioned tombstones must also be rejected
+        let mut corrupt_bytes = Vec::new();
+        corrupt_bytes.extend_from_slice(&TOMBSTONE_MAGIC);
+        corrupt_bytes.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        RoaringBitmap::new().serialize_into(&mut corrupt_bytes).unwrap();
+        std::fs::write(versioned_tombstones_path_for(&seg.dir, 2), corrupt_bytes).unwrap();
         assert!(SealedSegment::open(&seg.dir, None, &crate::bm25::Analyzer::default()).is_err());
 
         // Legacy import with corrupt .sutra.idx must fail and leave no orphan seg_000000 dir

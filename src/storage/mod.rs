@@ -4,6 +4,8 @@ pub mod manifest;
 pub mod wal;
 pub mod mmap;
 pub mod segment;
+#[cfg(feature = "cloud-r2")]
+pub mod r2_sync;
 
 pub use header::{SutraHeader, HEADER_MAGIC_V2, HEADER_MAGIC_V3, HEADER_MAGIC_V4, HEADER_SIZE};
 pub use index_file::{
@@ -11,22 +13,70 @@ pub use index_file::{
     RestoredIndexes,
 };
 pub use manifest::{
-    lsm_dir_for_storage, manifest_path_for, segments_dir_for, CollectionManifest, SegmentMeta,
-    LSM_FORMAT_VERSION,
+    lsm_dir_for_storage, manifest_path_for, segments_dir_for, wal_dir_for, CollectionManifest,
+    PendingGcSegment, RotatedWalMeta, SegmentMeta, LSM_FORMAT_VERSION,
 };
-pub use segment::{SealedSegment, SegmentBuildConfig, SegmentQueryOutput, SegmentQueryParams};
+pub use segment::{
+    tombstone_file_name, verify_segment_files_crc, SealedSegment, SegmentBuildConfig,
+    SegmentQueryOutput, SegmentQueryParams, TOMBSTONE_MAGIC,
+};
 pub use wal::{
-    BinaryWalDoc, DecodedLsnWalRecord, DecodedWalDoc, DecodedWalRecord, LsnWalRecord, WalRecord,
-    WriteAheadLog,
+    wal_file_name, BinaryWalDoc, DecodedLsnWalRecord, DecodedWalDoc, DecodedWalRecord,
+    LsnWalRecord, WalRecord, WalScanSummary, WriteAheadLog, WAL_ROTATE_BYTES,
 };
 pub use mmap::MmapVectorStorage;
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use crc32fast::Hasher;
 use crate::distance::VectorStore;
 use crate::error::SutraError;
+
+pub const DEFAULT_R2_GC_GRACE_SECS: u64 = 300;
+
+/// Computes raw CRC32 over an in-memory byte slice.
+#[inline]
+pub fn bytes_crc32(data: &[u8]) -> u32 {
+    let mut hasher = Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Streams a file in buffered chunks and returns its CRC32 checksum.
+pub fn file_crc32(path: &Path) -> Result<u32, SutraError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Returns `true` when `cloud-r2` is compiled in and required `SUTRA_R2_*` env vars are set.
+pub fn r2_sync_configured_from_env() -> bool {
+    #[cfg(feature = "cloud-r2")]
+    {
+        r2_sync::R2Config::is_configured_env()
+    }
+    #[cfg(not(feature = "cloud-r2"))]
+    {
+        false
+    }
+}
+
+/// Returns configured grace window before compacted segments are removed from R2 (default `300s`).
+pub fn r2_gc_grace_secs() -> u64 {
+    std::env::var("SUTRA_R2_GC_GRACE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_R2_GC_GRACE_SECS)
+}
 
 /// Returns a sibling temporary path (`<path>.tmp`) without clobbering existing extensions.
 pub(crate) fn temp_path_for(path: &Path) -> PathBuf {

@@ -7,12 +7,44 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde::ser::SerializeMap;
 use crate::error::SutraError;
 use crate::sparse::SparseVector;
+use crate::storage::manifest::RotatedWalMeta;
 use crate::storage::{atomic_write_with, ensure_parent_dir, sync_parent_dir};
 
 const WAL_BIN_MAGIC: [u8; 4] = *b"SWB1";
 const WAL_LSN_MAGIC: [u8; 4] = *b"SWB2";
 const WAL_BUF_CAP: usize = 64 * 1024;
 const WAL_MAX_PREALLOC_ELEMS: usize = 65_536;
+pub const WAL_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn wal_file_name(seq: u64) -> String {
+    format!("wal_{:06}.swb2", seq)
+}
+
+pub fn parse_wal_seq(fname: &str) -> Option<u64> {
+    let stem = fname.strip_prefix("wal_")?.strip_suffix(".swb2")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse::<u64>().ok()
+}
+
+pub fn list_rotated_wals_sorted(wal_dir: &Path) -> Vec<(u64, PathBuf)> {
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(wal_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if let Some(seq) = parse_wal_seq(fname) {
+                        items.push((seq, p));
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by_key(|(seq, _)| *seq);
+    items
+}
 
 #[derive(Deserialize)]
 struct WalRecordRaw {
@@ -458,11 +490,13 @@ fn decode_wal_record_binary_raw(payload: &[u8]) -> Option<DecodedLsnWalRecord> {
     None
 }
 
-struct WalScanSummary {
-    max_lsn: u64,
-    valid_offset: u64,
-    file_len: u64,
-    count: u64,
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WalScanSummary {
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+    pub valid_offset: u64,
+    pub file_len: u64,
+    pub count: u64,
 }
 
 fn visit_wal_frames(
@@ -472,15 +506,11 @@ fn visit_wal_frames(
     let file = File::open(wal_path)?;
     let file_len = file.metadata()?.len();
     if file_len == 0 {
-        return Ok(WalScanSummary {
-            max_lsn: 0,
-            valid_offset: 0,
-            file_len: 0,
-            count: 0,
-        });
+        return Ok(WalScanSummary::default());
     }
 
     let mut reader = BufReader::with_capacity(WAL_BUF_CAP, file);
+    let mut min_lsn = 0u64;
     let mut max_lsn = 0u64;
     let mut valid_offset = 0u64;
     let mut count = 0u64;
@@ -525,6 +555,9 @@ fn visit_wal_frames(
         let Some(rec) = WriteAheadLog::decode_payload_raw_with_lsn(&payload_buf[..len]) else {
             break;
         };
+        if rec.lsn > 0 && (min_lsn == 0 || rec.lsn < min_lsn) {
+            min_lsn = rec.lsn;
+        }
         max_lsn = max_lsn.max(rec.lsn);
         count += 1;
         valid_offset = frame_end;
@@ -534,6 +567,7 @@ fn visit_wal_frames(
     }
 
     Ok(WalScanSummary {
+        min_lsn,
         max_lsn,
         valid_offset,
         file_len,
@@ -553,6 +587,29 @@ fn scan_wal_frames(
     })
 }
 
+/// Validates and summarizes a standalone rotated WAL file without modifying it.
+pub fn inspect_wal_file_strict(wal_path: &Path) -> Result<WalScanSummary, SutraError> {
+    let summary = scan_wal_frames(wal_path, None)?;
+    if summary.valid_offset != summary.file_len {
+        return Err(SutraError::CorruptWal(format!(
+            "Corrupt or truncated rotated WAL '{}': valid {} bytes < total {} bytes",
+            wal_path.display(),
+            summary.valid_offset,
+            summary.file_len
+        )));
+    }
+    Ok(summary)
+}
+
+/// Decodes all valid records from a standalone WAL file read-only (does not truncate or open writer).
+pub fn replay_wal_file_readonly(
+    wal_path: &Path,
+) -> Result<(Vec<DecodedLsnWalRecord>, WalScanSummary), SutraError> {
+    let mut records = Vec::new();
+    let summary = scan_wal_frames(wal_path, Some(&mut records))?;
+    Ok((records, summary))
+}
+
 /// Append-only Write-Ahead Log with buffered writes (`BufWriter`), batched group commit,
 /// LSN-tagged binary framing (`SWB2`) with backward-compatible `SWB1`/JSON replay,
 /// CRC32 verification, and corrupted-tail recovery.
@@ -563,6 +620,7 @@ pub struct WriteAheadLog {
     next_lsn: u64,
     unrepaired_tail: Option<u64>,
     pending_records: AtomicU64,
+    bytes_written: u64,
 }
 
 impl WriteAheadLog {
@@ -574,17 +632,18 @@ impl WriteAheadLog {
         let path = path.as_ref().to_path_buf();
         ensure_parent_dir(&path)?;
         let existed = path.exists();
-        let (max_existing, unrepaired_tail, initial_count) = match scan_wal_frames(&path, None) {
-            Ok(summary) => {
-                let tail = if summary.valid_offset < summary.file_len {
-                    Some(summary.valid_offset)
-                } else {
-                    None
-                };
-                (summary.max_lsn, tail, summary.count)
-            }
-            Err(_) => (0, None, 0),
-        };
+        let (max_existing, unrepaired_tail, initial_count, initial_bytes) =
+            match scan_wal_frames(&path, None) {
+                Ok(summary) => {
+                    let tail = if summary.valid_offset < summary.file_len {
+                        Some(summary.valid_offset)
+                    } else {
+                        None
+                    };
+                    (summary.max_lsn, tail, summary.count, summary.file_len)
+                }
+                Err(_) => (0, None, 0, 0),
+            };
         let file = OpenOptions::new()
             .read(true)
             .create(true)
@@ -600,7 +659,23 @@ impl WriteAheadLog {
             next_lsn: max_existing.saturating_add(1).max(1),
             unrepaired_tail,
             pending_records: AtomicU64::new(initial_count),
+            bytes_written: initial_bytes,
         })
+    }
+
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> u64 {
+        self.bytes_written
+    }
+
+    #[inline]
+    pub fn exceeds_rotate_threshold(&self, threshold: u64) -> bool {
+        self.bytes_written >= threshold
     }
 
     #[inline]
@@ -645,6 +720,7 @@ impl WriteAheadLog {
             file.set_len(valid_offset)?;
             file.sync_all()?;
         }
+        self.bytes_written = valid_offset;
         self.reopen_append_writer()?;
         Ok(())
     }
@@ -760,6 +836,7 @@ impl WriteAheadLog {
             }
             return Err(SutraError::Io(e));
         }
+        self.bytes_written = self.bytes_written.saturating_add(frame.len() as u64);
         Ok(())
     }
 
@@ -903,6 +980,59 @@ impl WriteAheadLog {
             .collect())
     }
 
+    /// Rotates active valid WAL frames into an immutable `<wal_dir>/wal_<NNNNNN>.swb2` file
+    /// and clears the active WAL handle while preserving `next_lsn`.
+    pub fn rotate_into_dir(
+        &mut self,
+        wal_dir: &Path,
+        seq: u64,
+    ) -> Result<Option<RotatedWalMeta>, SutraError> {
+        self.flush()?;
+        self.repair_tail_if_needed()?;
+        let summary = scan_wal_frames(&self.path, None)?;
+        if summary.valid_offset < summary.file_len {
+            self.truncate_file_to(summary.valid_offset)?;
+        }
+        if summary.count == 0 {
+            if self.bytes_written > 0 || summary.file_len > 0 {
+                self.clear()?;
+            }
+            return Ok(None);
+        }
+
+        std::fs::create_dir_all(wal_dir)?;
+        let file_name = wal_file_name(seq);
+        let dst_path = wal_dir.join(&file_name);
+
+        let mut crc = 0u32;
+        let mut size_bytes = 0u64;
+        atomic_write_with(&dst_path, WAL_BUF_CAP, |writer| {
+            let mut src = File::open(&self.path)?;
+            let mut hasher = Hasher::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+                size_bytes = size_bytes.saturating_add(n as u64);
+            }
+            crc = hasher.finalize();
+            Ok(())
+        })?;
+
+        self.clear()?;
+        Ok(Some(RotatedWalMeta {
+            file_name,
+            min_lsn: summary.min_lsn,
+            max_lsn: summary.max_lsn,
+            crc32: crc,
+            size_bytes,
+        }))
+    }
+
     /// Atomically rotates the WAL keeping only records with `lsn > flushed_lsn`.
     pub fn truncate_through_lsn(&mut self, flushed_lsn: u64) -> Result<(), SutraError> {
         let records = self.replay_binary_with_lsn()?;
@@ -917,8 +1047,11 @@ impl WriteAheadLog {
         }
 
         let mut encoded_frames = Vec::with_capacity(surviving.len());
+        let mut new_bytes = 0u64;
         for item in &surviving {
-            encoded_frames.push(encode_decoded_wal_frame_with_lsn(&item.record, item.lsn)?);
+            let f = encode_decoded_wal_frame_with_lsn(&item.record, item.lsn)?;
+            new_bytes = new_bytes.saturating_add(f.len() as u64);
+            encoded_frames.push(f);
         }
 
         atomic_write_with(&self.path, WAL_BUF_CAP, |tmp_writer| {
@@ -929,6 +1062,7 @@ impl WriteAheadLog {
         })?;
 
         self.reopen_append_writer()?;
+        self.bytes_written = new_bytes;
         self.unrepaired_tail = None;
         self.set_min_next_lsn(flushed_lsn.saturating_add(1));
         self.pending_records
@@ -951,6 +1085,7 @@ impl WriteAheadLog {
         }
         sync_parent_dir(&self.path)?;
         self.reopen_append_writer()?;
+        self.bytes_written = 0;
         self.unrepaired_tail = None;
         self.pending_records.store(0, Ordering::Release);
         Ok(())

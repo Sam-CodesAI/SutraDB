@@ -1,0 +1,1388 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, Mac};
+use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Client, Method, StatusCode};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::error::SutraError;
+use crate::storage::manifest::{
+    is_valid_safe_filename, lsm_dir_for_storage, manifest_path_for, segments_dir_for, wal_dir_for,
+    CollectionManifest,
+};
+use crate::storage::segment::{
+    parse_and_verify_versioned_tombstones, tombstone_file_name, verify_segment_files_crc,
+};
+use crate::storage::wal::{
+    inspect_wal_file_strict, list_rotated_wals_sorted, parse_wal_seq, replay_wal_file_readonly,
+};
+use crate::storage::{atomic_write_with, bytes_crc32, sync_dir, validate_collection_name};
+use std::io::Write;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const DEFAULT_REGION: &str = "auto";
+const DEFAULT_SYNC_INTERVAL_SECS: u64 = 5;
+
+#[inline]
+fn now_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn env_flag_true(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, R2Error> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|e| R2Error::Config(format!("HMAC key initialization failed: {}", e)))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// Converts UNIX epoch seconds into `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC using Howard Hinnant's civil calendar algorithm.
+fn format_amz_utc(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    let date = format!("{:04}{:02}{:02}", year, month, day);
+    let datetime = format!("{}T{:02}{:02}{:02}Z", date, hour, minute, second);
+    (date, datetime)
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+fn pct_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if is_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{:02X}", b));
+        }
+    }
+    out
+}
+
+fn pct_encode_path(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if is_unreserved(b) || b == b'/' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{:02X}", b));
+        }
+    }
+    out
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        out.push(decode_xml_entities(after_open[..end].trim()));
+        rest = &after_open[end + close.len()..];
+    }
+    out
+}
+
+fn extract_first_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    extract_xml_tag_values(xml, tag).into_iter().next()
+}
+
+#[derive(Debug, Clone)]
+pub struct R2Config {
+    pub origin: String,
+    pub host_header: String,
+    pub base_path: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub prefix: String,
+    pub region: String,
+    pub auto_restore: bool,
+    pub sync_interval_secs: u64,
+}
+
+impl R2Config {
+    pub fn is_configured_env() -> bool {
+        let vars = [
+            "SUTRA_R2_ENDPOINT",
+            "SUTRA_R2_BUCKET",
+            "SUTRA_R2_ACCESS_KEY_ID",
+            "SUTRA_R2_SECRET_ACCESS_KEY",
+        ];
+        vars.iter()
+            .all(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+    }
+
+    pub fn from_env() -> Result<Option<Self>, R2Error> {
+        let raw_endpoint = std::env::var("SUTRA_R2_ENDPOINT").unwrap_or_default();
+        let raw_bucket = std::env::var("SUTRA_R2_BUCKET").unwrap_or_default();
+        let raw_key = std::env::var("SUTRA_R2_ACCESS_KEY_ID").unwrap_or_default();
+        let raw_secret = std::env::var("SUTRA_R2_SECRET_ACCESS_KEY").unwrap_or_default();
+
+        if raw_endpoint.trim().is_empty()
+            || raw_bucket.trim().is_empty()
+            || raw_key.trim().is_empty()
+            || raw_secret.trim().is_empty()
+        {
+            return Ok(None);
+        }
+
+        let endpoint_trimmed = raw_endpoint.trim().trim_end_matches('/').to_string();
+        let (scheme, after_scheme) = endpoint_trimmed
+            .split_once("://")
+            .ok_or_else(|| {
+                R2Error::Config(format!(
+                    "SUTRA_R2_ENDPOINT '{}' must include http:// or https://",
+                    endpoint_trimmed
+                ))
+            })?;
+        let (host_header, base_path_raw) = match after_scheme.find('/') {
+            Some(idx) => (&after_scheme[..idx], after_scheme[idx..].trim_end_matches('/')),
+            None => (after_scheme, ""),
+        };
+        if host_header.is_empty() {
+            return Err(R2Error::Config(
+                "SUTRA_R2_ENDPOINT is missing host authority".into(),
+            ));
+        }
+        let origin = format!("{}://{}", scheme, host_header);
+
+        let bucket = raw_bucket.trim().trim_matches('/').to_string();
+        let prefix = std::env::var("SUTRA_R2_PREFIX")
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('/')
+            .to_string();
+        let region = std::env::var("SUTRA_R2_REGION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_REGION.to_string());
+        let auto_restore = env_flag_true("SUTRA_R2_AUTO_RESTORE");
+        let sync_interval_secs = std::env::var("SUTRA_R2_SYNC_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_SYNC_INTERVAL_SECS);
+
+        Ok(Some(Self {
+            origin,
+            host_header: host_header.to_string(),
+            base_path: base_path_raw.to_string(),
+            bucket,
+            access_key_id: raw_key.trim().to_string(),
+            secret_access_key: raw_secret.trim().to_string(),
+            prefix,
+            region,
+            auto_restore,
+            sync_interval_secs,
+        }))
+    }
+
+    #[inline]
+    pub fn collection_prefix(&self, collection: &str) -> String {
+        if self.prefix.is_empty() {
+            collection.to_string()
+        } else {
+            format!("{}/{}", self.prefix, collection)
+        }
+    }
+
+    #[inline]
+    pub fn manifest_key(&self, collection: &str) -> String {
+        format!("{}/MANIFEST.json", self.collection_prefix(collection))
+    }
+
+    #[inline]
+    pub fn segment_dir_prefix(&self, collection: &str, seg_dir_name: &str) -> String {
+        format!(
+            "{}/segments/{}/",
+            self.collection_prefix(collection),
+            seg_dir_name
+        )
+    }
+
+    #[inline]
+    pub fn segment_file_key(&self, collection: &str, seg_dir_name: &str, file_name: &str) -> String {
+        format!(
+            "{}/segments/{}/{}",
+            self.collection_prefix(collection),
+            seg_dir_name,
+            file_name
+        )
+    }
+
+    #[inline]
+    pub fn wal_dir_prefix(&self, collection: &str) -> String {
+        format!("{}/wal/", self.collection_prefix(collection))
+    }
+
+    #[inline]
+    pub fn wal_file_key(&self, collection: &str, file_name: &str) -> String {
+        format!("{}/wal/{}", self.collection_prefix(collection), file_name)
+    }
+
+    #[inline]
+    pub fn root_list_prefix(&self) -> String {
+        if self.prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.prefix)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum R2Error {
+    Config(String),
+    PreconditionFailed(String),
+    NotFound(String),
+    Http { status: u16, body: String },
+    Network(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for R2Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            R2Error::Config(m) => write!(f, "R2 config error: {}", m),
+            R2Error::PreconditionFailed(m) => write!(f, "R2 CAS precondition failed (412): {}", m),
+            R2Error::NotFound(m) => write!(f, "R2 object not found: {}", m),
+            R2Error::Http { status, body } => write!(f, "R2 HTTP {}: {}", status, body),
+            R2Error::Network(m) => write!(f, "R2 network error: {}", m),
+            R2Error::Storage(m) => write!(f, "R2 storage error: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for R2Error {}
+
+impl From<SutraError> for R2Error {
+    fn from(err: SutraError) -> Self {
+        R2Error::Storage(err.to_string())
+    }
+}
+
+impl From<std::io::Error> for R2Error {
+    fn from(err: std::io::Error) -> Self {
+        R2Error::Storage(err.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PutCondition {
+    None,
+    IfNoneMatchStar,
+    IfMatch(String),
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct R2CollectionStatus {
+    pub r2_synced_lsn: u64,
+    pub r2_last_sync_ts: u64,
+    pub generation: u64,
+    pub etag: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct R2BackupResult {
+    pub collection: String,
+    pub generation: u64,
+    pub synced_lsn: u64,
+    pub objects_uploaded: u64,
+    pub etag: String,
+    #[serde(skip)]
+    pub pruned_wal_names: Vec<String>,
+    #[serde(skip)]
+    pub removed_gc_ids: HashSet<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoredCollectionFiles {
+    pub manifest: CollectionManifest,
+    pub etag: Option<String>,
+    pub segments_restored: usize,
+    pub wal_files_restored: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteCatalogManifest {
+    pub name: String,
+    pub manifest: CollectionManifest,
+    pub etag: Option<String>,
+}
+
+pub struct R2Client {
+    config: R2Config,
+    http: Client,
+    status: StdMutex<HashMap<String, R2CollectionStatus>>,
+}
+
+impl R2Client {
+    pub fn from_env() -> Result<Option<Arc<Self>>, R2Error> {
+        let Some(cfg) = R2Config::from_env()? else {
+            return Ok(None);
+        };
+        Self::new(cfg).map(Some)
+    }
+
+    pub fn new(config: R2Config) -> Result<Arc<Self>, R2Error> {
+        let http = Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| R2Error::Config(format!("Failed to construct HTTP client: {}", e)))?;
+        Ok(Arc::new(Self {
+            config,
+            http,
+            status: StdMutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn config(&self) -> &R2Config {
+        &self.config
+    }
+
+    pub fn record_success(
+        &self,
+        collection: &str,
+        synced_lsn: u64,
+        generation: u64,
+        etag: Option<String>,
+        sync_ts: u64,
+    ) {
+        if let Ok(mut guard) = self.status.lock() {
+            let entry = guard.entry(collection.to_string()).or_default();
+            entry.r2_synced_lsn = entry.r2_synced_lsn.max(synced_lsn);
+            if sync_ts > 0 {
+                entry.r2_last_sync_ts = entry.r2_last_sync_ts.max(sync_ts);
+            }
+            entry.generation = entry.generation.max(generation);
+            if etag.is_some() {
+                entry.etag = etag;
+            }
+            entry.last_error = None;
+        }
+    }
+
+    pub fn record_error(&self, collection: &str, err: &str) {
+        if let Ok(mut guard) = self.status.lock() {
+            let entry = guard.entry(collection.to_string()).or_default();
+            entry.last_error = Some(err.to_string());
+        }
+    }
+
+    pub fn seed_status_from_manifest(&self, collection: &str, manifest: &CollectionManifest) {
+        if let Ok(mut guard) = self.status.lock() {
+            let entry = guard.entry(collection.to_string()).or_default();
+            entry.r2_synced_lsn = entry.r2_synced_lsn.max(manifest.remote_synced_lsn);
+            entry.generation = entry.generation.max(manifest.generation);
+            if entry.etag.is_none() {
+                entry.etag = manifest.remote_etag.clone();
+            }
+        }
+    }
+
+    pub fn get_status(&self, collection: &str) -> R2CollectionStatus {
+        self.status
+            .lock()
+            .ok()
+            .and_then(|g| g.get(collection).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn status_snapshot(&self) -> HashMap<String, R2CollectionStatus> {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn remove_status(&self, collection: &str) {
+        if let Ok(mut guard) = self.status.lock() {
+            guard.remove(collection);
+        }
+    }
+
+    fn build_object_canonical_uri(&self, key: Option<&str>) -> String {
+        let clean_bucket = pct_encode_component(&self.config.bucket);
+        let prefix = if self.config.base_path.is_empty() {
+            format!("/{}", clean_bucket)
+        } else {
+            format!(
+                "{}/{}",
+                pct_encode_path(&self.config.base_path),
+                clean_bucket
+            )
+        };
+        match key {
+            Some(k) if !k.is_empty() => format!("{}/{}", prefix, pct_encode_path(k.trim_start_matches('/'))),
+            _ => prefix,
+        }
+    }
+
+    fn sign_and_build(
+        &self,
+        method: Method,
+        canonical_uri: &str,
+        query: &[(&str, &str)],
+        payload: &[u8],
+        extra_headers: HeaderMap,
+    ) -> Result<reqwest::RequestBuilder, R2Error> {
+        let now_s = now_epoch_s();
+        let (date_stamp, amz_date) = format_amz_utc(now_s);
+        let payload_hash = hex_lower(&Sha256::digest(payload));
+
+        let mut encoded_query: Vec<(String, String)> = query
+            .iter()
+            .map(|(k, v)| (pct_encode_component(k), pct_encode_component(v)))
+            .collect();
+        encoded_query.sort();
+        let canonical_query = encoded_query
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let url = if canonical_query.is_empty() {
+            format!("{}{}", self.config.origin, canonical_uri)
+        } else {
+            format!("{}{}?{}", self.config.origin, canonical_uri, canonical_query)
+        };
+
+        let canonical_headers = format!(
+            "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+            self.config.host_header, payload_hash, amz_date
+        );
+        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+        let canonical_request = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            method.as_str(),
+            canonical_uri,
+            canonical_query,
+            canonical_headers,
+            signed_headers,
+            payload_hash
+        );
+        let scope = format!("{}/{}/s3/aws4_request", date_stamp, self.config.region);
+        let canon_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+            amz_date, scope, canon_hash
+        );
+
+        let k_secret = format!("AWS4{}", self.config.secret_access_key);
+        let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?;
+        let k_region = hmac_sha256(&k_date, self.config.region.as_bytes())?;
+        let k_service = hmac_sha256(&k_region, b"s3")?;
+        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+        let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+
+        let auth_hdr = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+            self.config.access_key_id, scope, signed_headers, signature
+        );
+
+        let mut headers = extra_headers;
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&auth_hdr)
+                .map_err(|e| R2Error::Config(format!("Invalid Auth header: {}", e)))?,
+        );
+        headers.insert(
+            "x-amz-date",
+            HeaderValue::from_str(&amz_date)
+                .map_err(|e| R2Error::Config(format!("Invalid x-amz-date header: {}", e)))?,
+        );
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_str(&payload_hash)
+                .map_err(|e| R2Error::Config(format!("Invalid sha256 header: {}", e)))?,
+        );
+
+        let mut req = self.http.request(method, url).headers(headers);
+        if !payload.is_empty() {
+            req = req.body(payload.to_vec());
+        }
+        Ok(req)
+    }
+
+    pub async fn head_object(&self, key: &str) -> Result<Option<String>, R2Error> {
+        let uri = self.build_object_canonical_uri(Some(key));
+        let req = self.sign_and_build(Method::HEAD, &uri, &[], &[], HeaderMap::new())?;
+        let resp = req.send().await.map_err(|e| R2Error::Network(e.to_string()))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let code = status.as_u16();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(R2Error::Http { status: code, body: txt });
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        Ok(Some(etag))
+    }
+
+    pub async fn get_object(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>, R2Error> {
+        let uri = self.build_object_canonical_uri(Some(key));
+        let req = self.sign_and_build(Method::GET, &uri, &[], &[], HeaderMap::new())?;
+        let resp = req.send().await.map_err(|e| R2Error::Network(e.to_string()))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let code = status.as_u16();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(R2Error::Http { status: code, body: txt });
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string());
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| R2Error::Network(e.to_string()))?;
+        Ok(Some((bytes.to_vec(), etag)))
+    }
+
+    pub async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        condition: PutCondition,
+    ) -> Result<String, R2Error> {
+        let uri = self.build_object_canonical_uri(Some(key));
+        let mut extra = HeaderMap::new();
+        if let Ok(ct) = HeaderValue::from_str(content_type) {
+            extra.insert("content-type", ct);
+        }
+        match condition {
+            PutCondition::None => {}
+            PutCondition::IfNoneMatchStar => {
+                extra.insert("if-none-match", HeaderValue::from_static("*"));
+            }
+            PutCondition::IfMatch(etag) => {
+                let hdr = HeaderValue::from_str(&etag)
+                    .map_err(|e| R2Error::Config(format!("Invalid ETag '{}': {}", etag, e)))?;
+                extra.insert("if-match", hdr);
+            }
+        }
+        let req = self.sign_and_build(Method::PUT, &uri, &[], &body, extra)?;
+        let resp = req.send().await.map_err(|e| R2Error::Network(e.to_string()))?;
+        let status = resp.status();
+        if status == StatusCode::PRECONDITION_FAILED {
+            let body_txt = resp.text().await.unwrap_or_default();
+            return Err(R2Error::PreconditionFailed(format!(
+                "CAS rejected for '{}': {}",
+                key, body_txt
+            )));
+        }
+        if !status.is_success() {
+            let code = status.as_u16();
+            let body_txt = resp.text().await.unwrap_or_default();
+            return Err(R2Error::Http {
+                status: code,
+                body: body_txt,
+            });
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        Ok(etag)
+    }
+
+    pub async fn delete_object(&self, key: &str) -> Result<(), R2Error> {
+        let uri = self.build_object_canonical_uri(Some(key));
+        let req = self.sign_and_build(Method::DELETE, &uri, &[], &[], HeaderMap::new())?;
+        let resp = req.send().await.map_err(|e| R2Error::Network(e.to_string()))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND || status == StatusCode::NO_CONTENT || status.is_success() {
+            return Ok(());
+        }
+        let code = status.as_u16();
+        let body_txt = resp.text().await.unwrap_or_default();
+        Err(R2Error::Http {
+            status: code,
+            body: body_txt,
+        })
+    }
+
+    pub async fn list_objects_v2(&self, prefix: &str) -> Result<Vec<String>, R2Error> {
+        let uri = self.build_object_canonical_uri(None);
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+
+        loop {
+            let mut query: Vec<(&str, &str)> = vec![("list-type", "2"), ("prefix", prefix)];
+            let token_owned = token.take();
+            if let Some(ref t) = token_owned {
+                query.push(("continuation-token", t.as_str()));
+            }
+            let req = self.sign_and_build(Method::GET, &uri, &query, &[], HeaderMap::new())?;
+            let resp = req.send().await.map_err(|e| R2Error::Network(e.to_string()))?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            if !status.is_success() {
+                let code = status.as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(R2Error::Http { status: code, body: txt });
+            }
+            let xml = resp.text().await.map_err(|e| R2Error::Network(e.to_string()))?;
+            // Parse only <Key> elements inside <Contents> blocks when present, falling back to <Key>.
+            if xml.contains("<Contents>") {
+                let mut rest = xml.as_str();
+                while let Some(c_start) = rest.find("<Contents>") {
+                    let after = &rest[c_start + "<Contents>".len()..];
+                    let Some(c_end) = after.find("</Contents>") else {
+                        break;
+                    };
+                    if let Some(k) = extract_first_xml_tag(&after[..c_end], "Key") {
+                        keys.push(k);
+                    }
+                    rest = &after[c_end + "</Contents>".len()..];
+                }
+            } else {
+                keys.extend(extract_xml_tag_values(&xml, "Key"));
+            }
+
+            let is_truncated = extract_first_xml_tag(&xml, "IsTruncated")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if !is_truncated {
+                break;
+            }
+            let next_tok = extract_first_xml_tag(&xml, "NextContinuationToken");
+            match next_tok {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => break,
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Uploads local immutable segments, versioned tombstones, and rotated WALs first,
+    /// then uploads `MANIFEST.json` last with S3 CAS (`If-Match` / `If-None-Match: *`).
+    /// Never acquires collection write locks across async HTTP requests.
+    pub async fn sync_collection_from_dir(
+        &self,
+        collection_name: &str,
+        data_dir: &Path,
+        force_manifest_check: bool,
+    ) -> Result<Option<R2BackupResult>, R2Error> {
+        let sutra_path = data_dir.join(format!("{}.sutra", collection_name));
+        let lsm_dir = lsm_dir_for_storage(&sutra_path);
+        let manifest_path = manifest_path_for(&lsm_dir);
+
+        let Some(local_manifest) = CollectionManifest::load(&manifest_path)? else {
+            return Ok(None);
+        };
+
+        let start_gen = local_manifest.generation;
+        let last_tracked = self.get_status(collection_name);
+        let wdir = wal_dir_for(&lsm_dir);
+        let rotated_wals = if wdir.is_dir() {
+            list_rotated_wals_sorted(&wdir)
+        } else {
+            Vec::new()
+        };
+
+        let mut has_unsynced_wal = false;
+        for (_, wpath) in &rotated_wals {
+            if let Ok((_, sum)) = replay_wal_file_readonly(wpath) {
+                if sum.max_lsn > local_manifest.remote_synced_lsn {
+                    has_unsynced_wal = true;
+                    break;
+                }
+            }
+        }
+        let now_s = now_epoch_s();
+        let has_expired_gc = local_manifest
+            .pending_gc_segments
+            .iter()
+            .any(|g| now_s >= g.gc_after_epoch_s);
+
+        if !force_manifest_check
+            && local_manifest.remote_etag.is_some()
+            && last_tracked.generation >= start_gen
+            && !has_unsynced_wal
+            && !has_expired_gc
+        {
+            return Ok(None);
+        }
+
+        let mut uploaded: u64 = 0;
+
+        // 1. Upload immutable segments & current versioned tombstones FIRST
+        for seg_meta in &local_manifest.segments {
+            let seg_dir = segments_dir_for(&lsm_dir).join(&seg_meta.dir_name);
+
+            let sutra_local = seg_dir.join("segment.sutra");
+            if !sutra_local.is_file() {
+                return Err(R2Error::Storage(format!(
+                    "Segment file '{}' disappeared before R2 upload",
+                    sutra_local.display()
+                )));
+            }
+            let sutra_key = self
+                .config
+                .segment_file_key(collection_name, &seg_meta.dir_name, "segment.sutra");
+            if self.head_object(&sutra_key).await?.is_none() {
+                let bytes = std::fs::read(&sutra_local)?;
+                let _ = self
+                    .put_object(&sutra_key, bytes, "application/octet-stream", PutCondition::None)
+                    .await?;
+                uploaded += 1;
+            }
+
+            let idx_local = seg_dir.join("segment.sutra.idx");
+            if idx_local.is_file() {
+                let idx_key = self.config.segment_file_key(
+                    collection_name,
+                    &seg_meta.dir_name,
+                    "segment.sutra.idx",
+                );
+                if self.head_object(&idx_key).await?.is_none() {
+                    let bytes = std::fs::read(&idx_local)?;
+                    let _ = self
+                        .put_object(&idx_key, bytes, "application/octet-stream", PutCondition::None)
+                        .await?;
+                    uploaded += 1;
+                }
+            }
+
+            let ver_tomb_name = tombstone_file_name(seg_meta.tombstone_version);
+            let ver_tomb_local = seg_dir.join(&ver_tomb_name);
+            if ver_tomb_local.is_file() {
+                let tkey = self.config.segment_file_key(
+                    collection_name,
+                    &seg_meta.dir_name,
+                    &ver_tomb_name,
+                );
+                if self.head_object(&tkey).await?.is_none() {
+                    let bytes = std::fs::read(&ver_tomb_local)?;
+                    let _ = self
+                        .put_object(&tkey, bytes, "application/octet-stream", PutCondition::None)
+                        .await?;
+                    uploaded += 1;
+                }
+            } else {
+                let legacy_local = seg_dir.join("tombstones.rb");
+                if legacy_local.is_file() {
+                    let tkey = self.config.segment_file_key(
+                        collection_name,
+                        &seg_meta.dir_name,
+                        "tombstones.rb",
+                    );
+                    if self.head_object(&tkey).await?.is_none() {
+                        let bytes = std::fs::read(&legacy_local)?;
+                        let _ = self
+                            .put_object(&tkey, bytes, "application/octet-stream", PutCondition::None)
+                            .await?;
+                        uploaded += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Upload rotated WAL files BEFORE MANIFEST.json
+        let mut max_wal_lsn: u64 = 0;
+        let mut uploaded_wal_meta: BTreeMap<String, u64> = BTreeMap::new();
+        for (_seq, wpath) in &rotated_wals {
+            let Some(fname) = wpath.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_valid_safe_filename(fname) {
+                continue;
+            }
+            let sum = match inspect_wal_file_strict(wpath) {
+                Ok(s) => s,
+                Err(_) => {
+                    let (_, s) = replay_wal_file_readonly(wpath)?;
+                    s
+                }
+            };
+            max_wal_lsn = max_wal_lsn.max(sum.max_lsn);
+            uploaded_wal_meta.insert(fname.to_string(), sum.max_lsn);
+            let wkey = self.config.wal_file_key(collection_name, fname);
+            if self.head_object(&wkey).await?.is_none() {
+                let bytes = std::fs::read(wpath)?;
+                let _ = self
+                    .put_object(&wkey, bytes, "application/octet-stream", PutCondition::None)
+                    .await?;
+                uploaded += 1;
+            }
+        }
+
+        // Re-check local manifest generation before committing CAS MANIFEST.json remotely
+        let latest_disk = CollectionManifest::load(&manifest_path)?
+            .ok_or_else(|| R2Error::Storage("MANIFEST.json removed mid-sync".into()))?;
+        if latest_disk.generation != start_gen {
+            return Err(R2Error::Storage(format!(
+                "Manifest generation advanced locally ({} -> {}) during upload; retry required",
+                start_gen, latest_disk.generation
+            )));
+        }
+
+        let target_synced_lsn = local_manifest
+            .remote_synced_lsn
+            .max(local_manifest.flushed_lsn)
+            .max(max_wal_lsn);
+
+        // Execute remote GC of superseded compacted segments whose grace window expired
+        let mut gc_removed_ids: HashSet<u64> = HashSet::new();
+        for gc in &local_manifest.pending_gc_segments {
+            if now_s >= gc.gc_after_epoch_s {
+                let seg_prefix = self
+                    .config
+                    .segment_dir_prefix(collection_name, &gc.dir_name);
+                if let Ok(keys) = self.list_objects_v2(&seg_prefix).await {
+                    let mut all_ok = true;
+                    for k in keys {
+                        if self.delete_object(&k).await.is_err() {
+                            all_ok = false;
+                        }
+                    }
+                    if all_ok {
+                        gc_removed_ids.insert(gc.segment_id);
+                    }
+                }
+            }
+        }
+
+        // 3. Upload MANIFEST.json LAST using S3 conditional CAS (If-Match / If-None-Match: *)
+        let mut remote_manifest = local_manifest.clone();
+        remote_manifest.remote_synced_lsn = target_synced_lsn;
+        remote_manifest.remote_etag = None;
+        if !gc_removed_ids.is_empty() {
+            remote_manifest
+                .pending_gc_segments
+                .retain(|g| !gc_removed_ids.contains(&g.segment_id));
+        }
+        let manifest_payload = serde_json::to_vec_pretty(&remote_manifest)
+            .map_err(|e| R2Error::Storage(e.to_string()))?;
+
+        let need_manifest_put = force_manifest_check
+            || local_manifest.remote_etag.is_none()
+            || uploaded > 0
+            || target_synced_lsn > local_manifest.remote_synced_lsn
+            || last_tracked.generation != start_gen
+            || !gc_removed_ids.is_empty();
+
+        let effective_etag = if need_manifest_put {
+            let cond = match local_manifest.remote_etag.as_deref() {
+                Some(etag) if !etag.trim().is_empty() => PutCondition::IfMatch(etag.to_string()),
+                _ => PutCondition::IfNoneMatchStar,
+            };
+            let mkey = self.config.manifest_key(collection_name);
+            let new_etag = self
+                .put_object(&mkey, manifest_payload, "application/json", cond)
+                .await?;
+            uploaded += 1;
+            new_etag
+        } else {
+            local_manifest.remote_etag.clone().unwrap_or_default()
+        };
+
+        // 4. Post-ACK local update & safe cleanup (only if disk generation still matches start_gen)
+        let mut post_local = CollectionManifest::load(&manifest_path)?
+            .unwrap_or_else(|| local_manifest.clone());
+        post_local.remote_synced_lsn = post_local.remote_synced_lsn.max(target_synced_lsn);
+        if !effective_etag.is_empty() {
+            post_local.remote_etag = Some(effective_etag.clone());
+        }
+        if !gc_removed_ids.is_empty() {
+            post_local
+                .pending_gc_segments
+                .retain(|g| !gc_removed_ids.contains(&g.segment_id));
+        }
+
+        // Prune local superseded versioned tombstones < synced version
+        let segs_root = segments_dir_for(&lsm_dir);
+        for seg_meta in &local_manifest.segments {
+            let seg_dir = segs_root.join(&seg_meta.dir_name);
+            let _ = prune_local_tombstones_below(&seg_dir, seg_meta.tombstone_version);
+        }
+
+        // Prune local rotated WALs whose wal_max_lsn <= min(flushed_lsn, remote_synced_lsn)
+        let mut removed_wal_names: Vec<String> = Vec::new();
+        if wdir.is_dir() {
+            let mut removed_set: HashSet<String> = HashSet::new();
+            for (_seq, wpath) in list_rotated_wals_sorted(&wdir) {
+                let Some(fname) = wpath.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let w_max = uploaded_wal_meta
+                    .get(fname)
+                    .copied()
+                    .or_else(|| {
+                        post_local
+                            .wal_files
+                            .iter()
+                            .find(|w| w.file_name == fname)
+                            .map(|w| w.max_lsn)
+                    })
+                    .unwrap_or(u64::MAX);
+                if w_max > 0
+                    && w_max <= post_local.flushed_lsn
+                    && w_max <= post_local.remote_synced_lsn
+                    && std::fs::remove_file(&wpath).is_ok()
+                {
+                    removed_set.insert(fname.to_string());
+                }
+            }
+            if !removed_set.is_empty() {
+                post_local
+                    .wal_files
+                    .retain(|w| !removed_set.contains(&w.file_name));
+                removed_wal_names = removed_set.into_iter().collect();
+            }
+        }
+
+        // Persist updated remote_etag / remote_synced_lsn without advancing generation
+        if post_local.generation == start_gen {
+            post_local.save_atomic(&manifest_path)?;
+        }
+
+        let ts = now_epoch_s();
+        self.record_success(
+            collection_name,
+            post_local.remote_synced_lsn,
+            start_gen,
+            post_local.remote_etag.clone(),
+            ts,
+        );
+
+        Ok(Some(R2BackupResult {
+            collection: collection_name.to_string(),
+            generation: start_gen,
+            synced_lsn: post_local.remote_synced_lsn,
+            objects_uploaded: uploaded,
+            etag: effective_etag,
+            pruned_wal_names: removed_wal_names,
+            removed_gc_ids: gc_removed_ids,
+        }))
+    }
+
+    /// Lists `<prefix>/*/MANIFEST.json` on R2 and fetches each collection's manifest into cold catalog metadata.
+    pub async fn list_remote_collections(&self) -> Result<Vec<RemoteCatalogManifest>, R2Error> {
+        let root_prefix = self.config.root_list_prefix();
+        let all_keys = self.list_objects_v2(&root_prefix).await?;
+        let mut names = HashSet::new();
+        for key in all_keys {
+            let trimmed = key.strip_prefix(&root_prefix).unwrap_or(key.as_str());
+            if let Some(col_name) = trimmed.strip_suffix("/MANIFEST.json") {
+                if !col_name.contains('/') && validate_collection_name(col_name).is_ok() {
+                    names.insert(col_name.to_string());
+                }
+            }
+        }
+        let mut sorted: Vec<String> = names.into_iter().collect();
+        sorted.sort();
+
+        let mut out = Vec::with_capacity(sorted.len());
+        for col_name in sorted {
+            let mkey = self.config.manifest_key(&col_name);
+            let Some((bytes, etag)) = self.get_object(&mkey).await? else {
+                continue;
+            };
+            let mut manifest = CollectionManifest::from_bytes(&bytes)?;
+            manifest.remote_etag = etag.clone();
+            self.seed_status_from_manifest(&col_name, &manifest);
+            out.push(RemoteCatalogManifest {
+                name: col_name,
+                manifest,
+                etag,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Downloads `<prefix>/<collection>/MANIFEST.json`, all referenced segments, tombstones, and trailing WALs,
+    /// verifies every CRC32 checksum, and stages atomically into `<data_dir>`.
+    /// Caller must hold `per_collection_lock(collection_name)` and ensure resident handle is closed first.
+    pub async fn restore_collection_into_dir(
+        &self,
+        collection_name: &str,
+        data_dir: &Path,
+    ) -> Result<RestoredCollectionFiles, R2Error> {
+        validate_collection_name(collection_name)?;
+        std::fs::create_dir_all(data_dir)?;
+
+        let mkey = self.config.manifest_key(collection_name);
+        let Some((manifest_bytes, etag)) = self.get_object(&mkey).await? else {
+            return Err(R2Error::NotFound(format!(
+                "No R2 MANIFEST.json found at key '{}'",
+                mkey
+            )));
+        };
+
+        let mut manifest = CollectionManifest::from_bytes(&manifest_bytes)?;
+        manifest.remote_etag = etag.clone();
+        manifest.ensure_writer_identity();
+
+        let staging_root = data_dir.join(format!(
+            ".tmp_restore_{}_{}_{}",
+            collection_name,
+            std::process::id(),
+            now_epoch_s()
+        ));
+        if staging_root.exists() {
+            let _ = std::fs::remove_dir_all(&staging_root);
+        }
+        std::fs::create_dir_all(&staging_root)?;
+
+        let res = self
+            .stage_restore_files(collection_name, &staging_root, &mut manifest)
+            .await;
+
+        let (segments_restored, wal_files_restored) = match res {
+            Ok(counts) => counts,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging_root);
+                return Err(e);
+            }
+        };
+
+        let final_sutra = data_dir.join(format!("{}.sutra", collection_name));
+        let final_lsm = lsm_dir_for_storage(&final_sutra);
+        let staging_lsm = staging_root.join(format!("{}.lsm", collection_name));
+
+        // Clean any leftover local files for this collection before renaming staged LSM tree into place
+        for p in [
+            final_sutra.clone(),
+            data_dir.join(format!("{}.sutra.idx", collection_name)),
+            data_dir.join(format!("{}.wal", collection_name)),
+            data_dir.join(format!("{}.tmp", collection_name)),
+        ] {
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        if final_lsm.exists() {
+            std::fs::remove_dir_all(&final_lsm)?;
+        }
+        std::fs::rename(&staging_lsm, &final_lsm)?;
+        sync_dir(data_dir)?;
+        let _ = std::fs::remove_dir_all(&staging_root);
+
+        let sync_ts = now_epoch_s();
+        self.record_success(
+            collection_name,
+            manifest.remote_synced_lsn.max(manifest.flushed_lsn),
+            manifest.generation,
+            etag.clone(),
+            sync_ts,
+        );
+
+        Ok(RestoredCollectionFiles {
+            manifest,
+            etag,
+            segments_restored,
+            wal_files_restored,
+        })
+    }
+
+    async fn stage_restore_files(
+        &self,
+        collection_name: &str,
+        staging_root: &Path,
+        manifest: &mut CollectionManifest,
+    ) -> Result<(usize, usize), R2Error> {
+        let staging_lsm = staging_root.join(format!("{}.lsm", collection_name));
+        let segs_root = segments_dir_for(&staging_lsm);
+        let wal_root = wal_dir_for(&staging_lsm);
+        std::fs::create_dir_all(&segs_root)?;
+        std::fs::create_dir_all(&wal_root)?;
+
+        // 1. Download and CRC-verify every segment referenced by MANIFEST.json
+        for seg_meta in &manifest.segments {
+            let seg_dir = segs_root.join(&seg_meta.dir_name);
+            std::fs::create_dir_all(&seg_dir)?;
+
+            // segment.sutra
+            let skey = self.config.segment_file_key(
+                collection_name,
+                &seg_meta.dir_name,
+                "segment.sutra",
+            );
+            let Some((sutra_bytes, _)) = self.get_object(&skey).await? else {
+                return Err(R2Error::NotFound(format!(
+                    "Missing segment object '{}'",
+                    skey
+                )));
+            };
+            if seg_meta.sutra_crc32 != 0 && bytes_crc32(&sutra_bytes) != seg_meta.sutra_crc32 {
+                return Err(R2Error::Storage(format!(
+                    "Segment '{}' segment.sutra CRC32 verification failed during restore",
+                    seg_meta.dir_name
+                )));
+            }
+            write_synced_bytes(&seg_dir.join("segment.sutra"), &sutra_bytes)?;
+
+            // segment.sutra.idx
+            let ikey = self.config.segment_file_key(
+                collection_name,
+                &seg_meta.dir_name,
+                "segment.sutra.idx",
+            );
+            match self.get_object(&ikey).await? {
+                Some((idx_bytes, _)) => {
+                    if seg_meta.idx_crc32 != 0 && bytes_crc32(&idx_bytes) != seg_meta.idx_crc32 {
+                        return Err(R2Error::Storage(format!(
+                            "Segment '{}' segment.sutra.idx CRC32 verification failed during restore",
+                            seg_meta.dir_name
+                        )));
+                    }
+                    write_synced_bytes(&seg_dir.join("segment.sutra.idx"), &idx_bytes)?;
+                }
+                None if seg_meta.idx_crc32 != 0 => {
+                    return Err(R2Error::NotFound(format!(
+                        "Missing segment index object '{}'",
+                        ikey
+                    )));
+                }
+                None => {}
+            }
+
+            // tombstones_vNNNN.rb (with fallback to legacy tombstones.rb only when unversioned & unchecksummed)
+            let tomb_name = tombstone_file_name(seg_meta.tombstone_version);
+            let tkey = self.config.segment_file_key(
+                collection_name,
+                &seg_meta.dir_name,
+                &tomb_name,
+            );
+            if let Some((tomb_bytes, _)) = self.get_object(&tkey).await? {
+                let (_bm, tcrc) = parse_and_verify_versioned_tombstones(&tomb_bytes)?;
+                if seg_meta.tombstone_crc32 != 0 && tcrc != seg_meta.tombstone_crc32 {
+                    return Err(R2Error::Storage(format!(
+                        "Segment '{}' {} CRC32 disagrees with MANIFEST during restore",
+                        seg_meta.dir_name, tomb_name
+                    )));
+                }
+                write_synced_bytes(&seg_dir.join(&tomb_name), &tomb_bytes)?;
+            } else if seg_meta.tombstone_version == 0 && seg_meta.tombstone_crc32 == 0 {
+                let lkey = self.config.segment_file_key(
+                    collection_name,
+                    &seg_meta.dir_name,
+                    "tombstones.rb",
+                );
+                if let Some((lbytes, _)) = self.get_object(&lkey).await? {
+                    write_synced_bytes(&seg_dir.join("tombstones.rb"), &lbytes)?;
+                }
+            } else {
+                return Err(R2Error::NotFound(format!(
+                    "Missing versioned tombstone object '{}'",
+                    tkey
+                )));
+            }
+
+            verify_segment_files_crc(&seg_dir, seg_meta)?;
+            sync_dir(&seg_dir)?;
+        }
+
+        // 2. Pull trailing rotated WALs (wal_*.swb2 with max_lsn > manifest.flushed_lsn) and verify every CRC32
+        let wprefix = self.config.wal_dir_prefix(collection_name);
+        let wal_keys = self.list_objects_v2(&wprefix).await?;
+        let mut parsed_wals: Vec<(u64, String, String)> = Vec::new();
+        for key in wal_keys {
+            let fname = key
+                .strip_prefix(&wprefix)
+                .unwrap_or(key.as_str())
+                .to_string();
+            if let Some(seq) = parse_wal_seq(&fname) {
+                parsed_wals.push((seq, key, fname));
+            }
+        }
+        parsed_wals.sort_by_key(|(seq, _, _)| *seq);
+
+        let mut kept_wals = Vec::new();
+        let mut wal_files_restored = 0usize;
+        for (seq, key, fname) in parsed_wals {
+            manifest.next_wal_seq = manifest.next_wal_seq.max(seq.saturating_add(1));
+            let Some((wbytes, _)) = self.get_object(&key).await? else {
+                continue;
+            };
+            let actual_crc = bytes_crc32(&wbytes);
+            if let Some(meta_wal) = manifest.wal_files.iter().find(|w| w.file_name == fname) {
+                if meta_wal.crc32 != 0 && actual_crc != meta_wal.crc32 {
+                    return Err(R2Error::Storage(format!(
+                        "WAL '{}' CRC32 mismatch during R2 restore",
+                        fname
+                    )));
+                }
+            }
+            let wpath = wal_root.join(&fname);
+            write_synced_bytes(&wpath, &wbytes)?;
+            let sum = inspect_wal_file_strict(&wpath)?;
+            let needs_replay = sum.max_lsn > manifest.flushed_lsn
+                || (sum.count > 0 && sum.max_lsn == 0 && manifest.flushed_lsn == 0);
+            if needs_replay {
+                wal_files_restored += 1;
+                kept_wals.push(crate::storage::RotatedWalMeta {
+                    file_name: fname,
+                    min_lsn: sum.min_lsn,
+                    max_lsn: sum.max_lsn,
+                    crc32: actual_crc,
+                    size_bytes: wbytes.len() as u64,
+                });
+            } else {
+                let _ = std::fs::remove_file(&wpath);
+            }
+        }
+        manifest.wal_files = kept_wals;
+        manifest.save_atomic(manifest_path_for(&staging_lsm))?;
+        sync_dir(&staging_lsm)?;
+        sync_dir(&segs_root)?;
+        sync_dir(&wal_root)?;
+
+        Ok((manifest.segments.len(), wal_files_restored))
+    }
+}
+
+fn write_synced_bytes(path: &Path, data: &[u8]) -> Result<(), SutraError> {
+    atomic_write_with(path, 64 * 1024, |writer| {
+        writer.write_all(data)?;
+        Ok(())
+    })
+}
+
+fn prune_local_tombstones_below(seg_dir: &Path, keep_min_version: u64) -> usize {
+    if !seg_dir.is_dir() || keep_min_version == 0 {
+        return 0;
+    }
+    let mut removed = 0usize;
+    if let Ok(entries) = std::fs::read_dir(seg_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname == "tombstones.rb" {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            } else if let Some(stem) = fname
+                .strip_prefix("tombstones_v")
+                .and_then(|s| s.strip_suffix(".rb"))
+            {
+                if let Ok(v) = stem.parse::<u64>() {
+                    if v < keep_min_version && std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Validates and updates `NativeCollection::lsm_manifest` with R2 ACK metadata without blocking network I/O.
+pub fn refresh_collection_r2_ack(
+    col: &mut crate::collection::NativeCollection,
+    expected_generation: u64,
+    remote_synced_lsn: u64,
+    remote_etag: Option<&str>,
+    wal_names_to_prune: &[String],
+    removed_gc_ids: &HashSet<u64>,
+) {
+    let Some(ref mut m) = col.lsm_manifest else {
+        return;
+    };
+    if m.generation != expected_generation {
+        return;
+    }
+    m.remote_synced_lsn = m.remote_synced_lsn.max(remote_synced_lsn);
+    if let Some(etag) = remote_etag {
+        if !etag.is_empty() {
+            m.remote_etag = Some(etag.to_string());
+        }
+    }
+    if !wal_names_to_prune.is_empty() {
+        m.wal_files.retain(|w| !wal_names_to_prune.contains(&w.file_name));
+    }
+    if !removed_gc_ids.is_empty() {
+        m.pending_gc_segments
+            .retain(|g| !removed_gc_ids.contains(&g.segment_id));
+    }
+}

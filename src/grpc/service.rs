@@ -171,6 +171,17 @@ impl SutraGrpcService {
         self.pool.flush_all_persistent().await;
     }
 
+    pub async fn hydrate_r2_catalog_if_empty(&self) -> usize {
+        self.pool.hydrate_r2_catalog_if_empty().await
+    }
+
+    pub fn spawn_r2_sync_worker(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
+        #[cfg(feature = "cloud-r2")]
+        self.pool.spawn_r2_sync_worker(shutdown);
+        #[cfg(not(feature = "cloud-r2"))]
+        let _ = shutdown;
+    }
+
     pub fn spawn_pool_reaper(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let pool = Arc::clone(&self.pool);
         tokio::spawn(async move {
@@ -509,6 +520,10 @@ impl SutraGrpcService {
                 .map(|d| crate::grpc::pool::compute_collection_disk_bytes(d, name))
                 .unwrap_or(0),
             namespace_doc_counts: std::collections::HashMap::new(),
+            remote_r2_pending: false,
+            r2_synced_lsn: 0,
+            r2_last_sync_ts: 0,
+            r2_generation: 0,
         };
 
         let _lease = self.pool.insert_new_collection(catalog_entry, col).await;

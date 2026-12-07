@@ -104,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let service = SutraGrpcService::new(Some(args.data_dir.clone()));
+    let hydrated_count = service.hydrate_r2_catalog_if_empty().await;
     let binds_non_loopback = !addr.ip().is_loopback()
         || bridge_listener
             .as_ref()
@@ -137,6 +138,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  Pool limit     : max_resident={} collections",
         service.pool().max_resident_collections()
     );
+    println!(
+        "  R2 durability  : {}{}",
+        if service.pool().r2_is_enabled() {
+            "Enabled"
+        } else {
+            "Disabled"
+        },
+        if hydrated_count > 0 {
+            format!(" (hydrated {} cold remote collections)", hydrated_count)
+        } else {
+            String::new()
+        }
+    );
     println!("  Protocol       : HTTP/2 gRPC Streaming over Protobuf (16 MiB cap)");
     println!("========================================================");
     let _ = std::io::stdout().flush();
@@ -151,6 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = shutdown_tx.send(true);
     });
 
+    service.spawn_r2_sync_worker(shutdown_rx.clone());
     if bridge_listener.is_none() {
         service.spawn_pool_reaper(shutdown_rx.clone());
     }

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "sutradb-core"
-version = "6.1.0"
+version = "6.2.0"
 description = "Embedded Rust + Python hybrid vector database (HNSW, BM25, WAND sparse, ColBERT) with AVX2/NEON SIMD, 32x BQ quantization, and sub-ms Roaring filtering."
 readme = "README.md"
 requires-python = ">=3.10"

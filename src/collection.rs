@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -23,15 +24,24 @@ use crate::index::hnsw::{
     BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
 };
 use crate::index::ivf::{auto_n_lists, IVFConfig, IVFIndex};
+use crate::storage::wal::{list_rotated_wals_sorted, replay_wal_file_readonly};
 use crate::storage::{
-    index_sidecar_path, lsm_dir_for_storage, manifest_path_for, segments_dir_for,
-    validate_collection_name, BinaryStorage, BinaryWalDoc, CollectionDirLock, CollectionManifest,
-    DecodedLsnWalRecord, IndexStorage, MmapVectorStorage, PersistedDocDirectory,
-    PersistedIndexes, SealedSegment, SegmentBuildConfig, SegmentMeta, SegmentQueryOutput,
-    SegmentQueryParams, WalRecord, WriteAheadLog, HEADER_MAGIC_V4, HEADER_SIZE,
+    index_sidecar_path, lsm_dir_for_storage, manifest_path_for, r2_gc_grace_secs,
+    r2_sync_configured_from_env, segments_dir_for, validate_collection_name, wal_dir_for,
+    BinaryStorage, BinaryWalDoc, CollectionDirLock, CollectionManifest, DecodedLsnWalRecord,
+    IndexStorage, MmapVectorStorage, PendingGcSegment, PersistedDocDirectory, PersistedIndexes,
+    RotatedWalMeta, SealedSegment, SegmentBuildConfig, SegmentMeta, SegmentQueryOutput,
+    SegmentQueryParams, WalRecord, WriteAheadLog, HEADER_MAGIC_V4, HEADER_SIZE, WAL_ROTATE_BYTES,
 };
 
 pub const DEFAULT_MEMTABLE_MAX_DOCS: usize = 50_000;
+
+fn current_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Tracks the authoritative storage location of an active document across memtable or sealed segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +518,7 @@ pub struct NativeCollection {
     pub(crate) dir_lock: Option<CollectionDirLock>,
     pub(crate) self_handle: Option<Weak<RwLock<NativeCollection>>>,
     pub(crate) managed_async_compaction: bool,
+    pub r2_sync_enabled: bool,
 }
 
 impl NativeCollection {
@@ -614,6 +625,7 @@ impl NativeCollection {
             dir_lock,
             self_handle: None,
             managed_async_compaction: false,
+            r2_sync_enabled: r2_sync_configured_from_env(),
         };
 
         if replay_wal {
@@ -624,6 +636,10 @@ impl NativeCollection {
 
     pub fn attach_weak_handle(&mut self, handle: Weak<RwLock<NativeCollection>>) {
         self.self_handle = Some(handle);
+    }
+
+    pub fn set_r2_sync_enabled(&mut self, enabled: bool) {
+        self.r2_sync_enabled = enabled;
     }
 
     pub fn set_managed_async_compaction(&mut self, managed: bool) {
@@ -1024,21 +1040,57 @@ impl NativeCollection {
 
     fn replay_wal_if_present(&mut self) -> Result<usize, SutraError> {
         let flushed_lsn = self.lsm_manifest.as_ref().map(|m| m.flushed_lsn).unwrap_or(0);
-        let lsn_records: Vec<DecodedLsnWalRecord> = match self.wal.as_mut() {
-            Some(w) => {
-                if flushed_lsn > 0 {
-                    w.set_min_next_lsn(flushed_lsn.saturating_add(1));
+        let mut combined: Vec<DecodedLsnWalRecord> = Vec::new();
+        let mut highest_seen = flushed_lsn;
+
+        if let Some(ref sp) = self.storage_path {
+            let wdir = wal_dir_for(&lsm_dir_for_storage(sp));
+            if wdir.is_dir() {
+                for (_seq, rot_path) in list_rotated_wals_sorted(&wdir) {
+                    let (recs, summary) = replay_wal_file_readonly(&rot_path)?;
+                    if summary.max_lsn > highest_seen {
+                        // Defer advancing highest_seen per record below to preserve order
+                    }
+                    for r in recs {
+                        if flushed_lsn > 0 && r.lsn > 0 && r.lsn <= flushed_lsn {
+                            continue;
+                        }
+                        if r.lsn > 0 && r.lsn <= highest_seen {
+                            continue;
+                        }
+                        if r.lsn > highest_seen {
+                            highest_seen = r.lsn;
+                        }
+                        combined.push(r);
+                    }
                 }
-                w.replay_binary_with_lsn()?
             }
-            None => return Ok(0),
-        };
-        let filtered: Vec<DecodedLsnWalRecord> = lsn_records
-            .into_iter()
-            .filter(|r| flushed_lsn == 0 || r.lsn == 0 || r.lsn > flushed_lsn)
-            .collect();
-        let count = filtered.len();
-        self.apply_decoded_lsn_wal_records(filtered)?;
+        }
+
+        if let Some(w) = self.wal.as_mut() {
+            if highest_seen > 0 {
+                w.set_min_next_lsn(highest_seen.saturating_add(1));
+            }
+            let active_records = w.replay_binary_with_lsn()?;
+            for r in active_records {
+                if flushed_lsn > 0 && r.lsn > 0 && r.lsn <= flushed_lsn {
+                    continue;
+                }
+                if r.lsn > 0 && r.lsn <= highest_seen {
+                    continue;
+                }
+                if r.lsn > highest_seen {
+                    highest_seen = r.lsn;
+                }
+                combined.push(r);
+            }
+            if highest_seen > 0 {
+                w.set_min_next_lsn(highest_seen.saturating_add(1));
+            }
+        }
+
+        let count = combined.len();
+        self.apply_decoded_lsn_wal_records(combined)?;
         Ok(count)
     }
 
@@ -1082,6 +1134,116 @@ impl NativeCollection {
         })
     }
 
+    fn next_rotated_wal_seq(manifest: Option<&CollectionManifest>, wdir: &Path) -> u64 {
+        let m_seq = manifest.map(|m| m.next_wal_seq).unwrap_or(1).max(1);
+        let disk_next = list_rotated_wals_sorted(wdir)
+            .last()
+            .map(|(s, _)| s.saturating_add(1))
+            .unwrap_or(1);
+        m_seq.max(disk_next)
+    }
+
+    /// Rotates active WAL entries into an immutable `<collection>.lsm/wal/wal_<NNNNNN>.swb2` file.
+    pub fn rotate_wal(&mut self) -> Result<Option<RotatedWalMeta>, SutraError> {
+        let Some(ref sp) = self.storage_path.clone() else {
+            return Ok(None);
+        };
+        if self.wal.is_none() {
+            return Ok(None);
+        }
+        if self.lsm_manifest.is_none() && sp.is_file() {
+            self.migrate_legacy_snapshot_to_segment()?;
+        }
+        let lsm_dir = lsm_dir_for_storage(sp);
+        let wdir = wal_dir_for(&lsm_dir);
+        let seq = Self::next_rotated_wal_seq(self.lsm_manifest.as_ref(), &wdir);
+        let rotated = match self.wal.as_mut() {
+            Some(w) => w.rotate_into_dir(&wdir, seq)?,
+            None => None,
+        };
+        let Some(rot_meta) = rotated else {
+            return Ok(None);
+        };
+        let mut manifest = self
+            .lsm_manifest
+            .clone()
+            .unwrap_or_else(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
+        manifest.dimension = self.dimension;
+        manifest.metric = self.metric.as_str().to_string();
+        manifest.enable_wal = Some(true);
+        manifest.next_wal_seq = seq.saturating_add(1);
+        manifest.wal_files.retain(|w| w.file_name != rot_meta.file_name);
+        manifest.wal_files.push(rot_meta.clone());
+        manifest.bump_generation();
+        manifest.ensure_writer_identity();
+        manifest.save_atomic(manifest_path_for(&lsm_dir))?;
+        self.lsm_manifest = Some(manifest);
+        Ok(Some(rot_meta))
+    }
+
+    fn maybe_rotate_wal_on_size(&mut self) -> Result<(), SutraError> {
+        let should_rotate = self
+            .wal
+            .as_ref()
+            .is_some_and(|w| w.exceeds_rotate_threshold(WAL_ROTATE_BYTES));
+        if should_rotate {
+            let _ = self.rotate_wal()?;
+        }
+        Ok(())
+    }
+
+    /// Deletes local rotated WAL files strictly covered by local flush AND (when R2 is configured) remote R2 sync.
+    pub fn prune_safe_rotated_wals(&mut self) -> Result<usize, SutraError> {
+        let Some(ref sp) = self.storage_path.clone() else {
+            return Ok(0);
+        };
+        let Some(ref mut manifest) = self.lsm_manifest else {
+            return Ok(0);
+        };
+        let lsm_dir = lsm_dir_for_storage(sp);
+        let wdir = wal_dir_for(&lsm_dir);
+        if !wdir.is_dir() {
+            return Ok(0);
+        }
+        let flushed_lsn = manifest.flushed_lsn;
+        let r2_gate = self.r2_sync_enabled;
+        let remote_synced = manifest.remote_synced_lsn;
+
+        let mut removed_names: HashSet<String> = HashSet::new();
+        for (_seq, path) in list_rotated_wals_sorted(&wdir) {
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let max_lsn = manifest
+                .wal_files
+                .iter()
+                .find(|w| w.file_name == fname)
+                .map(|w| w.max_lsn)
+                .or_else(|| {
+                    replay_wal_file_readonly(&path)
+                        .ok()
+                        .map(|(_, sum)| sum.max_lsn)
+                })
+                .unwrap_or(u64::MAX);
+            let safe_local = max_lsn > 0 && max_lsn <= flushed_lsn;
+            let safe_remote = !r2_gate || max_lsn <= remote_synced;
+            if safe_local && safe_remote && std::fs::remove_file(&path).is_ok() {
+                removed_names.insert(fname.to_string());
+            }
+        }
+
+        if !removed_names.is_empty() {
+            let before = manifest.wal_files.len();
+            manifest
+                .wal_files
+                .retain(|w| !removed_names.contains(&w.file_name));
+            if manifest.wal_files.len() != before {
+                manifest.save_atomic(manifest_path_for(&lsm_dir))?;
+            }
+        }
+        Ok(removed_names.len())
+    }
+
     fn sync_manifest_disk(&mut self) -> Result<(), SutraError> {
         let Some(ref sp) = self.storage_path else {
             return Ok(());
@@ -1089,15 +1251,47 @@ impl NativeCollection {
         let Some(ref mut manifest) = self.lsm_manifest else {
             return Ok(());
         };
+        let mut dirty = false;
+        let mut prune_targets: Vec<(Arc<SealedSegment>, u64)> = Vec::new();
         if let Ok(guard) = self.sealed.read() {
             for meta in &mut manifest.segments {
                 if let Some(seg) = guard.iter().find(|s| s.segment_id == meta.segment_id) {
-                    meta.tombstone_count = seg.tombstone_count();
+                    let tc = seg.tombstone_count();
+                    let tv = seg.tombstone_version();
+                    let tcrc = seg.tombstone_crc32();
+                    if meta.tombstone_count != tc
+                        || meta.tombstone_version != tv
+                        || meta.tombstone_crc32 != tcrc
+                    {
+                        dirty = true;
+                    }
+                    meta.tombstone_count = tc;
+                    meta.tombstone_version = tv;
+                    meta.tombstone_crc32 = tcrc;
+                    if meta.sutra_crc32 == 0 {
+                        meta.sutra_crc32 = seg.sutra_crc32;
+                    }
+                    if meta.idx_crc32 == 0 {
+                        meta.idx_crc32 = seg.idx_crc32;
+                    }
+                    if tv > 0 {
+                        prune_targets.push((Arc::clone(seg), tv));
+                    }
                 }
             }
         }
+        if dirty || manifest.generation == 0 {
+            manifest.bump_generation();
+        }
+        manifest.ensure_writer_identity();
         let lsm_dir = lsm_dir_for_storage(sp);
-        manifest.save_atomic(manifest_path_for(&lsm_dir))
+        manifest.save_atomic(manifest_path_for(&lsm_dir))?;
+        if !self.r2_sync_enabled {
+            for (seg, tv) in prune_targets {
+                let _ = seg.prune_tombstones_below(tv);
+            }
+        }
+        Ok(())
     }
 
     fn apply_decoded_lsn_wal_records(
@@ -1483,6 +1677,7 @@ impl NativeCollection {
                     self.memtable_min_lsn = lsn;
                 }
             }
+            self.maybe_rotate_wal_on_size()?;
         }
 
         // Phase 3: Commit in-memory mutations atomically into contiguous arenas
@@ -1743,6 +1938,7 @@ impl NativeCollection {
                 self.memtable_min_lsn = lsn;
             }
         }
+        self.maybe_rotate_wal_on_size()?;
 
         if let Some(target) = self.documents.get_mut_or_load(idx)? {
             target.metadata = new_metadata.clone();
@@ -1813,6 +2009,7 @@ impl NativeCollection {
                     self.memtable_min_lsn = lsn;
                 }
             }
+            self.maybe_rotate_wal_on_size()?;
         }
 
         let mut deleted_count = 0usize;
@@ -3988,10 +4185,28 @@ impl NativeCollection {
                 self.reset_memtable_state(true);
             }
             let max_lsn = self.current_lsn;
+            let lsm_dir = lsm_dir_for_storage(sp);
+            let wdir = wal_dir_for(&lsm_dir);
+            let mut rot_added: Option<(u64, RotatedWalMeta)> = None;
+            if let Some(ref mut wal) = self.wal {
+                if wal.pending_records() > 0 || wal.byte_len() > 0 {
+                    let seq = Self::next_rotated_wal_seq(self.lsm_manifest.as_ref(), &wdir);
+                    if let Some(rot) = wal.rotate_into_dir(&wdir, seq)? {
+                        rot_added = Some((seq, rot));
+                    }
+                }
+            }
             if let Some(ref mut manifest) = self.lsm_manifest {
                 manifest.flushed_lsn = manifest.flushed_lsn.max(max_lsn);
+                if let Some((seq, rot)) = rot_added {
+                    manifest.next_wal_seq = manifest.next_wal_seq.max(seq.saturating_add(1));
+                    manifest.wal_files.push(rot);
+                }
+                manifest.bump_generation();
+                manifest.ensure_writer_identity();
             }
             self.sync_manifest_disk()?;
+            self.prune_safe_rotated_wals()?;
             self.memtable_min_lsn = if max_lsn == 0 {
                 0
             } else {
@@ -3999,7 +4214,7 @@ impl NativeCollection {
             };
             if let Some(ref mut wal) = self.wal {
                 if max_lsn > 0 {
-                    wal.truncate_through_lsn(max_lsn)?;
+                    wal.set_min_next_lsn(max_lsn.saturating_add(1));
                 } else {
                     wal.clear()?;
                 }
@@ -4009,12 +4224,14 @@ impl NativeCollection {
 
         let lsm_dir = lsm_dir_for_storage(sp);
         let segs_dir = segments_dir_for(&lsm_dir);
+        let wdir = wal_dir_for(&lsm_dir);
         let mut manifest = self
             .lsm_manifest
             .clone()
             .unwrap_or_else(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
         manifest.dimension = self.dimension;
         manifest.metric = self.metric.as_str().to_string();
+        manifest.enable_wal = Some(self.wal.is_some());
 
         let seg_id = manifest.next_segment_id;
         manifest.next_segment_id = seg_id.saturating_add(1);
@@ -4074,8 +4291,19 @@ impl NativeCollection {
         };
 
         let (seg, seg_meta) = SealedSegment::write_segment(&segs_dir, docs, flat, cfg)?;
+        if let Some(ref mut wal) = self.wal {
+            if wal.pending_records() > 0 || wal.byte_len() > 0 {
+                let seq = Self::next_rotated_wal_seq(Some(&manifest), &wdir);
+                if let Some(rot) = wal.rotate_into_dir(&wdir, seq)? {
+                    manifest.next_wal_seq = seq.saturating_add(1);
+                    manifest.wal_files.push(rot);
+                }
+            }
+        }
         manifest.flushed_lsn = manifest.flushed_lsn.max(max_lsn);
         manifest.segments.push(seg_meta.clone());
+        manifest.bump_generation();
+        manifest.ensure_writer_identity();
         manifest.save_atomic(manifest_path_for(&lsm_dir))?;
 
         {
@@ -4106,8 +4334,11 @@ impl NativeCollection {
         self.lsm_manifest = Some(manifest);
 
         if let Some(ref mut wal) = self.wal {
-            wal.truncate_through_lsn(max_lsn)?;
+            if max_lsn > 0 {
+                wal.set_min_next_lsn(max_lsn.saturating_add(1));
+            }
         }
+        self.prune_safe_rotated_wals()?;
 
         if allow_auto_compact && self.should_auto_compact() {
             if let Some(arc) = self.self_handle.as_ref().and_then(|w| w.upgrade()) {
@@ -4232,8 +4463,11 @@ impl NativeCollection {
 
         let mut manifest = CollectionManifest::new(seg.dimension, seg.metric.as_str());
         manifest.next_segment_id = 1;
+        manifest.enable_wal = Some(self.wal.is_some());
         // seg_000000 came from pre-WAL base snapshot (LSN 0); uncheckpointed WAL records > 0 must still replay
         manifest.flushed_lsn = 0;
+        manifest.bump_generation();
+        manifest.ensure_writer_identity();
         manifest.segments.push(seg_meta.clone());
         manifest.save_atomic(&manifest_path)?;
 
@@ -4478,10 +4712,35 @@ impl NativeCollection {
 
         // Persist updated MANIFEST.json BEFORE mutating in-memory `sealed` / `doc_locator` or deleting old dirs
         let lsm_dir = lsm_dir_for_storage(sp);
+        let now_s = current_epoch_s();
+        let gc_after = now_s.saturating_add(r2_gc_grace_secs());
         let mut manifest_next = self
             .lsm_manifest
             .clone()
             .unwrap_or_else(|| CollectionManifest::new(self.dimension, self.metric.as_str()));
+        manifest_next.enable_wal = Some(self.wal.is_some());
+        for old_meta in manifest_next
+            .segments
+            .iter()
+            .filter(|m| replaced_set.contains(&m.segment_id))
+        {
+            if !manifest_next
+                .pending_gc_segments
+                .iter()
+                .any(|g| g.segment_id == old_meta.segment_id)
+            {
+                manifest_next.pending_gc_segments.push(PendingGcSegment {
+                    segment_id: old_meta.segment_id,
+                    dir_name: old_meta.dir_name.clone(),
+                    gc_after_epoch_s: gc_after,
+                });
+            }
+        }
+        if !self.r2_sync_enabled && manifest_next.remote_etag.is_none() {
+            manifest_next
+                .pending_gc_segments
+                .retain(|g| g.gc_after_epoch_s > now_s);
+        }
         manifest_next
             .segments
             .retain(|m| !replaced_set.contains(&m.segment_id));
@@ -4489,8 +4748,15 @@ impl NativeCollection {
             manifest_next.segments.push(new_seg.meta());
             manifest_next.segments.sort_by_key(|m| m.segment_id);
         }
+        manifest_next.bump_generation();
+        manifest_next.ensure_writer_identity();
         manifest_next.save_atomic(manifest_path_for(&lsm_dir))?;
         self.lsm_manifest = Some(manifest_next);
+        if !self.r2_sync_enabled {
+            if let Some((ref new_seg, _)) = built {
+                let _ = new_seg.prune_tombstones_below(new_seg.tombstone_version());
+            }
+        }
 
         let mut old_dirs: Vec<PathBuf> = Vec::new();
         {
@@ -5441,6 +5707,8 @@ impl NativeCollection {
             "memtable_documents": mem_active,
             "memtable_max_docs": self.memtable_max_docs,
             "flushed_lsn": self.lsm_manifest.as_ref().map(|m| m.flushed_lsn).unwrap_or(0),
+            "generation": self.lsm_manifest.as_ref().map(|m| m.generation).unwrap_or(0),
+            "remote_synced_lsn": self.lsm_manifest.as_ref().map(|m| m.remote_synced_lsn).unwrap_or(0),
             "current_lsn": self.current_lsn,
             "dimension": self.dimension,
             "metric": self.metric.as_str(),

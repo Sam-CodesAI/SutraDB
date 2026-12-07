@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
+#[cfg(feature = "cloud-r2")]
+use tokio::sync::Notify;
 use tonic::Status;
 
 use crate::collection::NativeCollection;
@@ -16,6 +18,10 @@ use crate::distance::Metric;
 use crate::error::SutraError;
 use crate::grpc::auth::ApiKeyPolicy;
 use crate::grpc::metrics::MetricsRegistry;
+#[cfg(feature = "cloud-r2")]
+use crate::storage::r2_sync::{
+    refresh_collection_r2_ack, R2BackupResult, R2Client, R2Error,
+};
 use crate::storage::{
     atomic_write_with, index_sidecar_path, lock_path_for_storage, lsm_dir_for_storage,
     manifest_path_for as lsm_manifest_path_for, SutraHeader, WriteAheadLog, HEADER_SIZE,
@@ -53,6 +59,10 @@ pub struct CatalogEntry {
     pub doc_count_hint: u64,
     pub disk_bytes_hint: u64,
     pub namespace_doc_counts: HashMap<String, u64>,
+    pub remote_r2_pending: bool,
+    pub r2_synced_lsn: u64,
+    pub r2_last_sync_ts: u64,
+    pub r2_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,6 +76,14 @@ pub struct TenantUsageEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CollectionR2UsageEntry {
+    pub collection: String,
+    pub generation: u64,
+    pub r2_synced_lsn: u64,
+    pub r2_last_sync_ts: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UsageSummary {
     pub tenants: Vec<TenantUsageEntry>,
     pub total_collections: u64,
@@ -73,6 +91,10 @@ pub struct UsageSummary {
     pub total_docs: u64,
     pub total_disk_bytes: u64,
     pub total_queries: u64,
+    pub r2_enabled: bool,
+    pub r2_synced_lsn: u64,
+    pub r2_last_sync_ts: u64,
+    pub r2_collections: Vec<CollectionR2UsageEntry>,
 }
 
 #[inline]
@@ -211,8 +233,8 @@ fn scan_cold_entry(dir: &Path, name: &str) -> Option<CatalogEntry> {
         .as_ref()
         .and_then(|m| Metric::from_str(&m.metric).ok())
         .unwrap_or(Metric::Cosine);
-    let enable_wal = meta_opt.as_ref().map(|m| m.enable_wal).unwrap_or(true);
-    let owner_tenant = meta_opt.as_ref().and_then(|m| m.owner_tenant.clone());
+    let mut enable_wal = meta_opt.as_ref().map(|m| m.enable_wal).unwrap_or(true);
+    let mut owner_tenant = meta_opt.as_ref().and_then(|m| m.owner_tenant.clone());
     let owner_key_id = meta_opt.as_ref().and_then(|m| m.owner_key_id.clone());
     let mut doc_count_hint = meta_opt.as_ref().and_then(|m| m.doc_count_hint).unwrap_or(0);
     let namespace_doc_counts = meta_opt
@@ -220,6 +242,8 @@ fn scan_cold_entry(dir: &Path, name: &str) -> Option<CatalogEntry> {
         .map(|m| m.namespace_doc_counts.clone())
         .unwrap_or_default();
 
+    let mut r2_synced_lsn = 0u64;
+    let mut r2_generation = 0u64;
     if let Some(ref lm) = lsm_opt {
         if dimension == 0 && lm.dimension > 0 {
             dimension = lm.dimension;
@@ -229,6 +253,16 @@ fn scan_cold_entry(dir: &Path, name: &str) -> Option<CatalogEntry> {
                 metric = m;
             }
         }
+        if meta_opt.is_none() {
+            if let Some(ew) = lm.enable_wal {
+                enable_wal = ew;
+            }
+        }
+        if owner_tenant.is_none() {
+            owner_tenant = lm.owner_tenant.clone();
+        }
+        r2_synced_lsn = lm.remote_synced_lsn;
+        r2_generation = lm.generation;
         let lsm_docs: u64 = lm.segments.iter().map(|s| s.active_count() as u64).sum();
         if doc_count_hint < lsm_docs {
             doc_count_hint = lsm_docs;
@@ -267,6 +301,10 @@ fn scan_cold_entry(dir: &Path, name: &str) -> Option<CatalogEntry> {
         doc_count_hint,
         disk_bytes_hint,
         namespace_doc_counts,
+        remote_r2_pending: false,
+        r2_synced_lsn,
+        r2_last_sync_ts: 0,
+        r2_generation,
     })
 }
 
@@ -313,7 +351,11 @@ pub(crate) fn recover_collection_from_dir(
                     .unwrap_or("cosine")
             };
             let metric = Metric::from_str(metric_str).unwrap_or(Metric::Cosine);
-            let enable_wal = manifest.as_ref().map(|m| m.enable_wal).unwrap_or(true);
+            let enable_wal = manifest
+                .as_ref()
+                .map(|m| m.enable_wal)
+                .or(lsm_m.enable_wal)
+                .unwrap_or(true);
             let mut col = NativeCollection::new_without_replay(
                 name.to_string(),
                 dim,
@@ -453,6 +495,10 @@ pub struct CollectionPool {
     idle_ttl: Option<Duration>,
     default_data_dir: Option<PathBuf>,
     metrics: Arc<MetricsRegistry>,
+    #[cfg(feature = "cloud-r2")]
+    r2: Option<Arc<R2Client>>,
+    #[cfg(feature = "cloud-r2")]
+    r2_sync_notify: Arc<Notify>,
 }
 
 impl CollectionPool {
@@ -516,6 +562,15 @@ impl CollectionPool {
             }
         }
 
+        #[cfg(feature = "cloud-r2")]
+        let r2 = match R2Client::from_env() {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("[SutraDB] Warning: R2 configuration error: {}", e);
+                None
+            }
+        };
+
         Arc::new(Self {
             catalog: RwLock::new(catalog),
             resident: StdMutex::new(ResidentState::new()),
@@ -528,7 +583,100 @@ impl CollectionPool {
             },
             default_data_dir,
             metrics,
+            #[cfg(feature = "cloud-r2")]
+            r2,
+            #[cfg(feature = "cloud-r2")]
+            r2_sync_notify: Arc::new(Notify::new()),
         })
+    }
+
+    pub fn r2_is_enabled(&self) -> bool {
+        #[cfg(feature = "cloud-r2")]
+        {
+            self.r2.is_some()
+        }
+        #[cfg(not(feature = "cloud-r2"))]
+        {
+            false
+        }
+    }
+
+    pub fn notify_r2_sync(&self) {
+        #[cfg(feature = "cloud-r2")]
+        if self.r2.is_some() {
+            self.r2_sync_notify.notify_one();
+        }
+    }
+
+    /// Populates the cold catalog from R2 `<prefix>/*/MANIFEST.json` on cold boot
+    /// when `SUTRA_R2_AUTO_RESTORE=true` and `default_data_dir` has no collections yet.
+    pub async fn hydrate_r2_catalog_if_empty(&self) -> usize {
+        #[cfg(feature = "cloud-r2")]
+        {
+            let Some(ref r2) = self.r2 else {
+                return 0;
+            };
+            if !r2.config().auto_restore {
+                return 0;
+            }
+            let Some(ref data_dir) = self.default_data_dir else {
+                return 0;
+            };
+            if !self.catalog.read().await.is_empty() {
+                return 0;
+            }
+            match r2.list_remote_collections().await {
+                Ok(remotes) => {
+                    let count = remotes.len();
+                    let mut cat = self.catalog.write().await;
+                    if !cat.is_empty() {
+                        return 0;
+                    }
+                    for rc in remotes {
+                        let dim = rc.manifest.dimension.max(1);
+                        let metric = Metric::from_str(&rc.manifest.metric).unwrap_or(Metric::Cosine);
+                        let doc_hint: u64 = rc
+                            .manifest
+                            .segments
+                            .iter()
+                            .map(|s| s.active_count() as u64)
+                            .sum();
+                        let synced_lsn = rc
+                            .manifest
+                            .remote_synced_lsn
+                            .max(rc.manifest.flushed_lsn);
+                        cat.insert(
+                            rc.name.clone(),
+                            CatalogEntry {
+                                name: rc.name,
+                                dimension: dim,
+                                metric,
+                                enable_wal: rc.manifest.enable_wal.unwrap_or(true),
+                                storage_dir: Some(data_dir.clone()),
+                                owner_tenant: rc.manifest.owner_tenant,
+                                owner_key_id: None,
+                                doc_count_hint: doc_hint,
+                                disk_bytes_hint: 0,
+                                namespace_doc_counts: HashMap::new(),
+                                remote_r2_pending: true,
+                                r2_synced_lsn: synced_lsn,
+                                r2_last_sync_ts: 0,
+                                r2_generation: rc.manifest.generation,
+                            },
+                        );
+                    }
+                    count
+                }
+                Err(e) => {
+                    eprintln!("[SutraDB] Warning: R2 cold catalog discovery failed: {}", e);
+                    0
+                }
+            }
+        }
+        #[cfg(not(feature = "cloud-r2"))]
+        {
+            0
+        }
     }
 
     pub fn max_resident_collections(&self) -> usize {
@@ -605,6 +753,11 @@ impl CollectionPool {
             .map(|p| p.to_path_buf());
         let doc_count_hint = col.count() as u64;
         let ns_counts = col.namespace_doc_counts();
+        let (r2_synced_lsn, r2_generation) = col
+            .lsm_manifest
+            .as_ref()
+            .map(|m| (m.remote_synced_lsn, m.generation))
+            .unwrap_or((0, 0));
         let pinned_in_memory = dir.is_none();
 
         let handle = Arc::new(RwLock::new(col));
@@ -620,6 +773,10 @@ impl CollectionPool {
             doc_count_hint,
             disk_bytes_hint: 0,
             namespace_doc_counts: ns_counts,
+            remote_r2_pending: false,
+            r2_synced_lsn,
+            r2_last_sync_ts: 0,
+            r2_generation,
         };
         if let Ok(mut cat) = self.catalog.try_write() {
             cat.insert(name.clone(), entry_meta);
@@ -649,6 +806,11 @@ impl CollectionPool {
                 .as_ref()
                 .and_then(|sp| sp.parent())
                 .map(|p| p.to_path_buf());
+            let (r2_lsn, r2_gen) = g
+                .lsm_manifest
+                .as_ref()
+                .map(|m| (m.remote_synced_lsn, m.generation))
+                .unwrap_or((0, 0));
             CatalogEntry {
                 name: name.clone(),
                 dimension: g.dimension,
@@ -660,6 +822,10 @@ impl CollectionPool {
                 doc_count_hint: g.count() as u64,
                 disk_bytes_hint: 0,
                 namespace_doc_counts: g.namespace_doc_counts(),
+                remote_r2_pending: false,
+                r2_synced_lsn: r2_lsn,
+                r2_last_sync_ts: 0,
+                r2_generation: r2_gen,
             }
         };
         let comp_flag = {
@@ -746,6 +912,43 @@ impl CollectionPool {
 
         let _ = self.evict_excess_or_idle(true).await;
 
+        #[cfg(feature = "cloud-r2")]
+        if catalog_entry.remote_r2_pending {
+            if let Some(ref r2) = self.r2 {
+                let restored = r2
+                    .restore_collection_into_dir(name, storage_dir)
+                    .await
+                    .map_err(|e| Box::new(Status::internal(format!(
+                        "Lazy R2 hydration failed for '{}': {}",
+                        name, e
+                    ))))?;
+                let meta_m = CollectionManifest {
+                    name: name.to_string(),
+                    dimension: restored.manifest.dimension,
+                    metric: restored.manifest.metric.clone(),
+                    enable_wal: restored.manifest.enable_wal.unwrap_or(true),
+                    owner_tenant: restored.manifest.owner_tenant.clone(),
+                    owner_key_id: None,
+                    doc_count_hint: Some(
+                        restored
+                            .manifest
+                            .segments
+                            .iter()
+                            .map(|s| s.active_count() as u64)
+                            .sum(),
+                    ),
+                    namespace_doc_counts: HashMap::new(),
+                };
+                let _ = write_collection_manifest_atomic(storage_dir, &meta_m);
+                let mut cat = self.catalog.write().await;
+                if let Some(ce) = cat.get_mut(name) {
+                    ce.remote_r2_pending = false;
+                    ce.r2_synced_lsn = restored.manifest.remote_synced_lsn.max(restored.manifest.flushed_lsn);
+                    ce.r2_generation = restored.manifest.generation;
+                }
+            }
+        }
+
         let dir_owned = storage_dir.clone();
         let name_owned = name.to_string();
         let loaded_opt = tokio::task::spawn_blocking(move || recover_collection_from_dir(&dir_owned, &name_owned))
@@ -766,6 +969,8 @@ impl CollectionPool {
         let dim_now = col.dimension;
         let metric_now = col.metric;
         let enable_wal_now = col.wal.is_some();
+        let col_gen_now = col.lsm_manifest.as_ref().map(|m| m.generation).unwrap_or(0);
+        let col_r2_lsn = col.lsm_manifest.as_ref().map(|m| m.remote_synced_lsn).unwrap_or(0);
 
         let comp_flag = Arc::clone(&col.compaction_in_flight);
         let handle = Arc::new(RwLock::new(col));
@@ -779,6 +984,9 @@ impl CollectionPool {
                 ce.doc_count_hint = doc_count_now;
                 ce.disk_bytes_hint = disk_now;
                 ce.namespace_doc_counts = ns_counts_now;
+                ce.remote_r2_pending = false;
+                ce.r2_generation = ce.r2_generation.max(col_gen_now);
+                ce.r2_synced_lsn = ce.r2_synced_lsn.max(col_r2_lsn);
             }
         }
 
@@ -814,12 +1022,22 @@ impl CollectionPool {
             .and_then(|sp| sp.parent())
             .map(|dir| compute_collection_disk_bytes(dir, name))
             .unwrap_or(0);
-        let mut cat = self.catalog.write().await;
-        if let Some(ce) = cat.get_mut(name) {
-            ce.doc_count_hint = count_now;
-            ce.disk_bytes_hint = disk_bytes;
-            ce.namespace_doc_counts = ns_counts;
+        let (r2_lsn, col_gen) = col
+            .lsm_manifest
+            .as_ref()
+            .map(|m| (m.remote_synced_lsn, m.generation))
+            .unwrap_or((0, 0));
+        {
+            let mut cat = self.catalog.write().await;
+            if let Some(ce) = cat.get_mut(name) {
+                ce.doc_count_hint = count_now;
+                ce.disk_bytes_hint = disk_bytes;
+                ce.namespace_doc_counts = ns_counts;
+                ce.r2_synced_lsn = ce.r2_synced_lsn.max(r2_lsn);
+                ce.r2_generation = ce.r2_generation.max(col_gen);
+            }
         }
+        self.notify_r2_sync();
     }
 
     /// Evicts any idle collections past `idle_ttl` and optionally trims down below `max_resident_collections`.
@@ -964,7 +1182,393 @@ impl CollectionPool {
             }
         }
         self.metrics.prune_collection(name);
+        #[cfg(feature = "cloud-r2")]
+        if let Some(ref r2) = self.r2 {
+            r2.remove_status(name);
+        }
         (storage_path, removed_from_catalog)
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    fn map_r2_err_to_status(err: R2Error) -> Status {
+        match err {
+            R2Error::PreconditionFailed(msg) => Status::aborted(msg),
+            R2Error::NotFound(msg) => Status::not_found(msg),
+            R2Error::Config(msg) => Status::failed_precondition(msg),
+            other => Status::internal(other.to_string()),
+        }
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub async fn backup_collection_to_r2(&self, name: &str) -> Result<R2BackupResult, Box<Status>> {
+        validate_collection_name(name).map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?;
+        let Some(ref r2) = self.r2 else {
+            return Err(Box::new(Status::failed_precondition(
+                "Cloudflare R2 backup is not configured (set SUTRA_R2_ENDPOINT, SUTRA_R2_BUCKET, SUTRA_R2_ACCESS_KEY_ID, SUTRA_R2_SECRET_ACCESS_KEY)",
+            )));
+        };
+
+        let lease = self.acquire_lease(name).await?;
+        let col_arc = Arc::clone(lease.handle());
+        let cat_entry = self.catalog.read().await.get(name).cloned();
+        let owner_tenant = cat_entry.as_ref().and_then(|c| c.owner_tenant.clone());
+        let owner_key_id = cat_entry.as_ref().and_then(|c| c.owner_key_id.clone());
+        let default_dir = self.default_data_dir.clone();
+        let col_name_owned = name.to_string();
+
+        // Phase 1: Flush memtable & rotate WAL cleanly under blocking write lock, then release lock before network I/O
+        let storage_dir: PathBuf = {
+            let mut col = Arc::clone(&col_arc).write_owned().await;
+            let ot = owner_tenant.clone();
+            let oki = owner_key_id.clone();
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, SutraError> {
+                if col.storage_path.is_none() {
+                    if let Some(ref d) = default_dir {
+                        col.storage_path = Some(sutra_path_for(d, &col_name_owned));
+                    } else {
+                        return Err(SutraError::InvalidHeader(
+                            "In-memory collection without storage directory cannot be backed up to R2".into(),
+                        ));
+                    }
+                }
+                if col.lsm_manifest.is_none()
+                    && col.storage_path.as_ref().is_some_and(|p| p.is_file())
+                {
+                    let _ = col.migrate_legacy_snapshot_to_segment()?;
+                }
+                let _ = col.flush_memtable_for_shutdown()?;
+                let _ = col.rotate_wal()?;
+                let sp = col.storage_path.clone().ok_or_else(|| {
+                    SutraError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "Missing storage_path",
+                    ))
+                })?;
+                if col.lsm_manifest.is_none() {
+                    let mut m = crate::storage::CollectionManifest::new(
+                        col.dimension,
+                        col.metric.as_str(),
+                    );
+                    m.enable_wal = Some(col.wal.is_some());
+                    m.owner_tenant = ot.clone();
+                    m.bump_generation();
+                    m.ensure_writer_identity();
+                    let lsm_dir = lsm_dir_for_storage(&sp);
+                    m.save_atomic(lsm_manifest_path_for(&lsm_dir))?;
+                    col.lsm_manifest = Some(m);
+                } else if let Some(ref mut m) = col.lsm_manifest {
+                    if ot.is_some() && m.owner_tenant != ot {
+                        m.owner_tenant = ot.clone();
+                        m.bump_generation();
+                        let lsm_dir = lsm_dir_for_storage(&sp);
+                        m.save_atomic(lsm_manifest_path_for(&lsm_dir))?;
+                    }
+                }
+                let _ = write_manifest_for_collection_with_meta(
+                    &col,
+                    ot.as_deref(),
+                    oki.as_deref(),
+                    true,
+                );
+                Ok(sp.parent().unwrap_or_else(|| Path::new(".")).to_path_buf())
+            })
+            .await
+            .map_err(|e| Box::new(Status::internal(format!("backup flush panicked: {}", e))))?
+            .map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?
+        };
+
+        // Phase 2: Hold per-collection async lock across HTTP uploads (never holding NativeCollection lock!)
+        let sync_lock = self.per_collection_lock(name).await;
+        let _guard = sync_lock.lock().await;
+
+        let mut last_err = None;
+        let mut synced_opt = None;
+        for attempt in 0..3 {
+            match r2.sync_collection_from_dir(name, &storage_dir, true).await {
+                Ok(Some(res)) => {
+                    synced_opt = Some(res);
+                    break;
+                }
+                Ok(None) => {
+                    last_err = Some(R2Error::Storage("Collection has no MANIFEST.json to upload".into()));
+                    break;
+                }
+                Err(e @ R2Error::PreconditionFailed(_)) => {
+                    r2.record_error(name, &e.to_string());
+                    return Err(Box::new(Self::map_r2_err_to_status(e)));
+                }
+                Err(e) => {
+                    let retryable = attempt < 2 && e.to_string().contains("generation advanced locally");
+                    r2.record_error(name, &e.to_string());
+                    last_err = Some(e);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let res = match synced_opt {
+            Some(r) => r,
+            None => {
+                let err = last_err.unwrap_or_else(|| R2Error::Storage("Unknown R2 sync error".into()));
+                return Err(Box::new(Self::map_r2_err_to_status(err)));
+            }
+        };
+
+        // Phase 3: Refresh in-memory manifest ACK metadata & catalog hints
+        {
+            let mut col = col_arc.write().await;
+            refresh_collection_r2_ack(
+                &mut col,
+                res.generation,
+                res.synced_lsn,
+                Some(&res.etag),
+                &res.pruned_wal_names,
+                &res.removed_gc_ids,
+            );
+            let st = r2.get_status(name);
+            let mut cat = self.catalog.write().await;
+            if let Some(ce) = cat.get_mut(name) {
+                ce.doc_count_hint = col.count() as u64;
+                ce.disk_bytes_hint = compute_collection_disk_bytes(&storage_dir, name);
+                ce.r2_synced_lsn = res.synced_lsn;
+                ce.r2_last_sync_ts = st.r2_last_sync_ts;
+                ce.r2_generation = res.generation;
+            }
+        }
+        Ok(res)
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub async fn restore_collection_from_r2(
+        &self,
+        name: &str,
+    ) -> Result<(u64, u64, usize), Box<Status>> {
+        validate_collection_name(name).map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?;
+        let Some(ref r2) = self.r2 else {
+            return Err(Box::new(Status::failed_precondition(
+                "Cloudflare R2 restore is not configured",
+            )));
+        };
+        let Some(ref data_dir) = self.default_data_dir else {
+            return Err(Box::new(Status::failed_precondition(
+                "Server has no default_data_dir for collection restore",
+            )));
+        };
+
+        let load_lock = self.per_collection_lock(name).await;
+        let _guard = load_lock.lock().await;
+
+        // Evict existing resident handle first so OS flock and mmaps are closed before swapping directory
+        let existing_resident = self
+            .resident
+            .lock()
+            .ok()
+            .and_then(|mut s| s.entries.remove(name).map(|e| e.handle));
+        if let Some(col_arc) = existing_resident {
+            let mut col = col_arc.write_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = col.close();
+            })
+            .await;
+        }
+
+        let restored = r2
+            .restore_collection_into_dir(name, data_dir)
+            .await
+            .map_err(|e| Box::new(Self::map_r2_err_to_status(e)))?;
+
+        let dir_owned = data_dir.clone();
+        let name_owned = name.to_string();
+        let col = tokio::task::spawn_blocking(move || recover_collection_from_dir(&dir_owned, &name_owned))
+            .await
+            .map_err(|e| Box::new(Status::internal(format!("Restore load panicked: {}", e))))?
+            .map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?
+            .ok_or_else(|| {
+                Box::new(Status::internal(format!(
+                    "Restored files for '{}' could not be opened",
+                    name
+                )))
+            })?;
+
+        let docs_restored = col.count() as u64;
+        let ns_counts = col.namespace_doc_counts();
+        let dim = col.dimension;
+        let metric = col.metric;
+        let enable_wal = col.wal.is_some();
+        let owner_tenant = restored.manifest.owner_tenant.clone();
+        let generation = restored.manifest.generation;
+        let synced_lsn = restored.manifest.remote_synced_lsn.max(restored.manifest.flushed_lsn);
+        let sync_ts = r2.get_status(name).r2_last_sync_ts;
+        let disk_bytes = compute_collection_disk_bytes(data_dir, name);
+        let _ = write_manifest_for_collection_with_meta(&col, owner_tenant.as_deref(), None, true);
+
+        let _ = self.evict_excess_or_idle(true).await;
+        let comp_flag = Arc::clone(&col.compaction_in_flight);
+        let handle = Arc::new(RwLock::new(col));
+
+        {
+            let mut cat = self.catalog.write().await;
+            cat.insert(
+                name.to_string(),
+                CatalogEntry {
+                    name: name.to_string(),
+                    dimension: dim,
+                    metric,
+                    enable_wal,
+                    storage_dir: Some(data_dir.clone()),
+                    owner_tenant,
+                    owner_key_id: None,
+                    doc_count_hint: docs_restored,
+                    disk_bytes_hint: disk_bytes,
+                    namespace_doc_counts: ns_counts,
+                    remote_r2_pending: false,
+                    r2_synced_lsn: synced_lsn,
+                    r2_last_sync_ts: sync_ts,
+                    r2_generation: generation,
+                },
+            );
+        }
+        if let Ok(mut state) = self.resident.lock() {
+            let seq = state.next_seq();
+            state.entries.insert(
+                name.to_string(),
+                ResidentEntry {
+                    handle,
+                    active_pins: Arc::new(AtomicUsize::new(0)),
+                    compaction_in_flight: comp_flag,
+                    last_accessed: Instant::now(),
+                    access_seq: seq,
+                    pinned_in_memory: false,
+                },
+            );
+        }
+
+        Ok((generation, docs_restored, restored.segments_restored))
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub fn spawn_r2_sync_worker(
+        self: &Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Some(ref r2) = self.r2 else {
+            return;
+        };
+        let pool = Arc::clone(self);
+        let r2 = Arc::clone(r2);
+        let notify = Arc::clone(&self.r2_sync_notify);
+        let base_interval = Duration::from_secs(r2.config().sync_interval_secs.max(1));
+
+        tokio::spawn(async move {
+            let mut backoff_secs: u64 = 0;
+            loop {
+                let wait_dur = if backoff_secs > 0 {
+                    Duration::from_secs(backoff_secs)
+                } else {
+                    base_interval
+                };
+                tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = notify.notified() => {
+                        // Brief debounce so fast write bursts batch cleanly into WAL rotation
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    _ = tokio::time::sleep(wait_dur) => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+
+                let names_dirs: Vec<(String, PathBuf)> = {
+                    let cat = pool.catalog.read().await;
+                    cat.iter()
+                        .filter(|(_, ce)| !ce.remote_r2_pending)
+                        .filter_map(|(n, ce)| ce.storage_dir.as_ref().map(|d| (n.clone(), d.clone())))
+                        .collect()
+                };
+
+                let mut any_error = false;
+                for (col_name, storage_dir) in names_dirs {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    let resident_handle = pool
+                        .resident
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.entries.get(&col_name).map(|e| Arc::clone(&e.handle)));
+                    if let Some(ref h) = resident_handle {
+                        let has_pending_wal = {
+                            let g = h.read().await;
+                            g.wal
+                                .as_ref()
+                                .is_some_and(|w| w.pending_records() > 0 || w.byte_len() > 0)
+                        };
+                        if has_pending_wal {
+                            let mut wguard = Arc::clone(h).write_owned().await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = wguard.rotate_wal();
+                            })
+                            .await;
+                        }
+                    }
+
+                    let lock = pool.per_collection_lock(&col_name).await;
+                    let Ok(_guard) = lock.try_lock() else {
+                        continue;
+                    };
+
+                    match r2.sync_collection_from_dir(&col_name, &storage_dir, false).await {
+                        Ok(Some(res)) => {
+                            if let Some(ref h) = resident_handle {
+                                let mut col = h.write().await;
+                                refresh_collection_r2_ack(
+                                    &mut col,
+                                    res.generation,
+                                    res.synced_lsn,
+                                    Some(&res.etag),
+                                    &res.pruned_wal_names,
+                                    &res.removed_gc_ids,
+                                );
+                            }
+                            let ts = r2.get_status(&col_name).r2_last_sync_ts;
+                            let mut cat = pool.catalog.write().await;
+                            if let Some(ce) = cat.get_mut(&col_name) {
+                                ce.r2_synced_lsn = res.synced_lsn;
+                                ce.r2_last_sync_ts = ts;
+                                ce.r2_generation = res.generation;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(R2Error::PreconditionFailed(msg)) => {
+                            eprintln!("[SutraDB] R2 CAS conflict for '{}' (aborted safely): {}", col_name, msg);
+                            r2.record_error(&col_name, &msg);
+                            any_error = true;
+                        }
+                        Err(e) => {
+                            r2.record_error(&col_name, &e.to_string());
+                            any_error = true;
+                        }
+                    }
+                }
+
+                backoff_secs = if any_error {
+                    if backoff_secs == 0 {
+                        1
+                    } else {
+                        (backoff_secs * 2).min(60)
+                    }
+                } else {
+                    0
+                };
+            }
+        });
     }
 
     pub async fn flush_all_persistent(&self) {
@@ -1073,8 +1677,31 @@ impl CollectionPool {
             .collect();
         names.sort();
 
+        #[cfg(feature = "cloud-r2")]
+        let r2_statuses = self.r2.as_ref().map(|r| r.status_snapshot()).unwrap_or_default();
+
         let mut out = Vec::with_capacity(names.len());
         for name in names {
+            let cat_entry = cat.get(&name);
+            #[cfg(feature = "cloud-r2")]
+            let st_r2 = r2_statuses.get(&name);
+            #[cfg(feature = "cloud-r2")]
+            let (r2_lsn, r2_ts) = (
+                st_r2
+                    .map(|s| s.r2_synced_lsn)
+                    .unwrap_or(0)
+                    .max(cat_entry.map_or(0, |ce| ce.r2_synced_lsn)),
+                st_r2
+                    .map(|s| s.r2_last_sync_ts)
+                    .unwrap_or(0)
+                    .max(cat_entry.map_or(0, |ce| ce.r2_last_sync_ts)),
+            );
+            #[cfg(not(feature = "cloud-r2"))]
+            let (r2_lsn, r2_ts) = (
+                cat_entry.map_or(0, |ce| ce.r2_synced_lsn),
+                cat_entry.map_or(0, |ce| ce.r2_last_sync_ts),
+            );
+
             if let Some(col_arc) = resident_handles.get(&name) {
                 let col = col_arc.read().await;
                 let st = col.stats();
@@ -1089,20 +1716,30 @@ impl CollectionPool {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let wal_pending = col.wal.as_ref().map_or(0, |w| w.pending_records());
+                let col_r2_lsn = col
+                    .lsm_manifest
+                    .as_ref()
+                    .map(|m| m.remote_synced_lsn)
+                    .unwrap_or(0)
+                    .max(r2_lsn);
                 out.push(crate::grpc::metrics::CollectionMetricSnapshot {
                     name,
                     documents: docs,
                     memory_bytes: vec_mem.saturating_add(hnsw_mem),
                     vector_memory_bytes: vec_mem,
                     wal_pending_records: wal_pending,
+                    r2_synced_lsn: col_r2_lsn,
+                    r2_last_sync_ts: r2_ts,
                 });
-            } else if let Some(ce) = cat.get(&name) {
+            } else if let Some(ce) = cat_entry {
                 out.push(crate::grpc::metrics::CollectionMetricSnapshot {
                     name,
                     documents: ce.doc_count_hint,
                     memory_bytes: 0,
                     vector_memory_bytes: 0,
                     wal_pending_records: 0,
+                    r2_synced_lsn: r2_lsn,
+                    r2_last_sync_ts: r2_ts,
                 });
             }
         }
@@ -1204,6 +1841,36 @@ impl CollectionPool {
             })
             .collect();
 
+        #[cfg(feature = "cloud-r2")]
+        let r2_statuses = self.r2.as_ref().map(|r| r.status_snapshot()).unwrap_or_default();
+        let mut max_r2_lsn = 0u64;
+        let mut max_r2_ts = 0u64;
+        let mut r2_collections = Vec::with_capacity(cat.len());
+        let mut sorted_names: Vec<&String> = cat.keys().collect();
+        sorted_names.sort();
+        for cname in sorted_names {
+            let ce = &cat[cname];
+            #[cfg(feature = "cloud-r2")]
+            let st_r2 = r2_statuses.get(cname);
+            #[cfg(feature = "cloud-r2")]
+            let (lsn, ts, col_gen) = (
+                st_r2.map_or(0, |s| s.r2_synced_lsn).max(ce.r2_synced_lsn),
+                st_r2.map_or(0, |s| s.r2_last_sync_ts).max(ce.r2_last_sync_ts),
+                st_r2.map_or(0, |s| s.generation).max(ce.r2_generation),
+            );
+            #[cfg(not(feature = "cloud-r2"))]
+            let (lsn, ts, col_gen) = (ce.r2_synced_lsn, ce.r2_last_sync_ts, ce.r2_generation);
+
+            max_r2_lsn = max_r2_lsn.max(lsn);
+            max_r2_ts = max_r2_ts.max(ts);
+            r2_collections.push(CollectionR2UsageEntry {
+                collection: cname.clone(),
+                generation: col_gen,
+                r2_synced_lsn: lsn,
+                r2_last_sync_ts: ts,
+            });
+        }
+
         UsageSummary {
             tenants,
             total_collections: cat.len() as u64,
@@ -1211,6 +1878,10 @@ impl CollectionPool {
             total_docs,
             total_disk_bytes: total_disk,
             total_queries,
+            r2_enabled: self.r2_is_enabled(),
+            r2_synced_lsn: max_r2_lsn,
+            r2_last_sync_ts: max_r2_ts,
+            r2_collections,
         }
     }
 }

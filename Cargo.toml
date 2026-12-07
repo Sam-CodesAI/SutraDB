@@ -1,6 +1,6 @@
 [package]
 name = "sutradb-core"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2021"
 authors = ["Samarth Nimangre <samarthknimangre@gmail.com>"]
 description = "Embedded Rust + Python hybrid vector database (HNSW, BM25, WAND sparse, ColBERT) with AVX2/NEON SIMD, 32x BQ quantization, and sub-ms Roaring filtering."
@@ -49,10 +49,14 @@ path = "src/bin/server.rs"
 [features]
 default = ["python"]
 python = ["dep:pyo3", "dep:numpy"]
+cloud-r2 = ["dep:reqwest", "dep:hmac", "dep:sha2"]
 
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"], optional = true }
 numpy = { version = "0.23", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
 rayon = "1.10"
 memmap2 = "0.9"
 serde = { version = "1.0", features = ["derive"] }

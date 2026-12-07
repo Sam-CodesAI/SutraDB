@@ -1571,6 +1571,73 @@ async fn route_request(
             )
         }
 
+        // POST /admin/backup/{collection}
+        ("POST", ["admin", "backup", name]) => {
+            if let Err(resp) = authorize_cluster_admin(service, &req.headers, audit) {
+                return resp;
+            }
+            #[cfg(feature = "cloud-r2")]
+            {
+                match service.pool().backup_collection_to_r2(name).await {
+                    Ok(res) => HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "collection": res.collection,
+                            "generation": res.generation,
+                            "synced_lsn": res.synced_lsn,
+                            "objects_uploaded": res.objects_uploaded,
+                            "etag": res.etag,
+                        }),
+                    ),
+                    Err(status) => {
+                        if status.code() == tonic::Code::Aborted {
+                            HttpResponse::error(412, status.message())
+                        } else {
+                            status_to_http(*status)
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "cloud-r2"))]
+            {
+                let _ = name;
+                HttpResponse::error(
+                    400,
+                    "Cloudflare R2 backup requires sutradb-server compiled with '--features cloud-r2'",
+                )
+            }
+        }
+
+        // POST /admin/restore/{collection}
+        ("POST", ["admin", "restore", name]) => {
+            if let Err(resp) = authorize_cluster_admin(service, &req.headers, audit) {
+                return resp;
+            }
+            #[cfg(feature = "cloud-r2")]
+            {
+                match service.pool().restore_collection_from_r2(name).await {
+                    Ok((generation, docs_restored, segments_restored)) => HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "collection": name,
+                            "generation": generation,
+                            "docs_restored": docs_restored,
+                            "segments_restored": segments_restored,
+                        }),
+                    ),
+                    Err(status) => status_to_http(*status),
+                }
+            }
+            #[cfg(not(feature = "cloud-r2"))]
+            {
+                let _ = name;
+                HttpResponse::error(
+                    400,
+                    "Cloudflare R2 restore requires sutradb-server compiled with '--features cloud-r2'",
+                )
+            }
+        }
+
         // GET /ui/stats (RBAC + tenant scoped without waking cold collections)
         ("GET", ["ui", "stats"]) => {
             let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, None, audit).await {
