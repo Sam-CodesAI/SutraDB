@@ -242,6 +242,7 @@ fn test_native_collection_full_lifecycle() {
 
     // Snapshot save & reload via zero-copy mmap
     col.save(None::<PathBuf>).unwrap();
+    drop(col);
 
     let mut loaded = NativeCollection::new(
         "test_col".to_string(),
@@ -903,6 +904,7 @@ fn test_metric_preservation_on_reload() {
     let vecs = vec![vec![1.0, 2.0, 3.0, 4.0]];
     col_euc.insert(docs, vecs).unwrap();
     col_euc.save::<PathBuf>(None).unwrap();
+    drop(col_euc);
 
     // Reload Euclidean collection
     let mut col_reloaded = NativeCollection::new(
@@ -938,6 +940,7 @@ fn test_metric_preservation_on_reload() {
     col_sq8.insert(docs_sq8, vec![vec![0.1, 0.2, 0.3, 0.4]]).unwrap();
     col_sq8.enable_sq8();
     col_sq8.save::<PathBuf>(None).unwrap();
+    drop(col_sq8);
 
     let mut col_sq8_reloaded = NativeCollection::new(
         "sq8_test".to_string(),
@@ -1580,6 +1583,7 @@ fn test_sq8_v4_negative_and_scaled_roundtrip_and_v3_backward_read() {
     col.enable_sq8();
     let (orig_min_val, orig_scale) = col.sq8_vectors.params[0];
     col.save::<PathBuf>(None).unwrap();
+    drop(col);
 
     // Verify file header is V4
     let mmap = MmapVectorStorage::open(&v4_path).unwrap();
@@ -1637,6 +1641,7 @@ fn test_sq8_v4_negative_and_scaled_roundtrip_and_v3_backward_read() {
         .unwrap();
     col_euc.enable_sq8();
     col_euc.save::<PathBuf>(None).unwrap();
+    drop(col_euc);
 
     let mut reloaded_euc = NativeCollection::new(
         "sq8_v4_euc".to_string(),
@@ -2486,6 +2491,7 @@ fn test_mmap_fp32_ram_eviction_on_quantization() {
     .unwrap();
     col.insert(docs, vecs.clone()).unwrap();
     col.save::<PathBuf>(None).unwrap();
+    drop(col);
 
     let mut reloaded = NativeCollection::new(
         "evict_col".to_string(),
@@ -2749,6 +2755,7 @@ fn test_instant_restart_preserves_hnsw_bq_pq() {
         .unwrap();
 
     col.save::<PathBuf>(None).unwrap();
+    drop(col);
     assert!(index_sidecar_path(&col_path).exists());
 
     // Cold reload into a brand-new NativeCollection without rebuilding HNSW, BQ, or PQ
@@ -2811,6 +2818,7 @@ fn test_instant_restart_preserves_hnsw_bq_pq() {
         .query(Some(&query_vec), None, None, None, None, None, 10, false, None, 60, 1.0, 1.0, 1.0, 1.0, false)
         .unwrap();
     bq_col.save::<PathBuf>(None).unwrap();
+    drop(bq_col);
 
     let mut bq_reloaded = NativeCollection::new(
         "bq_only".to_string(),
@@ -2879,6 +2887,7 @@ fn test_sidecar_ivf_colbert_corruption_and_legacy_fallback() {
         .query(Some(&q), None, None, None, None, None, 5, false, None, 60, 1.0, 1.0, 1.0, 1.0, true)
         .unwrap();
     col.save::<PathBuf>(None).unwrap();
+    drop(col);
 
     let idx_file = index_sidecar_path(&col_path);
     assert!(idx_file.exists());
@@ -2905,6 +2914,7 @@ fn test_sidecar_ivf_colbert_corruption_and_legacy_fallback() {
     );
 
     // Corrupt a payload byte inside .sutra.idx -> must error on section CRC32 mismatch
+    drop(reloaded);
     let mut raw_idx = std::fs::read(&idx_file).unwrap();
     let last = raw_idx.len() - 1;
     raw_idx[last] ^= 0xFF;
@@ -2918,6 +2928,7 @@ fn test_sidecar_ivf_colbert_corruption_and_legacy_fallback() {
     )
     .unwrap();
     assert!(corrupt_loader.load::<PathBuf>(None).is_err());
+    drop(corrupt_loader);
 
     // Remove .sutra.idx -> graceful legacy V2/V3/V4 load fallback still loads all docs
     std::fs::remove_file(&idx_file).unwrap();
@@ -3261,6 +3272,7 @@ fn test_v2_lazy_mmap_load_mutations_and_compact_roundtrip() {
     }))
     .unwrap();
     col.save::<PathBuf>(None).unwrap();
+    drop(col);
 
     // Verify SUTRAIDX v2 header written
     let idx_bytes = std::fs::read(index_sidecar_path(&col_path)).unwrap();
@@ -3387,6 +3399,7 @@ fn test_v2_lazy_mmap_load_mutations_and_compact_roundtrip() {
     // Compact + save + cold reload again
     reloaded.compact().unwrap();
     reloaded.save::<PathBuf>(None).unwrap();
+    drop(reloaded);
 
     let mut reloaded2 = NativeCollection::new(
         "lazy_v2".into(),
@@ -3442,6 +3455,7 @@ fn test_legacy_sutra_without_v2_sidecar_and_v1_sidecar_compat() {
     col.insert(docs, vecs.clone()).unwrap();
     col.build_hnsw(None).unwrap();
     col.save::<PathBuf>(None).unwrap();
+    drop(col);
 
     // 1. Delete .sutra.idx -> fallback loads legacy .sutra JSON + zero-copy mmap FP32 vectors cleanly
     let idx_path = index_sidecar_path(&col_path);
@@ -3477,6 +3491,7 @@ fn test_legacy_sutra_without_v2_sidecar_and_v1_sidecar_compat() {
         )
         .unwrap();
     assert_eq!(hits[0].id, "leg_3");
+    drop(no_idx);
 
     // 2. Write a minimal valid SUTRAIDX v1 sidecar (0 sections, version=1, matching header CRC)
     // and confirm v1 sidecar header is accepted with fallback document loading.

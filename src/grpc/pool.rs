@@ -269,21 +269,32 @@ fn scan_cold_entry(dir: &Path, name: &str) -> Option<CatalogEntry> {
         }
     } else if sutra_path.is_file() {
         // Inspect only the fixed 64-byte header without opening mmap or index sidecars.
+        let mut valid_sutra = false;
         if let Ok(mut f) = File::open(&sutra_path) {
             let mut hdr_buf = [0u8; HEADER_SIZE];
             if f.read_exact(&mut hdr_buf).is_ok() {
                 if let Ok(hdr) = SutraHeader::from_bytes(&hdr_buf) {
-                    if dimension == 0 && hdr.dimension > 0 {
-                        dimension = hdr.dimension as usize;
-                    }
-                    if let Ok(m) = Metric::from_str(&hdr.metric) {
-                        metric = m;
-                    }
-                    if doc_count_hint == 0 {
-                        doc_count_hint = hdr.doc_count as u64;
+                    if hdr.dimension > 0 {
+                        valid_sutra = true;
+                        if dimension == 0 {
+                            dimension = hdr.dimension as usize;
+                        }
+                        if let Ok(m) = Metric::from_str(&hdr.metric) {
+                            metric = m;
+                        }
+                        if doc_count_hint == 0 {
+                            doc_count_hint = hdr.doc_count as u64;
+                        }
                     }
                 }
             }
+        }
+        if !valid_sutra && meta_opt.is_none() && !wal_path_for(dir, name).is_file() {
+            eprintln!(
+                "[SutraDB] Skipping corrupt collection file '{}' during cold catalog scan",
+                sutra_path.display()
+            );
+            return None;
         }
     } else if meta_opt.is_none() && !wal_path_for(dir, name).is_file() {
         return None;

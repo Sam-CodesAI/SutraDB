@@ -1932,6 +1932,7 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
     assert_eq!(wr_priv, 403);
 
     // (d) /metrics emits standard Prometheus 0.0.4 histogram buckets, gauges, and counters
+    // Scoped reader-key sees public_docs metrics only (global cluster counters and private collections remain isolated)
     let (m_code, m_head, m_body) = http_json_with_headers(
         bridge_addr,
         "GET",
@@ -1953,8 +1954,6 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
         "sutradb_query_duration_seconds_count{collection=\"public_docs\",mode=\"hnsw\"} 1",
         "sutradb_query_duration_seconds_bucket{collection=\"public_docs\",mode=\"bm25\",le=\"+Inf\"} 1",
         "sutradb_query_duration_seconds_bucket{collection=\"public_docs\",mode=\"flat\",le=\"+Inf\"} 1",
-        "sutradb_ingest_documents_total 7",
-        "sutradb_errors_total ",
         "sutradb_collection_documents{collection=\"public_docs\"} 2",
         "sutradb_collection_memory_bytes{collection=\"public_docs\"}",
         "sutradb_wal_pending_records{collection=\"public_docs\"}",
@@ -1966,6 +1965,30 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
             metrics_txt
         );
     }
+    assert!(!metrics_txt.contains("sutradb_ingest_documents_total"));
+    assert!(!metrics_txt.contains("private_docs"));
+
+    // Cluster-admin key receives global cluster-wide ingest and error counters
+    let (admin_m_code, _, admin_m_body) = http_json_with_headers(
+        bridge_addr,
+        "GET",
+        "/metrics",
+        None,
+        &[("Authorization", "Bearer admin-secret")],
+    )
+    .await;
+    assert_eq!(admin_m_code, 200);
+    let admin_metrics_txt = String::from_utf8_lossy(&admin_m_body);
+    assert!(
+        admin_metrics_txt.contains("sutradb_ingest_documents_total 7"),
+        "Missing 'sutradb_ingest_documents_total 7' in Admin Prometheus output:\n{}",
+        admin_metrics_txt
+    );
+    assert!(
+        admin_metrics_txt.contains("sutradb_errors_total "),
+        "Missing 'sutradb_errors_total ' in Admin Prometheus output:\n{}",
+        admin_metrics_txt
+    );
 
     // (e) Embedded Workbench UI (/ui, /dashboard) is publicly accessible HTML on standalone sutradb-server,
     // while /ui/stats requires Read auth and enforces collection RBAC isolation.
