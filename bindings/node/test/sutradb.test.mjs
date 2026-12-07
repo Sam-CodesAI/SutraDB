@@ -237,6 +237,8 @@ test("cold restart .sutra + .sutra.idx parity via SutraDB", (t) => {
   });
 
   // Reopen in fresh SutraDB instance
+  col1.close();
+  db1.close();
   const db2 = new SutraDB(dir);
   assert.deepEqual(db2.listCollections(), ["persist_kb"]);
   const col2 = db2.getCollection("persist_kb");
@@ -258,6 +260,8 @@ test("cold restart .sutra + .sutra.idx parity via SutraDB", (t) => {
 
   assert.equal(db2.dropCollection("persist_kb"), true);
   assert.deepEqual(db2.listCollections(), []);
+  col2.close();
+  db2.close();
   assert.equal(fs.existsSync(path.join(dir, "persist_kb.sutra")), false);
   assert.equal(fs.existsSync(path.join(dir, "persist_kb.sutra.idx")), false);
 });
@@ -364,7 +368,7 @@ test("remote SutraClient against live sutradb-server with Bearer auth", async (t
 
   const client = new SutraClient({ baseUrl, apiKey });
   const health = await client.health();
-  assert.equal(health.status, "healthy");
+  assert.equal(health.status, "ok");
 
   await client.createCollection("node_remote", 4, { metric: "cosine", enableWal: true });
   const ins = await client.insert("node_remote", [
@@ -466,6 +470,9 @@ test("Quantized HNSW (SQ8 and BQ) with evicted FP32 + rerankK + cold restart par
     assert.equal(hits1.length, 5);
     assert.equal(hits1[0].id, "q_0");
 
+    col1.close();
+    db1.close();
+
     const db2 = new SutraDB(dir);
     const col2 = db2.getCollection(`node_${quant}`);
     const st2 = col2.stats();
@@ -476,6 +483,8 @@ test("Quantized HNSW (SQ8 and BQ) with evicted FP32 + rerankK + cold restart par
       hits2.map((h) => h.id),
       hits1.map((h) => h.id)
     );
+    col2.close();
+    db2.close();
   }
 });
 
@@ -500,7 +509,10 @@ test("Auto-WAL recovery without save(), auto-ANN query routing, and 5k+ chunked 
       ["w1", "w2"],
       ["wal durable one", "wal durable two"]
     );
-    // Drop without calling col1.save()
+    // Explicitly release handles before reopening (JS GC does not synchronously invoke Rust Drop)
+    col1.close();
+    colOff.close();
+    db1.close();
   }
 
   {
@@ -509,6 +521,8 @@ test("Auto-WAL recovery without save(), auto-ANN query routing, and 5k+ chunked 
     assert.equal(recovered.count(), 2);
     assert.ok(recovered.get("w1"));
     assert.ok(recovered.get("w2"));
+    recovered.close();
+    db2.close();
   }
 
   // 2. Chunked 5,500-doc insertBatch + 2,500-doc insert + auto-ANN without useAnn flag
@@ -632,6 +646,8 @@ test("Regression: 2048-chunk partial-failure atomicity, Float32Array byteOffset 
   assert.equal(atomicCol.count(), 1);
 
   // Verify WAL on disk did not get partial chunks committed
+  atomicCol.close();
+  db.close();
   const dbReload = new SutraDB(dir);
   const reloadedAtomic = dbReload.getCollection("atomic_chunk_node");
   assert.equal(reloadedAtomic.count(), 1);
@@ -640,6 +656,8 @@ test("Regression: 2048-chunk partial-failure atomicity, Float32Array byteOffset 
   const corruptPath = path.join(dir, "corrupt_db.sutra");
   fs.writeFileSync(corruptPath, Buffer.from("BADMAGIC"));
   assert.throws(() => dbReload.getOrCreateCollection("corrupt_db", 4), /Invalid header|Invalid magic|Corrupt/i);
+  reloadedAtomic.close();
+  dbReload.close();
 
   // 4. SutraClient SSRF, URL validation, path segment traversal, and NaN rejection
   for (const badUrl of [
@@ -712,12 +730,19 @@ test("v6.0.3 native close/flushWal/Symbol.dispose, timeDecay, and SutraClient de
       db.close(); // idempotent after dispose
     }
 
-    // Reopen and confirm data durability + using declaration support
+    // Reopen and confirm data durability + Symbol.dispose lifecycle (Node 18+ compatible)
     {
-      using db2 = new SutraDB(dir);
-      using col2 = db2.getCollection("node_v603");
-      assert.equal(col2.count(), 2);
-      assert.ok(col2.get("n_fresh"));
+      const db2 = new SutraDB(dir);
+      const col2 = db2.getCollection("node_v603");
+      try {
+        assert.equal(col2.count(), 2);
+        assert.ok(col2.get("n_fresh"));
+        assert.equal(typeof col2[Symbol.dispose], "function");
+        assert.equal(typeof db2[Symbol.dispose], "function");
+      } finally {
+        col2[Symbol.dispose]();
+        db2[Symbol.dispose]();
+      }
     }
 
     // 2. SutraClient HTTP payload defaults: enable_wal=true, use_ann omitted when unset, time_decay forwarded

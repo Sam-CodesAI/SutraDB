@@ -78,8 +78,7 @@ def test_scenario_1_multitenant_enterprise_rag_crash_recovery(tmp_path: Path) ->
 
     assert col1.update_metadata("acme_1", {"status": "published", "dept": "security", "rev": 2}) is True
     assert col1.delete(["acme_retracted"]) == 1
-    if col1.wal:
-        col1.wal.close()
+    db1.close()
 
     # Simulate crash recovery without prior save()
     db2 = SutraDB(persist_directory=str(db_dir))
@@ -107,9 +106,7 @@ def test_scenario_1_multitenant_enterprise_rag_crash_recovery(tmp_path: Path) ->
         assert bytes_written > 0
         assert (db_dir / "enterprise_kb.sutra").read_bytes()[:8] == b"SUTRA\x04\x00\x00"
     finally:
-        for c in db2.collections.values():
-            if c.wal:
-                c.wal.close()
+        db2.close()
 
 
 def test_scenario_2_geo_aware_hybrid_ecommerce_catalog(
@@ -183,6 +180,7 @@ def test_scenario_2_geo_aware_hybrid_ecommerce_catalog(
     col.build_hnsw(m=16, ef_construction=64, ef_search=32)
     col.enable_sq8()
     col.save()
+    col.close()
 
     reloaded = NativeCollection("catalog", 16, "cosine", snap_path, False)
     assert reloaded.load(snap_path) == 120
@@ -337,8 +335,10 @@ def test_scenario_5_full_rest_ui_playground_and_client_lifecycle(
         hits = sdk.query("web_kb", vector=[1.0] + [0.0] * 7, text="semantic", top_k=5, use_ann=True)
         assert [h["id"] for h in hits] == ["w1"]
 
+    import sutradb
+
     ui_html = httpx.get(f"{base_url}/ui", timeout=5.0).text
-    assert "6.0.1" in ui_html and "${r.id}" not in ui_html
+    assert sutradb.__version__ in ui_html and "${r.id}" not in ui_html
     metrics_txt = httpx.get(f"{base_url}/metrics", timeout=5.0).text
     assert 'sutradb_documents_count{collection="web_kb"} 1' in metrics_txt
 

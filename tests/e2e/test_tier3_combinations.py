@@ -49,6 +49,7 @@ def test_c1_sq8_v4_negative_vectors_cosine_save_load_cross_engine(
     nat.enable_sq8()
     nat.save()
     assert Path(snap).read_bytes()[:8] == b"SUTRA\x04\x00\x00"
+    nat.close()
 
     py_col = Collection(name="c1_sq8", dimension=4, metric="cosine")
     assert py_col.load(snap) == 3
@@ -137,6 +138,7 @@ def test_c3_hnsw_filter_delete_compact_save_load(
     col.compact()
     assert col.stats()["has_hnsw"] is True
     col.save()
+    col.close()
 
     reloaded = NativeCollection("c3_hnsw", 8, "cosine", snap, False)
     reloaded.load(snap)
@@ -170,7 +172,7 @@ def test_c4_wal_multimodal_namespace_update_metadata_recovery(tmp_path: Path) ->
     ])
     c1.update_metadata("keep_me", {"stage": "live"})
     c1.delete(["drop_me"])
-    c1.wal.close()
+    c1.close()
 
     c2 = Collection(name="c4_wal", dimension=4, metric="cosine", storage_path=path, enable_wal=True)
     try:
@@ -187,8 +189,7 @@ def test_c4_wal_multimodal_namespace_update_metadata_recovery(tmp_path: Path) ->
         )
         assert [h.id for h in hits] == ["keep_me"]
     finally:
-        if c2.wal:
-            c2.wal.close()
+        c2.close()
 
 
 def test_c5_ivf_multilingual_bm25_rrf_hybrid(py_collection_factory: Callable[..., Any]) -> None:
@@ -287,6 +288,7 @@ def test_c7_concurrent_native_rw_and_snapshot_persistence(
     assert errors == []
     col.compact()
     col.save()
+    col.close()
 
     reloaded = NativeCollection("c7_rw", 4, "cosine", snap, False)
     assert reloaded.load(snap) == 21

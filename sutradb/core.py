@@ -4,6 +4,8 @@ Unifies Python `Collection` directly onto Rust `NativeCollection` (`sutradb._sut
 while preserving 100% compatibility with existing Python APIs, embeddings callbacks, and inspection properties.
 """
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import ipaddress

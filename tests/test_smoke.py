@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
-import _sutradb
+from sutradb import _sutradb
 from sutradb import Document, SutraDB
 
 

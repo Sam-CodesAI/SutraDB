@@ -70,6 +70,7 @@ def test_f1_boundary_sq8_negative_coordinates_save_load(
     py_col.save()
 
     assert py_snap.read_bytes()[:8] == b"SUTRA\x04\x00\x00"
+    py_col.close()
     py_reloaded = Collection(name="py_sq8_neg", dimension=4, metric="cosine")
     assert py_reloaded.load(py_snap) == 2
     assert np.allclose(py_reloaded.vectors[0], np.array(neg_vec, dtype=np.float32), atol=0.05)
@@ -86,6 +87,7 @@ def test_f1_boundary_sq8_negative_coordinates_save_load(
     )
     nat_col.enable_sq8()
     nat_col.save()
+    nat_col.close()
 
     nat_reloaded = NativeCollection("nat_sq8_neg", 4, "cosine", nat_snap, False)
     assert nat_reloaded.load(nat_snap) == 2
@@ -264,6 +266,7 @@ def test_f2_boundary_hnsw_delete_compact_save_load_preservation(
     assert nat_col.stats()["has_hnsw"] is True
     nat_col.save()
     assert nat_col.stats()["has_hnsw"] is True
+    nat_col.close()
 
     reloaded = NativeCollection("nat_hnsw_persist", 4, "cosine", nat_path, False)
     reloaded.load(nat_path)
@@ -690,7 +693,7 @@ def test_f5_boundary_atomic_batch_rollback_on_mid_batch_error(
         ])
     assert py_col.count() == 1
     assert py_col.get("b1") is None
-    py_col.wal.close()
+    py_col.close()
 
     # Reopen WAL to verify partial batch was NOT written to WAL
     py_reopened = Collection(name="py_atomic", dimension=4, storage_path=py_path, enable_wal=True)
@@ -698,8 +701,7 @@ def test_f5_boundary_atomic_batch_rollback_on_mid_batch_error(
         assert py_reopened.count() == 1
         assert py_reopened.get("b1") is None
     finally:
-        if py_reopened.wal:
-            py_reopened.wal.close()
+        py_reopened.close()
 
     nat_path = str(tmp_path / "nat_atomic.sutra")
     nat_col = NativeCollection("nat_atomic", 4, "cosine", nat_path, True)
@@ -825,7 +827,7 @@ def test_f5_boundary_corrupt_wal_tail_recovery(tmp_path: Path) -> None:
     py_path = tmp_path / "torn_wal.sutra"
     c1 = Collection(name="torn_wal", dimension=4, storage_path=py_path, enable_wal=True)
     c1.insert(Document(id="ok1", vector=[1.0, 0.0, 0.0, 0.0], text="valid entry"))
-    c1.wal.close()
+    c1.close()
 
     wal_file = tmp_path / "torn_wal.wal"
     with open(wal_file, "ab") as f:
@@ -836,8 +838,7 @@ def test_f5_boundary_corrupt_wal_tail_recovery(tmp_path: Path) -> None:
         assert c2.count() == 1
         assert c2.get("ok1") is not None
     finally:
-        if c2.wal:
-            c2.wal.close()
+        c2.close()
 
 
 # =============================================================================
@@ -1249,9 +1250,11 @@ def test_f8_boundary_server_malformed_sparse_and_dim_mismatch_no_crash(
 def test_f8_boundary_server_version_5_6_0_and_wal_records(sutradb_server_factory: Callable[..., Any]) -> None:
     """Mandatory L1: sutradb-server --version and startup banner report 6.0.1 and accurate wal_records."""
     srv = sutradb_server_factory()
+    import sutradb
+
     ver_proc = subprocess.run([str(srv.binary), "--version"], capture_output=True, text=True, timeout=5.0, check=False)
     assert ver_proc.returncode == 0
-    assert "6.0.1" in (ver_proc.stdout + ver_proc.stderr)
+    assert sutradb.__version__ in (ver_proc.stdout + ver_proc.stderr)
 
     httpx.post(
         f"{srv.bridge_url}/collections",
@@ -1275,7 +1278,7 @@ def test_f8_boundary_server_version_5_6_0_and_wal_records(sutradb_server_factory
     assert st2["wal_records"] == 0
 
     stdout, _ = srv.stop()
-    assert "v6.0.1" in stdout, f"Expected v6.0.1 banner in sutradb-server stdout, got:\n{stdout}"
+    assert f"v{sutradb.__version__}" in stdout, f"Expected v{sutradb.__version__} banner in sutradb-server stdout, got:\n{stdout}"
 
 
 def test_f8_boundary_sutra_all_mode_single_owner_bridge_consistency(
