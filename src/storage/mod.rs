@@ -15,10 +15,13 @@ pub use manifest::{
     LSM_FORMAT_VERSION,
 };
 pub use segment::{SealedSegment, SegmentBuildConfig, SegmentQueryOutput, SegmentQueryParams};
-pub use wal::{LsnWalRecord, WalRecord, WriteAheadLog};
+pub use wal::{
+    BinaryWalDoc, DecodedLsnWalRecord, DecodedWalDoc, DecodedWalRecord, LsnWalRecord, WalRecord,
+    WriteAheadLog,
+};
 pub use mmap::MmapVectorStorage;
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use crc32fast::Hasher;
@@ -102,6 +105,53 @@ where
     }
     sync_parent_dir(path)?;
     Ok(())
+}
+
+/// Returns the sibling advisory lock path `<stem>.lock` for a collection storage path.
+pub fn lock_path_for_storage<P: AsRef<Path>>(storage_path: P) -> PathBuf {
+    let sp = storage_path.as_ref();
+    if sp.extension().and_then(|e| e.to_str()) == Some("sutra") {
+        sp.with_extension("lock")
+    } else {
+        let mut os = sp.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+}
+
+/// Advisory non-blocking OS `flock` guard preventing two processes or instances from
+/// concurrently mutating the same collection's WAL or LSM manifest.
+pub struct CollectionDirLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl CollectionDirLock {
+    pub fn acquire<P: AsRef<Path>>(storage_path: P) -> Result<Self, SutraError> {
+        let lock_path = lock_path_for_storage(storage_path.as_ref());
+        ensure_parent_dir(&lock_path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                _file: file,
+                path: lock_path,
+            }),
+            Err(TryLockError::WouldBlock) => Err(SutraError::Lock(format!(
+                "Collection lock '{}' is already held by another process",
+                lock_path.display()
+            ))),
+            Err(TryLockError::Error(e)) => Err(SutraError::Io(e)),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Validates collection names against `^[a-zA-Z0-9_-]{1,128}$`.

@@ -28,6 +28,18 @@ const SutraDB = nativeModule ? nativeModule.SutraDB : makeMissingNativeClass("Su
 const Collection = nativeModule
   ? nativeModule.Collection
   : makeMissingNativeClass("Collection");
+if (nativeModule && typeof Symbol.dispose === "symbol") {
+  if (SutraDB && SutraDB.prototype && !SutraDB.prototype[Symbol.dispose]) {
+    SutraDB.prototype[Symbol.dispose] = function () {
+      this.close();
+    };
+  }
+  if (Collection && Collection.prototype && !Collection.prototype[Symbol.dispose]) {
+    Collection.prototype[Symbol.dispose] = function () {
+      this.close();
+    };
+  }
+}
 const detectSimd = nativeModule
   ? nativeModule.detectSimd
   : () => {

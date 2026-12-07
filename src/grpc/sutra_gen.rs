@@ -51,18 +51,18 @@ pub struct QueryRequest {
     pub top_k: u32,
     #[prost(bool, tag = "8")]
     pub hybrid: bool,
-    #[prost(float, tag = "9")]
-    pub dense_weight: f32,
-    #[prost(float, tag = "10")]
-    pub bm25_weight: f32,
-    #[prost(float, tag = "11")]
-    pub sparse_weight: f32,
+    #[prost(float, optional, tag = "9")]
+    pub dense_weight: ::core::option::Option<f32>,
+    #[prost(float, optional, tag = "10")]
+    pub bm25_weight: ::core::option::Option<f32>,
+    #[prost(float, optional, tag = "11")]
+    pub sparse_weight: ::core::option::Option<f32>,
     #[prost(bool, tag = "12")]
     pub use_ann: bool,
     #[prost(message, optional, tag = "13")]
     pub colbert_tokens: ::core::option::Option<MultiVector>,
-    #[prost(float, tag = "14")]
-    pub colbert_weight: f32,
+    #[prost(float, optional, tag = "14")]
+    pub colbert_weight: ::core::option::Option<f32>,
     #[prost(map = "string, float", tag = "15")]
     pub idf_overrides: ::std::collections::HashMap<::prost::alloc::string::String, f32>,
     #[prost(float, optional, tag = "16")]

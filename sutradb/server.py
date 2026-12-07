@@ -7,6 +7,7 @@ and complete document CRUD with vector & lexical query endpoints.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 import hmac
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import json
@@ -298,7 +299,19 @@ def _classify_query_mode(col: Collection, payload: QueryRequest) -> str:
         return "hybrid"
     st = col.stats()
     if has_vec:
-        if payload.use_ann and st.get("has_hnsw") and not st.get("hnsw", {}).get("dirty", False):
+        use_ann_eff = (
+            payload.use_ann
+            if payload.use_ann is not None
+            else (
+                (
+                    bool(st.get("has_hnsw"))
+                    and not st.get("hnsw", {}).get("dirty", False)
+                    and (not st.get("vectors_evicted") or st.get("hnsw", {}).get("quantization") != "fp32")
+                )
+                or bool(st.get("has_ivf"))
+            )
+        )
+        if use_ann_eff and st.get("has_hnsw") and not st.get("hnsw", {}).get("dirty", False):
             return "hnsw"
         if st.get("quantized_pq"):
             return "pq"
@@ -328,7 +341,7 @@ class CreateCollectionRequest(BaseModel):
     name: str = Field(..., description="Unique collection name")
     dimension: int = Field(..., gt=0, le=4294967295, description="Dense vector dimension")
     metric: str = Field("cosine", description="Distance metric: cosine, euclidean, dot")
-    enable_wal: bool = Field(False, description="Enable Write-Ahead Log durability")
+    enable_wal: bool = Field(True, description="Enable Write-Ahead Log durability")
 
     @field_validator("dimension", mode="before")
     @classmethod
@@ -338,9 +351,55 @@ class CreateCollectionRequest(BaseModel):
         return v
 
 
+class TimeDecayRequest(BaseModel):
+    field: str = Field(..., min_length=1, description="Metadata timestamp field path")
+    scale_seconds: float = Field(..., gt=0.0, description="Decay scale / half-life in seconds")
+    origin_epoch_s: Optional[float] = Field(None, description="Reference UNIX epoch seconds (defaults to current time)")
+    curve: str = Field("exponential", description="Decay curve: exponential, linear, gaussian")
+    weight: float = Field(1.0, ge=0.0, le=1.0, description="Recency blend weight in [0.0, 1.0]")
+
+    @field_validator("scale_seconds", "origin_epoch_s", "weight", mode="before")
+    @classmethod
+    def _reject_bool_floats(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Numeric time_decay parameter cannot be a boolean")
+        return v
+
+    @field_validator("scale_seconds")
+    @classmethod
+    def _validate_scale(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0.0:
+            raise ValueError("time_decay.scale_seconds must be finite and > 0.0")
+        return v
+
+    @field_validator("origin_epoch_s")
+    @classmethod
+    def _validate_origin(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("time_decay.origin_epoch_s must be finite")
+        return v
+
+    @field_validator("weight")
+    @classmethod
+    def _validate_decay_weight(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0.0 or v > 1.0:
+            raise ValueError("time_decay.weight must be between 0.0 and 1.0")
+        return v
+
+    @field_validator("curve")
+    @classmethod
+    def _validate_curve(cls, v: str) -> str:
+        c = v.strip().lower()
+        if c not in ("exponential", "exp", "linear", "lin", "gaussian", "gauss"):
+            raise ValueError("time_decay.curve must be exponential, linear, or gaussian")
+        return c
+
+
 class QueryRequest(BaseModel):
     vector: Optional[List[float]] = Field(None, description="Query dense embedding vector")
     text: Optional[str] = Field(None, description="Lexical search query string")
+    sparse_vector: Optional[Dict[str, float]] = Field(None, description="Neural sparse vector map")
+    colbert_tokens: Optional[List[List[float]]] = Field(None, description="ColBERT token matrices")
     filter: Optional[Dict[str, Any]] = Field(None, description="Compound metadata filter dictionary")
     namespace: Optional[str] = Field(None, description="Multi-tenant namespace filter")
     top_k: int = Field(10, gt=0, le=10000, description="Max results to return (capped at 10000)")
@@ -349,9 +408,13 @@ class QueryRequest(BaseModel):
     rrf_constant: int = Field(60, ge=1, le=1000000, description="Reciprocal Rank Fusion smoothing constant")
     dense_weight: float = Field(1.0, ge=0.0, description="Dense score weight multiplier")
     bm25_weight: float = Field(1.0, ge=0.0, description="BM25 score weight multiplier")
-    use_ann: bool = Field(False, description="Use IVF-Flat ANN index if trained")
+    sparse_weight: float = Field(1.0, ge=0.0, description="Sparse score weight multiplier")
+    colbert_weight: float = Field(1.0, ge=0.0, description="ColBERT score weight multiplier")
+    use_ann: Optional[bool] = Field(None, description="Auto-route to HNSW/IVF when None, or force true/false")
+    rerank_k: Optional[int] = Field(None, ge=1, le=100000, description="Optional Stage-1 candidate over-fetch window")
+    time_decay: Optional[TimeDecayRequest] = Field(None, description="Optional recency decay blending config")
 
-    @field_validator("top_k", "rrf_constant", mode="before")
+    @field_validator("top_k", "rrf_constant", "rerank_k", mode="before")
     @classmethod
     def _reject_bool_ints(cls, v: Any) -> Any:
         if isinstance(v, bool):
@@ -375,7 +438,7 @@ class QueryRequest(BaseModel):
                 raise ValueError("alpha must be a finite float between 0.0 and 1.0")
         return v
 
-    @field_validator("dense_weight", "bm25_weight")
+    @field_validator("dense_weight", "bm25_weight", "sparse_weight", "colbert_weight")
     @classmethod
     def _validate_weights(cls, v: float) -> float:
         if not math.isfinite(v) or v < 0.0:
@@ -476,6 +539,19 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         try:
             yield
         finally:
+            active_db = getattr(_app.state, "db", None)
+            if active_db is not None:
+                for col in list(active_db.collections.values()):
+                    if getattr(col, "storage_path", None) is not None:
+                        try:
+                            native = getattr(col, "_native", None)
+                            if native is not None and not native.stats().get("segments", 0):
+                                if col.count() > 0 or native.stats().get("memtable_documents", 0) > 0:
+                                    col.flush()
+                            elif native is not None:
+                                col.flush()
+                        except Exception:
+                            pass
             if proxy_client is not None:
                 await proxy_client.aclose()
 
@@ -843,7 +919,7 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         docs = _validate_doc_batch(docs)
 
         try:
-            total_count = col.insert(docs)
+            total_count = await asyncio.to_thread(col.insert, docs)
             app.state.metrics.record_ingest(len(docs))
             return {"inserted": len(docs), "total_count": total_count}
         except Exception as e:
@@ -915,7 +991,7 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
             raise HTTPException(status_code=400, detail="Missing 'ids' list for batch deletion")
 
         try:
-            deleted = col.delete(ids)
+            deleted = await asyncio.to_thread(col.delete, ids)
             return {"deleted": deleted, "message": f"Deleted {deleted} documents"}
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -931,6 +1007,8 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
             results = col.query(
                 vector=payload.vector,
                 text=payload.text,
+                sparse_vector=payload.sparse_vector,
+                colbert_tokens=payload.colbert_tokens,
                 filter=payload.filter,
                 namespace=payload.namespace,
                 top_k=payload.top_k,
@@ -939,7 +1017,11 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
                 rrf_constant=payload.rrf_constant,
                 dense_weight=payload.dense_weight,
                 bm25_weight=payload.bm25_weight,
-                use_ann=payload.use_ann
+                sparse_weight=payload.sparse_weight,
+                colbert_weight=payload.colbert_weight,
+                use_ann=payload.use_ann,
+                rerank_k=payload.rerank_k,
+                time_decay=payload.time_decay.model_dump() if payload.time_decay is not None else None,
             )
             app.state.metrics.record_query(name, mode, time.perf_counter() - t0)
             return {
@@ -973,7 +1055,7 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         docs = _validate_doc_batch(docs)
 
         try:
-            total_count = col.upsert(docs)
+            total_count = await asyncio.to_thread(col.upsert, docs)
             app.state.metrics.record_ingest(len(docs))
             return {"upserted": len(docs), "total_count": total_count}
         except Exception as e:
@@ -1275,7 +1357,8 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                 return
             dimension = body.get("dimension")
             metric = body.get("metric", "cosine")
-            enable_wal = bool(body.get("enable_wal", False))
+            enable_wal_raw = body.get("enable_wal", True)
+            enable_wal = True if enable_wal_raw is None else bool(enable_wal_raw)
             if not isinstance(name, str) or not name or isinstance(dimension, bool) or dimension is None:
                 self._send_json(400, {"error": "Fields 'name' and 'dimension' are required"})
                 return
@@ -1349,7 +1432,24 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                 if not math.isfinite(dense_weight) or dense_weight < 0.0 or not math.isfinite(bm25_weight) or bm25_weight < 0.0:
                     self._send_json(400, {"error": "weights must be finite and >= 0.0"})
                     return
-                use_ann = bool(body.get("use_ann", False))
+                use_ann_raw = body.get("use_ann")
+                if use_ann_raw is not None and not isinstance(use_ann_raw, bool):
+                    self._send_json(400, {"error": "'use_ann' must be a boolean"})
+                    return
+                use_ann = use_ann_raw
+                rerank_k_raw = body.get("rerank_k")
+                rerank_k = None
+                if rerank_k_raw is not None:
+                    if isinstance(rerank_k_raw, bool):
+                        self._send_json(400, {"error": "rerank_k must be an integer"})
+                        return
+                    rerank_k = int(rerank_k_raw)
+                    if rerank_k < 1 or rerank_k > 100000:
+                        self._send_json(400, {"error": "rerank_k must be between 1 and 100000"})
+                        return
+
+                rerank_k = int(rerank_k_raw) if rerank_k_raw is not None else None
+                time_decay = body.get("time_decay")
 
                 results = col.query(
                     vector=vector,
@@ -1361,7 +1461,9 @@ class SutraHTTPHandler(BaseHTTPRequestHandler):
                     rrf_constant=rrf_constant,
                     dense_weight=dense_weight,
                     bm25_weight=bm25_weight,
-                    use_ann=use_ann
+                    use_ann=use_ann,
+                    rerank_k=rerank_k,
+                    time_decay=time_decay,
                 )
                 self._send_json(200, {
                     "count": len(results),

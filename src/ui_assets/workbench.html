@@ -409,11 +409,13 @@
             <textarea id="batchJsonInput" rows="9" style="font-size: 12px;">[
   {
     "id": "doc_01",
+    "vector": [1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],
     "text": "SutraDB: High-throughput embedded hybrid vector engine in pure Rust.",
     "metadata": {"category": "database", "tier": "production"}
   },
   {
     "id": "doc_02",
+    "vector": [0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],
     "text": "Sub-0.4ms query round-trip latency powered by native binary gRPC.",
     "metadata": {"category": "network", "tier": "production"}
   }
@@ -1394,9 +1396,36 @@ println!("Retrieved {} documents with <0.4ms round-trip latency!", response.into
       }
     }
 
+    let batchJsonDirty = false;
+    const batchJsonEl = document.getElementById('batchJsonInput');
+    if (batchJsonEl) {
+      batchJsonEl.addEventListener('input', () => { batchJsonDirty = true; });
+    }
+
+    function updateBatchDefaultSnippet(dim) {
+      if (!batchJsonEl || batchJsonDirty) return;
+      const d = Math.max(1, parseInt(dim || 128, 10));
+      const mkVec = (hotIdx) => Array.from({ length: d }, (_, idx) => (idx === (hotIdx % d) ? 1.0 : 0.0));
+      batchJsonEl.value = JSON.stringify([
+        {
+          id: 'doc_01',
+          vector: mkVec(0),
+          text: 'SutraDB: High-throughput embedded hybrid vector engine in pure Rust.',
+          metadata: { category: 'database', tier: 'production' }
+        },
+        {
+          id: 'doc_02',
+          vector: mkVec(1),
+          text: 'Sub-0.4ms query round-trip latency powered by native binary gRPC.',
+          metadata: { category: 'network', tier: 'production' }
+        }
+      ], null, 2);
+    }
+
     function updateCodeSnippets() {
       const colName = currentCollection ? currentCollection.name : 'knowledge_base';
       const dim = currentCollection ? currentCollection.dimension : 128;
+      updateBatchDefaultSnippet(dim);
 
       document.getElementById('snippetPython').textContent = 
 `from sutradb import SutraDB

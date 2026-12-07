@@ -232,7 +232,7 @@ class SutraClient {
       name,
       dimension,
       metric: opts.metric ?? "cosine",
-      enable_wal: Boolean(opts.enableWal),
+      enable_wal: opts.enableWal === undefined || opts.enableWal === null ? true : Boolean(opts.enableWal),
     });
   }
 
@@ -348,8 +348,10 @@ class SutraClient {
     const payload = {
       top_k: opts.topK ?? 10,
       hybrid: opts.hybrid ?? true,
-      use_ann: opts.useAnn ?? false,
     };
+    if (opts.useAnn !== undefined && opts.useAnn !== null) {
+      payload.use_ann = Boolean(opts.useAnn);
+    }
     if (opts.vector !== undefined) {
       payload.vector = normalizeVector(opts.vector, "query.vector");
     }
@@ -379,6 +381,21 @@ class SutraClient {
     }
     if (opts.alpha !== undefined) payload.alpha = opts.alpha;
     if (opts.rerankK !== undefined) payload.rerank_k = opts.rerankK;
+    const rawDecay = opts.timeDecay ?? opts.time_decay;
+    if (rawDecay !== undefined && rawDecay !== null) {
+      if (typeof rawDecay !== "object" || Array.isArray(rawDecay)) {
+        throw new SutraClientError("timeDecay must be an object");
+      }
+      const td = {
+        field: rawDecay.field,
+        scale_seconds: rawDecay.scaleSeconds ?? rawDecay.scale_seconds,
+      };
+      const origin = rawDecay.originEpochS ?? rawDecay.origin_epoch_s;
+      if (origin !== undefined && origin !== null) td.origin_epoch_s = origin;
+      if (rawDecay.curve !== undefined && rawDecay.curve !== null) td.curve = rawDecay.curve;
+      if (rawDecay.weight !== undefined && rawDecay.weight !== null) td.weight = rawDecay.weight;
+      payload.time_decay = td;
+    }
 
     const data = await this._request(
       "POST",

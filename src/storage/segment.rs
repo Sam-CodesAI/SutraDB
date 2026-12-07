@@ -1089,6 +1089,7 @@ impl SealedSegment {
 
     /// Executes filtered/vector/BM25/sparse/ColBERT retrieval over this immutable segment.
     pub fn query_segment(&self, params: &SegmentQueryParams<'_>) -> Result<SegmentQueryOutput, SutraError> {
+        FilterEngine::validate(params.filter)?;
         if let Some(q) = params.normalized_q {
             if q.len() != self.dimension {
                 return Err(SutraError::DimensionMismatch {

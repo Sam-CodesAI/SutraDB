@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use clap::Parser;
 use tonic::transport::Server;
-use _sutradb::grpc::{http_bridge, SutraGrpcService, SutraServiceServer};
+use _sutradb::grpc::{http_bridge, SutraGrpcService};
 
 #[derive(Parser, Debug)]
 #[command(name = "sutradb-server")]
@@ -26,6 +26,22 @@ struct Args {
     /// Optional loopback HTTP/JSON control-plane bridge address (env: SUTRA_HTTP_BRIDGE_ADDR)
     #[arg(long, value_name = "ADDR")]
     http_bridge_addr: Option<String>,
+
+    /// Explicitly permit unauthenticated non-loopback operation when no API keys are configured (env: SUTRA_ALLOW_INSECURE_NO_AUTH=true)
+    #[arg(long, default_value_t = false)]
+    allow_insecure_no_auth: bool,
+}
+
+fn env_flag_true(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 async fn shutdown_signal() {
@@ -80,6 +96,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let allow_insecure =
+        args.allow_insecure_no_auth || env_flag_true("SUTRA_ALLOW_INSECURE_NO_AUTH");
+
+    if !args.data_dir.exists() {
+        std::fs::create_dir_all(&args.data_dir)?;
+    }
+
+    let service = SutraGrpcService::new(Some(args.data_dir.clone()));
+    let binds_non_loopback = !addr.ip().is_loopback()
+        || bridge_listener
+            .as_ref()
+            .is_some_and(|(b, _)| !b.ip().is_loopback());
+
+    if binds_non_loopback && !service.auth_registry().is_enabled() && !allow_insecure {
+        service.set_fail_closed(true);
+    }
+
     println!("========================================================");
     println!(
         "  SutraDB v{} Industrial Binary gRPC Engine",
@@ -90,16 +123,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  HTTP Bridge    : http://{}", b_addr);
     }
     println!("  Data directory : {:?}", args.data_dir);
-    println!("  Protocol       : HTTP/2 gRPC Streaming over Protobuf");
+    println!(
+        "  Auth mode      : {}",
+        if service.auth_registry().is_enabled() {
+            "Hashed RBAC Enabled"
+        } else if service.auth_registry().is_fail_closed() {
+            "FAIL-CLOSED (401 on non-health routes; no API keys configured)"
+        } else {
+            "Open Dev Mode (--allow-insecure-no-auth / loopback)"
+        }
+    );
+    println!(
+        "  Pool limit     : max_resident={} collections",
+        service.pool().max_resident_collections()
+    );
+    println!("  Protocol       : HTTP/2 gRPC Streaming over Protobuf (16 MiB cap)");
     println!("========================================================");
     let _ = std::io::stdout().flush();
 
-    if !args.data_dir.exists() {
-        std::fs::create_dir_all(&args.data_dir)?;
-    }
-
-    let service = SutraGrpcService::new(Some(args.data_dir));
-    let server = SutraServiceServer::new(service.clone());
+    let server = service.clone().build_grpc_server();
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut grpc_shutdown_rx = shutdown_rx.clone();
@@ -108,6 +150,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
+
+    if bridge_listener.is_none() {
+        service.spawn_pool_reaper(shutdown_rx.clone());
+    }
 
     let bridge_handle = bridge_listener.map(|(_, listener)| {
         let bridge_service = service.clone();
@@ -124,7 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(server)
         .serve_with_shutdown(addr, async move {
             while !*grpc_shutdown_rx.borrow() {
-                if grpc_shutdown_rx.changed().await.is_err() {
+                if grpc_rx_wait(&mut grpc_shutdown_rx).await.is_err() {
                     break;
                 }
             }
@@ -135,6 +181,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = handle.await;
     }
 
+    service.flush_all_persistent_collections().await;
+
     println!("[SutraDB] Server shutdown complete.");
     Ok(())
+}
+
+async fn grpc_rx_wait(
+    rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    rx.changed().await
 }

@@ -14,6 +14,7 @@ use crate::distance::sq8::SQ8Vector;
 use crate::distance::Metric;
 use crate::error::SutraError;
 use crate::filter::haversine_distance;
+use crate::fusion::TimeDecayConfig;
 use crate::index::hnsw::{HNSWConfig, HnswQuantization};
 use crate::index::ivf::IVFConfig;
 
@@ -374,9 +375,11 @@ impl PyNativeCollection {
         }
         let anz = crate::bm25::Analyzer::new(config);
         let col = NativeCollection::with_options(name, dimension, m, path, enable_wal, anz)?;
-        Ok(Self {
-            inner: Arc::new(RwLock::new(col)),
-        })
+        let arc = Arc::new(RwLock::new(col));
+        if let Ok(mut guard) = arc.write() {
+            guard.attach_weak_handle(Arc::downgrade(&arc));
+        }
+        Ok(Self { inner: arc })
     }
 
     fn flush_wal(&self, py: Python) -> PyResult<()> {
@@ -1025,7 +1028,8 @@ impl PyNativeCollection {
         colbert_weight=1.0,
         alpha=None,
         use_ann=None,
-        rerank_k=None
+        rerank_k=None,
+        time_decay=None
     ))]
     fn query(
         &self,
@@ -1046,6 +1050,7 @@ impl PyNativeCollection {
         alpha: Option<f32>,
         use_ann: Option<bool>,
         rerank_k: Option<usize>,
+        time_decay: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyObject>> {
         for (label, val) in [
             ("dense_weight", Some(dense_weight)),
@@ -1072,13 +1077,20 @@ impl PyNativeCollection {
             Some(sp_dict) => parse_sparse_py(py, sp_dict.as_any())?,
             None => None,
         };
+        let time_decay_cfg: Option<TimeDecayConfig> = match time_decay {
+            Some(td_obj) if !td_obj.is_none() => {
+                let td_val = py_any_to_json(py, &td_obj)?;
+                Some(TimeDecayConfig::from_json_value(&td_val)?)
+            }
+            _ => None,
+        };
 
         let results = py.allow_threads(|| {
             let guard = self
                 .inner
                 .read()
                 .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.query_with_options(
+            guard.query_with_options_and_decay(
                 vector_vec.as_deref(),
                 text,
                 sparse_vec.as_ref(),
@@ -1095,6 +1107,7 @@ impl PyNativeCollection {
                 colbert_weight,
                 use_ann,
                 rerank_k,
+                time_decay_cfg.as_ref(),
             )
         })?;
 
@@ -1457,6 +1470,33 @@ impl PyNativeCollection {
             Ok(())
         })
         .map_err(Into::into)
+    }
+
+    fn close(&self, py: Python) -> PyResult<()> {
+        py.allow_threads(|| -> Result<(), SutraError> {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| SutraError::Lock(e.to_string()))?;
+            guard.close()
+        })
+        .map_err(Into::into)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        py: Python,
+        _exc_type: Option<Bound<'_, PyAny>>,
+        _exc_val: Option<Bound<'_, PyAny>>,
+        _exc_tb: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
     }
 }
 

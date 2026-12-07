@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -17,17 +18,17 @@ use crate::distance::pq::PQConfig;
 use crate::distance::{BQArena, Metric, PQArena, SQ8Arena, VectorArena};
 use crate::error::SutraError;
 use crate::filter::FilterEngine;
-use crate::fusion::{linear_score_fusion, reciprocal_rank_fusion};
+use crate::fusion::{linear_score_fusion, reciprocal_rank_fusion, TimeDecayConfig};
 use crate::index::hnsw::{
     BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
 };
 use crate::index::ivf::{auto_n_lists, IVFConfig, IVFIndex};
 use crate::storage::{
-    lsm_dir_for_storage, manifest_path_for, segments_dir_for, validate_collection_name,
-    BinaryStorage, CollectionManifest, IndexStorage, LsnWalRecord, MmapVectorStorage,
-    PersistedDocDirectory, PersistedIndexes, SealedSegment, SegmentBuildConfig, SegmentMeta,
-    SegmentQueryOutput, SegmentQueryParams, WalRecord, WriteAheadLog, HEADER_MAGIC_V4,
-    HEADER_SIZE,
+    index_sidecar_path, lsm_dir_for_storage, manifest_path_for, segments_dir_for,
+    validate_collection_name, BinaryStorage, BinaryWalDoc, CollectionDirLock, CollectionManifest,
+    DecodedLsnWalRecord, IndexStorage, MmapVectorStorage, PersistedDocDirectory,
+    PersistedIndexes, SealedSegment, SegmentBuildConfig, SegmentMeta, SegmentQueryOutput,
+    SegmentQueryParams, WalRecord, WriteAheadLog, HEADER_MAGIC_V4, HEADER_SIZE,
 };
 
 pub const DEFAULT_MEMTABLE_MAX_DOCS: usize = 50_000;
@@ -44,6 +45,22 @@ pub struct CompactionOutput {
     pub built: Option<(Arc<SealedSegment>, SegmentMeta)>,
     pub replaced_ids: Vec<u64>,
     pub lsm_dir: PathBuf,
+}
+
+pub(crate) struct CompactionFlightGuard(Arc<AtomicBool>);
+
+impl CompactionFlightGuard {
+    pub(crate) fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for CompactionFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Snapshot plan for lock-free background segment compaction.
@@ -487,6 +504,10 @@ pub struct NativeCollection {
     pub memtable_min_lsn: u64,
     pub last_hnsw_config: Option<HNSWConfig>,
     pub last_hnsw_quantization: HnswQuantization,
+    pub compaction_in_flight: Arc<AtomicBool>,
+    pub(crate) dir_lock: Option<CollectionDirLock>,
+    pub(crate) self_handle: Option<Weak<RwLock<NativeCollection>>>,
+    pub(crate) managed_async_compaction: bool,
 }
 
 impl NativeCollection {
@@ -515,7 +536,37 @@ impl NativeCollection {
         enable_wal: bool,
         analyzer: crate::bm25::Analyzer,
     ) -> Result<Self, SutraError> {
+        Self::construct_with_replay(name, dimension, metric, storage_path, enable_wal, analyzer, true)
+    }
+
+    /// Creates a collection without replaying any existing WAL file on disk.
+    /// Used by recovery paths that immediately call `load()` so WAL entries are replayed once.
+    pub fn new_without_replay(
+        name: String,
+        dimension: usize,
+        metric: Metric,
+        storage_path: Option<PathBuf>,
+        enable_wal: bool,
+        analyzer: crate::bm25::Analyzer,
+    ) -> Result<Self, SutraError> {
+        Self::construct_with_replay(name, dimension, metric, storage_path, enable_wal, analyzer, false)
+    }
+
+    fn construct_with_replay(
+        name: String,
+        dimension: usize,
+        metric: Metric,
+        storage_path: Option<PathBuf>,
+        enable_wal: bool,
+        analyzer: crate::bm25::Analyzer,
+        replay_wal: bool,
+    ) -> Result<Self, SutraError> {
         validate_collection_name(&name)?;
+        let dir_lock = if let Some(ref sp) = storage_path {
+            Some(CollectionDirLock::acquire(sp)?)
+        } else {
+            None
+        };
         let mut wal = None;
         if enable_wal {
             if let Some(ref sp) = storage_path {
@@ -559,10 +610,44 @@ impl NativeCollection {
             memtable_min_lsn: 0,
             last_hnsw_config: None,
             last_hnsw_quantization: HnswQuantization::Fp32,
+            compaction_in_flight: Arc::new(AtomicBool::new(false)),
+            dir_lock,
+            self_handle: None,
+            managed_async_compaction: false,
         };
 
-        col.replay_wal_if_present()?;
+        if replay_wal {
+            col.replay_wal_if_present()?;
+        }
         Ok(col)
+    }
+
+    pub fn attach_weak_handle(&mut self, handle: Weak<RwLock<NativeCollection>>) {
+        self.self_handle = Some(handle);
+    }
+
+    pub fn set_managed_async_compaction(&mut self, managed: bool) {
+        self.managed_async_compaction = managed;
+    }
+
+    /// Returns `true` when sealed segments >= 8 or total sealed tombstones exceed 25% of sealed docs.
+    pub fn should_auto_compact(&self) -> bool {
+        if self.storage_path.is_none() {
+            return false;
+        }
+        let Ok(guard) = self.sealed.read() else {
+            return false;
+        };
+        if guard.len() >= 8 {
+            return true;
+        }
+        let mut total_docs: usize = 0;
+        let mut total_tombs: usize = 0;
+        for seg in guard.iter() {
+            total_docs = total_docs.saturating_add(seg.doc_count);
+            total_tombs = total_tombs.saturating_add(seg.tombstone_count());
+        }
+        total_docs > 0 && total_tombs.saturating_mul(4) > total_docs
     }
 
     /// Creates a collection resolving `enable_wal = None` automatically to `true`
@@ -584,6 +669,24 @@ impl NativeCollection {
         if let Some(ref mut wal) = self.wal {
             wal.flush()?;
         }
+        Ok(())
+    }
+
+    /// Deterministically flushes WAL buffers and releases open WAL/mmap file handles and OS flock.
+    /// Idempotent across repeated calls.
+    pub fn close(&mut self) -> Result<(), SutraError> {
+        if let Some(mut wal) = self.wal.take() {
+            wal.flush()?;
+        }
+        self.mmap_storage = None;
+        if let DocumentStore::Lazy(_) = &self.documents {
+            self.documents = DocumentStore::Heap(Vec::new());
+        }
+        if let Ok(mut guard) = self.sealed.write() {
+            guard.clear();
+        }
+        self.hnsw = None;
+        self.dir_lock = None;
         Ok(())
     }
 
@@ -709,6 +812,88 @@ impl NativeCollection {
             }
         }
         (total, out)
+    }
+
+    pub fn list_active_documents_in_namespace(
+        &self,
+        namespace: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<NativeDocument>) {
+        if namespace.is_none() {
+            return self.list_active_documents(offset, limit);
+        }
+        let target_ns = namespace;
+        let mut total = 0usize;
+        let mut out = Vec::with_capacity(limit.min(64));
+
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                for i in 0..seg.doc_count {
+                    if seg.is_tombstoned(i) {
+                        continue;
+                    }
+                    if let Ok(Some(doc)) = seg.get_document_raw(i) {
+                        if doc.namespace.as_deref() != target_ns {
+                            continue;
+                        }
+                        if total >= offset && out.len() < limit {
+                            out.push(doc);
+                        }
+                        total += 1;
+                    }
+                }
+            }
+        }
+
+        for i in 0..self.documents.len() {
+            if i < self.tombstones.len() && self.tombstones[i] {
+                continue;
+            }
+            if let Some(doc) = self.documents.get(i) {
+                if doc.namespace.as_deref() != target_ns {
+                    continue;
+                }
+                if total >= offset && out.len() < limit {
+                    out.push(doc.into_owned());
+                }
+                total += 1;
+            }
+        }
+
+        (total, out)
+    }
+
+    pub fn namespace_doc_counts(&self) -> HashMap<String, u64> {
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                for i in 0..seg.doc_count {
+                    if seg.is_tombstoned(i) {
+                        continue;
+                    }
+                    if let Ok(Some(doc)) = seg.get_document_raw(i) {
+                        let key = doc.namespace.unwrap_or_else(|| "_default".to_string());
+                        *counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for i in 0..self.documents.len() {
+            if i < self.tombstones.len() && self.tombstones[i] {
+                continue;
+            }
+            if let Some(doc) = self.documents.get(i) {
+                let key = doc
+                    .namespace
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("_default")
+                    .to_string();
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// Returns a document by slot index, lazily decoding from mmap only when needed.
@@ -839,28 +1024,28 @@ impl NativeCollection {
 
     fn replay_wal_if_present(&mut self) -> Result<usize, SutraError> {
         let flushed_lsn = self.lsm_manifest.as_ref().map(|m| m.flushed_lsn).unwrap_or(0);
-        let lsn_records: Vec<LsnWalRecord> = match self.wal.as_mut() {
+        let lsn_records: Vec<DecodedLsnWalRecord> = match self.wal.as_mut() {
             Some(w) => {
                 if flushed_lsn > 0 {
                     w.set_min_next_lsn(flushed_lsn.saturating_add(1));
                 }
-                w.replay_with_lsn()?
+                w.replay_binary_with_lsn()?
             }
             None => return Ok(0),
         };
-        let filtered: Vec<LsnWalRecord> = lsn_records
+        let filtered: Vec<DecodedLsnWalRecord> = lsn_records
             .into_iter()
             .filter(|r| flushed_lsn == 0 || r.lsn == 0 || r.lsn > flushed_lsn)
             .collect();
         let count = filtered.len();
-        self.apply_lsn_wal_records(filtered)?;
+        self.apply_decoded_lsn_wal_records(filtered)?;
         Ok(count)
     }
 
     pub fn replay_wal_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SutraError> {
         let mut temp_wal = WriteAheadLog::open(path)?;
-        let records = temp_wal.replay_with_lsn()?;
-        self.apply_lsn_wal_records(records)
+        let records = temp_wal.replay_binary_with_lsn()?;
+        self.apply_decoded_lsn_wal_records(records)
     }
 
     fn parse_wal_sparse(v: &Value) -> Result<Option<crate::sparse::SparseVector>, SutraError> {
@@ -915,7 +1100,10 @@ impl NativeCollection {
         manifest.save_atomic(manifest_path_for(&lsm_dir))
     }
 
-    fn apply_lsn_wal_records(&mut self, records: Vec<LsnWalRecord>) -> Result<(), SutraError> {
+    fn apply_decoded_lsn_wal_records(
+        &mut self,
+        records: Vec<DecodedLsnWalRecord>,
+    ) -> Result<(), SutraError> {
         let is_cosine = self.metric == Metric::Cosine;
         for entry in records {
             if entry.lsn > self.current_lsn {
@@ -927,45 +1115,57 @@ impl NativeCollection {
             let r = entry.record;
             match r.op.as_str() {
                 "insert" => {
-                    let mut docs = Vec::new();
-                    let mut vecs = Vec::new();
-                    for d_val in r.docs {
-                        let id = d_val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let text = d_val.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let namespace = d_val.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let metadata = d_val.get("metadata").cloned().unwrap_or(Value::Object(serde_json::Map::new()));
-
-                        let vec_arr = d_val.get("vector").and_then(|v| v.as_array());
-                        let vec: Vec<f32> = match vec_arr {
-                            Some(arr) => arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect(),
-                            None => vec![0.0; self.dimension],
-                        };
-
-                        let sparse_vector = match d_val.get("sparse_vector") {
-                            Some(v) => Self::parse_wal_sparse(v)?,
-                            None => None,
-                        };
-                        let colbert_tokens = d_val.get("colbert_tokens").and_then(Self::parse_wal_colbert);
-
-                        docs.push(NativeDocument { id, namespace, text, metadata, sparse_vector, colbert_tokens });
-                        vecs.push(vec);
+                    let mut docs = Vec::with_capacity(r.docs.len());
+                    let mut flat_vecs = Vec::with_capacity(r.docs.len() * self.dimension);
+                    for dw in r.docs {
+                        let d_val = dw.json;
+                        let mut doc = parse_doc_from_value(&d_val)?;
+                        if doc.sparse_vector.is_none() {
+                            if let Some(v) = d_val.get("sparse_vector") {
+                                doc.sparse_vector = Self::parse_wal_sparse(v)?;
+                            }
+                        }
+                        if doc.colbert_tokens.is_none() {
+                            doc.colbert_tokens =
+                                d_val.get("colbert_tokens").and_then(Self::parse_wal_colbert);
+                        }
+                        match dw.vector {
+                            Some(vec) => {
+                                if vec.len() != self.dimension {
+                                    return Err(SutraError::DimensionMismatch {
+                                        expected: self.dimension,
+                                        got: vec.len(),
+                                    });
+                                }
+                                flat_vecs.extend_from_slice(&vec);
+                            }
+                            None => {
+                                flat_vecs.extend(std::iter::repeat_n(0.0f32, self.dimension));
+                            }
+                        }
+                        docs.push(doc);
                     }
-                    self.insert_internal(docs, vecs, false)?;
+                    self.insert_flat_internal(docs, flat_vecs, false)?;
                 }
-                                "update" => {
-                    for d_val in r.docs {
+                "update" => {
+                    for dw in r.docs {
+                        let d_val = dw.json;
                         if let Some(id) = d_val.get("id").and_then(|v| v.as_str()) {
-                            if let Some(DocLocation::Sealed { segment_id, local_idx }) =
-                                self.doc_locator.get(id).copied()
+                            if let Some(DocLocation::Sealed {
+                                segment_id,
+                                local_idx,
+                            }) = self.doc_locator.get(id).copied()
                             {
-                                // Promote mutated doc from immutable sealed segment into memtable + tombstone sealed slot
                                 let promoted = {
                                     let guard = self.sealed.read().map_err(|_| {
                                         SutraError::InvalidQuery("Sealed segments lock poisoned".into())
                                     })?;
-                                    if let Some(seg) = guard.iter().find(|s| s.segment_id == segment_id) {
+                                    if let Some(seg) =
+                                        guard.iter().find(|s| s.segment_id == segment_id)
+                                    {
                                         let old_doc = seg.get_document_raw(local_idx)?;
-                                        let old_vec = seg.get_vector(local_idx).map(|v| v.into_owned());
+                                        let old_vec =
+                                            seg.get_vector(local_idx).map(|v| v.into_owned());
                                         seg.mark_tombstone(local_idx)?;
                                         old_doc.zip(old_vec)
                                     } else {
@@ -973,18 +1173,18 @@ impl NativeCollection {
                                     }
                                 };
                                 if let Some((mut doc, vec)) = promoted {
-                                    if let Some(meta_val) = d_val.get("metadata").filter(|v| !v.is_null()) {
+                                    if let Some(meta_val) =
+                                        d_val.get("metadata").filter(|v| !v.is_null())
+                                    {
                                         doc.metadata = meta_val.clone();
                                     }
                                     self.doc_locator.remove(id);
                                     self.insert_internal(vec![doc], vec![vec], false)?;
                                     self.sync_manifest_disk()?;
-                                } else if let Some(vec_arr) = d_val.get("vector").and_then(|v| v.as_array()) {
-                                    let vec: Vec<f32> = vec_arr
-                                        .iter()
-                                        .filter_map(|x| x.as_f64().map(|f| f as f32))
-                                        .collect();
-                                    if vec.len() == self.dimension && vec.iter().all(|x| x.is_finite()) {
+                                } else if let Some(vec) = dw.vector {
+                                    if vec.len() == self.dimension
+                                        && vec.iter().all(|x| x.is_finite())
+                                    {
                                         let doc = parse_doc_from_value(&d_val)?;
                                         self.doc_locator.remove(id);
                                         self.insert_internal(vec![doc], vec![vec], false)?;
@@ -995,7 +1195,9 @@ impl NativeCollection {
                             }
                             if let Some(&idx) = self.id_to_index.get(id) {
                                 if idx < self.tombstones.len() && !self.tombstones[idx] {
-                                    if let Some(meta_val) = d_val.get("metadata").filter(|v| !v.is_null()) {
+                                    if let Some(meta_val) =
+                                        d_val.get("metadata").filter(|v| !v.is_null())
+                                    {
                                         if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.metadata = meta_val.clone();
                                         }
@@ -1003,13 +1205,20 @@ impl NativeCollection {
                                         self.metadata_index.index_document(idx as u32, meta_val);
                                     }
                                     if d_val.get("namespace").is_some() {
-                                        let ns = d_val.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                        let ns = d_val
+                                            .get("namespace")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
                                         if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.namespace = ns;
                                         }
                                     }
                                     if let Some(sp_val) = d_val.get("sparse_vector") {
-                                        let parsed_sp = if sp_val.is_null() { None } else { Self::parse_wal_sparse(sp_val)? };
+                                        let parsed_sp = if sp_val.is_null() {
+                                            None
+                                        } else {
+                                            Self::parse_wal_sparse(sp_val)?
+                                        };
                                         self.sparse_index.remove_document(idx as u32);
                                         if let Some(ref sv) = parsed_sp {
                                             self.sparse_index.add_document(idx as u32, sv);
@@ -1019,27 +1228,34 @@ impl NativeCollection {
                                         }
                                     }
                                     if let Some(cb_val) = d_val.get("colbert_tokens") {
-                                        let parsed_cb = if cb_val.is_null() { None } else { Self::parse_wal_colbert(cb_val) };
+                                        let parsed_cb = if cb_val.is_null() {
+                                            None
+                                        } else {
+                                            Self::parse_wal_colbert(cb_val)
+                                        };
                                         self.colbert_index.remove_document(idx as u32);
                                         if let Some(ref tokens) = parsed_cb {
-                                            self.colbert_index.try_add_document(idx as u32, tokens.clone())?;
+                                            self.colbert_index
+                                                .try_add_document(idx as u32, tokens.clone())?;
                                         }
                                         if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             target.colbert_tokens = parsed_cb;
                                         }
                                     }
-                                    if let Some(new_text) = d_val.get("text").and_then(|v| v.as_str()) {
+                                    if let Some(new_text) =
+                                        d_val.get("text").and_then(|v| v.as_str())
+                                    {
                                         if let Some(target) = self.documents.get_mut_or_load(idx)? {
                                             let old_text = target.text.clone();
                                             target.text = new_text.to_string();
-                                            self.bm25.update_document(idx as u32, &old_text, new_text);
+                                            self.bm25.update_document(
+                                                idx as u32,
+                                                &old_text,
+                                                new_text,
+                                            );
                                         }
                                     }
-                                    if let Some(vec_arr) = d_val.get("vector").and_then(|v| v.as_array()) {
-                                        let mut vec: Vec<f32> = vec_arr
-                                            .iter()
-                                            .filter_map(|x| x.as_f64().map(|f| f as f32))
-                                            .collect();
+                                    if let Some(mut vec) = dw.vector {
                                         if vec.len() != self.dimension {
                                             return Err(SutraError::DimensionMismatch {
                                                 expected: self.dimension,
@@ -1053,7 +1269,8 @@ impl NativeCollection {
                                         if idx < self.vectors.len() {
                                             self.vectors.set_slice(idx, &vec);
                                         }
-                                        if (self.use_sq8 || self.last_hnsw_quantization == HnswQuantization::Sq8)
+                                        if (self.use_sq8
+                                            || self.last_hnsw_quantization == HnswQuantization::Sq8)
                                             && idx < self.sq8_vectors.len()
                                         {
                                             self.sq8_vectors.set_vec(idx, &vec);
@@ -1080,13 +1297,10 @@ impl NativeCollection {
                                         self.hnsw_insert_idx(idx, &vec)?;
                                     }
                                 }
-                            } else if let Some(vec_arr) = d_val.get("vector").and_then(|v| v.as_array()) {
-                                // Sealed slot already tombstoned on disk before crash; restore promoted full payload
-                                let vec: Vec<f32> = vec_arr
-                                    .iter()
-                                    .filter_map(|x| x.as_f64().map(|f| f as f32))
-                                    .collect();
-                                if vec.len() == self.dimension && vec.iter().all(|x| x.is_finite()) {
+                            } else if let Some(vec) = dw.vector {
+                                if vec.len() == self.dimension
+                                    && vec.iter().all(|x| x.is_finite())
+                                {
                                     let doc = parse_doc_from_value(&d_val)?;
                                     self.insert_internal(vec![doc], vec![vec], false)?;
                                 }
@@ -1249,32 +1463,21 @@ impl NativeCollection {
         let pq_m = self.pq_codebook.as_ref().map_or(0, |cb| cb.m);
 
         if log_to_wal && self.wal.is_some() && !documents.is_empty() {
-            let mut wal_docs = Vec::with_capacity(n_docs);
+            let mut bin_docs = Vec::with_capacity(n_docs);
             for (i, doc) in documents.iter().enumerate() {
                 let vec_slice = &flat_vectors[i * dim..(i + 1) * dim];
-                let doc_json = serde_json::json!({
-                    "id": doc.id,
-                    "namespace": doc.namespace,
-                    "text": doc.text,
-                    "metadata": doc.metadata,
-                    "vector": vec_slice,
-                    "sparse_vector": doc.sparse_vector.as_ref().map(|sv| {
-                        let mut m = serde_json::Map::new();
-                        for (&idx, &val) in sv.indices.iter().zip(sv.values.iter()) {
-                            m.insert(idx.to_string(), serde_json::Value::from(val));
-                        }
-                        serde_json::Value::Object(m)
-                    }),
-                    "colbert_tokens": doc.colbert_tokens
+                bin_docs.push(BinaryWalDoc {
+                    id: &doc.id,
+                    namespace: doc.namespace.as_deref(),
+                    text: &doc.text,
+                    metadata: &doc.metadata,
+                    sparse_vector: doc.sparse_vector.as_ref(),
+                    colbert_tokens: doc.colbert_tokens.as_deref(),
+                    vector: vec_slice,
                 });
-                wal_docs.push(doc_json);
             }
             if let Some(ref mut wal) = self.wal {
-                let lsn = wal.append_lsn(&WalRecord {
-                    op: "insert".to_string(),
-                    docs: wal_docs,
-                    ids: Vec::new(),
-                })?;
+                let lsn = wal.append_binary_lsn("insert", &bin_docs)?;
                 self.current_lsn = self.current_lsn.max(lsn);
                 if self.memtable_min_lsn == 0 {
                     self.memtable_min_lsn = lsn;
@@ -1398,7 +1601,8 @@ impl NativeCollection {
 
         let will_auto_flush = log_to_wal
             && self.storage_path.is_some()
-            && self.memtable_active_count() >= self.memtable_max_docs;
+            && (self.memtable_active_count() >= self.memtable_max_docs
+                || self.documents.len() >= self.memtable_max_docs);
 
         if !batch_hnsw_new_ids.is_empty() && !will_auto_flush {
             if batch_hnsw_new_ids.len() >= 64 {
@@ -1495,27 +1699,16 @@ impl NativeCollection {
             doc.metadata = new_metadata.clone();
             // Persist full promoted payload to WAL BEFORE tombstoning sealed slot so crash replay recovers 100%
             if let Some(ref mut wal) = self.wal {
-                let sparse_val = doc.sparse_vector.as_ref().map(|sv| {
-                    let mut m = serde_json::Map::new();
-                    for (&idx, &val) in sv.indices.iter().zip(sv.values.iter()) {
-                        m.insert(idx.to_string(), serde_json::Value::from(val));
-                    }
-                    serde_json::Value::Object(m)
-                });
-                let record = WalRecord {
-                    op: "update".to_string(),
-                    docs: vec![serde_json::json!({
-                        "id": doc.id,
-                        "namespace": doc.namespace,
-                        "text": doc.text,
-                        "metadata": doc.metadata,
-                        "vector": vec,
-                        "sparse_vector": sparse_val,
-                        "colbert_tokens": doc.colbert_tokens,
-                    })],
-                    ids: Vec::new(),
+                let bin_doc = BinaryWalDoc {
+                    id: &doc.id,
+                    namespace: doc.namespace.as_deref(),
+                    text: &doc.text,
+                    metadata: &doc.metadata,
+                    sparse_vector: doc.sparse_vector.as_ref(),
+                    colbert_tokens: doc.colbert_tokens.as_deref(),
+                    vector: &vec,
                 };
-                let lsn = wal.append_lsn(&record)?;
+                let lsn = wal.append_binary_lsn("update", &[bin_doc])?;
                 self.current_lsn = self.current_lsn.max(lsn);
                 if self.memtable_min_lsn == 0 {
                     self.memtable_min_lsn = lsn;
@@ -2022,8 +2215,7 @@ impl NativeCollection {
         use_ann: Option<bool>,
         rerank_k: Option<usize>,
     ) -> Result<Vec<NativeSearchResult>, SutraError> {
-        let effective_ann = self.resolve_use_ann(use_ann);
-        self.query_with_rerank(
+        self.query_with_options_and_decay(
             vector,
             text,
             sparse_vector,
@@ -2038,9 +2230,73 @@ impl NativeCollection {
             bm25_weight,
             sparse_weight,
             colbert_weight,
+            use_ann,
+            rerank_k,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_with_options_and_decay(
+        &self,
+        vector: Option<&[f32]>,
+        text: Option<&str>,
+        sparse_vector: Option<&crate::sparse::SparseVector>,
+        colbert_tokens: Option<&[Vec<f32>]>,
+        namespace: Option<&str>,
+        filter: Option<&Value>,
+        top_k: usize,
+        hybrid: bool,
+        alpha: Option<f32>,
+        rrf_constant: usize,
+        dense_weight: f32,
+        bm25_weight: f32,
+        sparse_weight: f32,
+        colbert_weight: f32,
+        use_ann: Option<bool>,
+        rerank_k: Option<usize>,
+        time_decay: Option<&TimeDecayConfig>,
+    ) -> Result<Vec<NativeSearchResult>, SutraError> {
+        if let Some(td) = time_decay {
+            td.validate()?;
+        }
+        let effective_ann = self.resolve_use_ann(use_ann);
+        let fetch_k = if time_decay.is_some() && top_k > 0 {
+            top_k.saturating_mul(4).max(200)
+        } else {
+            top_k
+        };
+        let mut results = self.query_with_rerank(
+            vector,
+            text,
+            sparse_vector,
+            colbert_tokens,
+            namespace,
+            filter,
+            fetch_k,
+            hybrid,
+            alpha,
+            rrf_constant,
+            dense_weight,
+            bm25_weight,
+            sparse_weight,
+            colbert_weight,
             effective_ann,
             rerank_k,
-        )
+        )?;
+        if let Some(td) = time_decay {
+            let origin = td.resolve_origin_epoch_s();
+            for r in &mut results {
+                r.score = td.blend_score(r.score, &r.metadata, origin);
+            }
+            results.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            results.truncate(top_k);
+        }
+        Ok(results)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2227,6 +2483,8 @@ impl NativeCollection {
                 "Fusion weights must be finite numbers >= 0.0".into(),
             ));
         }
+
+        FilterEngine::validate(filter)?;
 
         if top_k == 0 {
             return Ok(Vec::new());
@@ -2736,9 +2994,13 @@ impl NativeCollection {
 
         // 4. Score Neural Sparse Vectors
         let mut sparse_scores = Vec::new();
+        let wand_k = top_k
+            .saturating_mul(4)
+            .max(rerank_k.unwrap_or(top_k))
+            .min(n);
         if let Some(sv) = sparse_vector {
             sparse_scores.resize(n, 0.0f32);
-            let sparse_hits = self.sparse_index.search(sv, n, Some(&mask));
+            let sparse_hits = self.sparse_index.search(sv, wand_k, Some(&mask));
             for (id, sc) in sparse_hits {
                 let idx = id as usize;
                 if idx < n {
@@ -2751,7 +3013,7 @@ impl NativeCollection {
         let mut colbert_scores = Vec::new();
         if let Some(ct) = colbert_tokens {
             colbert_scores.resize(n, 0.0f32);
-            let colbert_hits = self.colbert_index.try_query_maxsim(ct, Some(&mask), n)?;
+            let colbert_hits = self.colbert_index.try_query_maxsim(ct, Some(&mask), wand_k)?;
             for (id, sc) in colbert_hits {
                 let idx = id as usize;
                 if idx < n {
@@ -2907,6 +3169,7 @@ impl NativeCollection {
         idf_overrides: Option<&HashMap<String, f32>>,
         avg_dl_override: Option<f32>,
     ) -> Result<SegmentQueryOutput, SutraError> {
+        FilterEngine::validate(filter)?;
         if top_k == 0 {
             return Ok(SegmentQueryOutput {
                 direct_hits: Vec::new(),
@@ -3511,6 +3774,8 @@ impl NativeCollection {
             }
         }
 
+        FilterEngine::validate(filter)?;
+
         if top_k == 0 {
             return Ok(Vec::new());
         }
@@ -3694,6 +3959,18 @@ impl NativeCollection {
     /// Flushes active non-tombstoned memtable documents into a new immutable `SealedSegment`,
     /// atomically persists `MANIFEST.json`, and truncates WAL entries <= `flushed_lsn`.
     pub fn flush_memtable_to_segment(&mut self) -> Result<Option<SegmentMeta>, SutraError> {
+        self.flush_memtable_to_segment_internal(true)
+    }
+
+    /// Flushes memtable to immutable segment during graceful shutdown without spawning background threads.
+    pub fn flush_memtable_for_shutdown(&mut self) -> Result<Option<SegmentMeta>, SutraError> {
+        self.flush_memtable_to_segment_internal(false)
+    }
+
+    fn flush_memtable_to_segment_internal(
+        &mut self,
+        allow_auto_compact: bool,
+    ) -> Result<Option<SegmentMeta>, SutraError> {
         let Some(ref sp) = self.storage_path.clone() else {
             return Err(SutraError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -3832,6 +4109,18 @@ impl NativeCollection {
             wal.truncate_through_lsn(max_lsn)?;
         }
 
+        if allow_auto_compact && self.should_auto_compact() {
+            if let Some(arc) = self.self_handle.as_ref().and_then(|w| w.upgrade()) {
+                if let Some(flight_guard) = CompactionFlightGuard::try_acquire(&self.compaction_in_flight) {
+                    let _ = Self::spawn_background_compaction_with_guard(arc, Some(0.25), flight_guard);
+                }
+            } else if !self.managed_async_compaction {
+                if let Some(_flight_guard) = CompactionFlightGuard::try_acquire(&self.compaction_in_flight) {
+                    let _ = self.compact_segments(Some(0.25));
+                }
+            }
+        }
+
         Ok(Some(seg_meta))
     }
 
@@ -3864,7 +4153,7 @@ impl NativeCollection {
         let mut deleted_from_seg: Vec<usize> = Vec::new();
         let mut delta_docs: Vec<NativeDocument> = Vec::new();
         let mut delta_vecs: Vec<Vec<f32>> = Vec::new();
-        let mut checkpoint_wal_docs: Vec<serde_json::Value> = Vec::new();
+        let mut checkpoint_indices: Vec<usize> = Vec::new();
 
         if had_loaded_state {
             let mut seg_id_to_local: HashMap<&str, usize> = HashMap::with_capacity(seg.ids.len());
@@ -3889,22 +4178,7 @@ impl NativeCollection {
                     if mem_owned != base_doc || vec_changed {
                         if let Some(vec) = mem_vec_opt {
                             deleted_from_seg.push(local_idx);
-                            let sparse_val = mem_owned.sparse_vector.as_ref().map(|sv| {
-                                let mut m = serde_json::Map::new();
-                                for (&k, &v) in sv.indices.iter().zip(sv.values.iter()) {
-                                    m.insert(k.to_string(), serde_json::Value::from(v));
-                                }
-                                serde_json::Value::Object(m)
-                            });
-                            checkpoint_wal_docs.push(serde_json::json!({
-                                "id": mem_owned.id,
-                                "namespace": mem_owned.namespace,
-                                "text": mem_owned.text,
-                                "metadata": mem_owned.metadata,
-                                "vector": vec,
-                                "sparse_vector": sparse_val,
-                                "colbert_tokens": mem_owned.colbert_tokens,
-                            }));
+                            checkpoint_indices.push(delta_docs.len());
                             delta_docs.push(mem_owned);
                             delta_vecs.push(vec);
                         }
@@ -3929,13 +4203,24 @@ impl NativeCollection {
         }
 
         // Write full promoted WAL checkpoint for any modified base docs BEFORE marking tombstones on disk
-        if !checkpoint_wal_docs.is_empty() {
+        if !checkpoint_indices.is_empty() {
             if let Some(ref mut wal) = self.wal {
-                let lsn = wal.append_lsn(&WalRecord {
-                    op: "insert".to_string(),
-                    docs: checkpoint_wal_docs,
-                    ids: Vec::new(),
-                })?;
+                let bin_docs: Vec<BinaryWalDoc<'_>> = checkpoint_indices
+                    .iter()
+                    .map(|&di| {
+                        let d = &delta_docs[di];
+                        BinaryWalDoc {
+                            id: &d.id,
+                            namespace: d.namespace.as_deref(),
+                            text: &d.text,
+                            metadata: &d.metadata,
+                            sparse_vector: d.sparse_vector.as_ref(),
+                            colbert_tokens: d.colbert_tokens.as_deref(),
+                            vector: &delta_vecs[di],
+                        }
+                    })
+                    .collect();
+                let lsn = wal.append_binary_lsn("insert", &bin_docs)?;
                 self.current_lsn = self.current_lsn.max(lsn);
             }
         }
@@ -3993,6 +4278,19 @@ impl NativeCollection {
             self.insert_internal(delta_docs, delta_vecs, false)?;
         }
 
+        // Clean up superseded legacy .sutra / .sutra.idx files safely after MANIFEST.json is durable.
+        for legacy_file in [sp.clone(), index_sidecar_path(sp)] {
+            if let Err(e) = std::fs::remove_file(&legacy_file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "[SutraDB] Warning: failed to remove migrated legacy file '{}': {}",
+                        legacy_file.display(),
+                        e
+                    );
+                }
+            }
+        }
+
         Ok(Some(seg_meta))
     }
 
@@ -4027,6 +4325,16 @@ impl NativeCollection {
             if small.len() >= 2 {
                 selected = small;
             }
+        }
+        if guard.len() >= 8 && selected.len() < 2 {
+            let mut candidates: Vec<Arc<SealedSegment>> = guard
+                .iter()
+                .filter(|s| !selected.iter().any(|sel| sel.segment_id == s.segment_id))
+                .cloned()
+                .collect();
+            candidates.sort_by_key(|s| (s.active_count(), s.segment_id));
+            let need = 8usize.saturating_sub(selected.len());
+            selected.extend(candidates.into_iter().take(need));
         }
         drop(guard);
 
@@ -4244,21 +4552,48 @@ impl NativeCollection {
         tombstone_threshold: Option<f64>,
     ) -> std::thread::JoinHandle<Result<usize, SutraError>> {
         std::thread::spawn(move || {
-            let plan = {
-                let mut guard = collection
-                    .write()
+            let flight_flag = {
+                let guard = collection
+                    .read()
                     .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
-                guard.prepare_segment_compaction(tombstone_threshold)
+                Arc::clone(&guard.compaction_in_flight)
             };
-            let Some(plan) = plan else {
+            let Some(_flight_guard) = CompactionFlightGuard::try_acquire(&flight_flag) else {
                 return Ok(0);
             };
-            let output = Self::execute_segment_compaction(plan)?;
+            Self::run_background_compaction_locked(collection, tombstone_threshold)
+        })
+    }
+
+    fn spawn_background_compaction_with_guard(
+        collection: Arc<RwLock<NativeCollection>>,
+        tombstone_threshold: Option<f64>,
+        flight_guard: CompactionFlightGuard,
+    ) -> std::thread::JoinHandle<Result<usize, SutraError>> {
+        std::thread::spawn(move || {
+            let _flight_guard = flight_guard;
+            Self::run_background_compaction_locked(collection, tombstone_threshold)
+        })
+    }
+
+    fn run_background_compaction_locked(
+        collection: Arc<RwLock<NativeCollection>>,
+        tombstone_threshold: Option<f64>,
+    ) -> Result<usize, SutraError> {
+        let plan = {
             let mut guard = collection
                 .write()
                 .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
-            guard.commit_segment_compaction(output.built, &output.replaced_ids)
-        })
+            guard.prepare_segment_compaction(tombstone_threshold)
+        };
+        let Some(plan) = plan else {
+            return Ok(0);
+        };
+        let output = Self::execute_segment_compaction(plan)?;
+        let mut guard = collection
+            .write()
+            .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
+        guard.commit_segment_compaction(output.built, &output.replaced_ids)
     }
 
     pub fn save<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<u64, SutraError> {
@@ -4270,6 +4605,9 @@ impl NativeCollection {
                 None => return Err(SutraError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "No storage path"))),
             },
         };
+        if self.dir_lock.is_none() {
+            self.dir_lock = Some(CollectionDirLock::acquire(&p)?);
+        }
 
         if self.lsm_manifest.is_some() || self.has_sealed_segments() {
             let new_lsm = lsm_dir_for_storage(&p);
@@ -4519,6 +4857,9 @@ impl NativeCollection {
                 None => return Err(SutraError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "No storage path"))),
             },
         };
+        if self.dir_lock.is_none() {
+            self.dir_lock = Some(CollectionDirLock::acquire(&p)?);
+        }
 
         let lsm_dir = lsm_dir_for_storage(&p);
         let manifest_path = manifest_path_for(&lsm_dir);

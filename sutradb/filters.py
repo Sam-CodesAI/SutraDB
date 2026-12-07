@@ -4,12 +4,68 @@ Evaluates JSON predicate ASTs ($eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $conta
 and generates high-speed boolean bitmasks with nested dot-notation path resolution.
 """
 
+from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import re
 import re._constants as _re_const
 import math
 import numpy as np
+
+_ISO8601_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?$"
+)
+
+
+def parse_iso8601_epoch_ms(val: Any) -> Optional[int]:
+    """Parses strict ISO-8601 / RFC 3339 date or datetime strings into UTC Unix epoch milliseconds."""
+    if not isinstance(val, str) or len(val) < 10 or not val.isascii():
+        return None
+    m = _ISO8601_RE.match(val)
+    if m is None:
+        return None
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hour = int(m.group(4)) if m.group(4) is not None else 0
+    minute = int(m.group(5)) if m.group(5) is not None else 0
+    second = int(m.group(6)) if m.group(6) is not None else 0
+    frac = m.group(7)
+    ms = int(frac[:3].ljust(3, "0")) if frac is not None else 0
+    try:
+        dt = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    epoch_ms = int(dt.timestamp()) * 1000 + ms
+    if m.group(9) is not None:
+        tz_h, tz_m = int(m.group(10)), int(m.group(11))
+        if tz_h > 23 or tz_m > 59:
+            return None
+        sign = -1 if m.group(9) == "-" else 1
+        epoch_ms -= sign * (tz_h * 3600 + tz_m * 60) * 1000
+    return epoch_ms
+
+
+def _compare_order(field_value: Any, target: Any, cmp_fn: Callable[[Any, Any], bool]) -> bool:
+    """Preserves full i64 precision and evaluates ISO-8601 dates chronologically without breaking non-date strings."""
+    if field_value is None or isinstance(field_value, bool) or target is None or isinstance(target, bool):
+        return False
+    if isinstance(field_value, list):
+        if isinstance(target, (int, float)) or parse_iso8601_epoch_ms(target) is not None:
+            return any(_compare_order(item, target, cmp_fn) for item in field_value)
+        return False
+    if isinstance(field_value, (int, float)) and isinstance(target, (int, float)):
+        if (isinstance(field_value, float) and not math.isfinite(field_value)) or (
+            isinstance(target, float) and not math.isfinite(target)
+        ):
+            return False
+        return cmp_fn(field_value, target)
+    if isinstance(field_value, str) and isinstance(target, str):
+        ta = parse_iso8601_epoch_ms(field_value)
+        tb = parse_iso8601_epoch_ms(target)
+        if ta is not None and tb is not None:
+            return cmp_fn(ta, tb)
+        return False
+    return False
 
 _MAX_REGEX_LENGTH = 512
 _MAX_REGEX_DEPTH = 16
@@ -269,36 +325,16 @@ class FilterEngine:
                 if _values_equal_or_element(field_value, target):
                     return False
             elif op == "$gt":
-                if field_value is None:
-                    return False
-                try:
-                    if not (field_value > target):
-                        return False
-                except TypeError:
+                if not _compare_order(field_value, target, lambda a, b: a > b):
                     return False
             elif op == "$gte":
-                if field_value is None:
-                    return False
-                try:
-                    if not (field_value >= target):
-                        return False
-                except TypeError:
+                if not _compare_order(field_value, target, lambda a, b: a >= b):
                     return False
             elif op == "$lt":
-                if field_value is None:
-                    return False
-                try:
-                    if not (field_value < target):
-                        return False
-                except TypeError:
+                if not _compare_order(field_value, target, lambda a, b: a < b):
                     return False
             elif op == "$lte":
-                if field_value is None:
-                    return False
-                try:
-                    if not (field_value <= target):
-                        return False
-                except TypeError:
+                if not _compare_order(field_value, target, lambda a, b: a <= b):
                     return False
             elif op == "$in":
                 if not isinstance(target, (list, tuple, set)):
@@ -408,12 +444,21 @@ class FilterEngine:
 
         return True
 
+    MAX_FILTER_DEPTH = 32
+
     @classmethod
-    def evaluate(cls, metadata: Optional[Dict[str, Any]], filter_spec: Optional[Dict[str, Any]]) -> bool:
+    def evaluate(
+        cls,
+        metadata: Optional[Dict[str, Any]],
+        filter_spec: Optional[Dict[str, Any]],
+        _depth: int = 0,
+    ) -> bool:
         """
         Evaluates a complete filter specification against a document metadata dictionary.
         Supports compound logical operators: $and, $or, $not, and dot-notation paths.
         """
+        if _depth > cls.MAX_FILTER_DEPTH:
+            raise ValueError(f"Filter nesting depth exceeds maximum allowed depth of {cls.MAX_FILTER_DEPTH}")
         if not filter_spec:
             return True
         if metadata is None:
@@ -423,20 +468,23 @@ class FilterEngine:
             if key == "$and":
                 if not isinstance(value, list):
                     raise ValueError("$and operator requires a list of conditions")
-                if not all(cls.evaluate(metadata, sub_filter) for sub_filter in value):
+                if not all(cls.evaluate(metadata, sub_filter, _depth + 1) for sub_filter in value):
                     return False
 
             elif key == "$or":
                 if not isinstance(value, list):
                     raise ValueError("$or operator requires a list of conditions")
-                if not any(cls.evaluate(metadata, sub_filter) for sub_filter in value):
+                if not any(cls.evaluate(metadata, sub_filter, _depth + 1) for sub_filter in value):
                     return False
 
             elif key == "$not":
                 if not isinstance(value, dict):
                     raise ValueError("$not operator requires a dictionary condition")
-                if cls.evaluate(metadata, value):
+                if cls.evaluate(metadata, value, _depth + 1):
                     return False
+
+            elif isinstance(key, str) and key.startswith("$"):
+                raise ValueError(f"Unknown filter operator: {key}")
 
             else:
                 field_val = resolve_nested_path(metadata, key)

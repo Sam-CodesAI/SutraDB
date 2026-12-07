@@ -6,7 +6,7 @@ SSRF/URL validation, path escaping, finite-float enforcement, and clean error re
 
 import json
 import math
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 import httpx
 
 from sutradb.core import require_url_path_segment, validate_http_url
@@ -115,7 +115,7 @@ class SutraClient:
         name: str,
         dimension: int,
         metric: str = "cosine",
-        enable_wal: bool = False,
+        enable_wal: bool = True,
     ) -> Dict[str, Any]:
         _seg(name, "collection")
         return self._request(
@@ -128,6 +128,9 @@ class SutraClient:
                 "enable_wal": enable_wal,
             },
         )
+
+    def stats(self, collection_name: str) -> Dict[str, Any]:
+        return self._request("GET", f"/collections/{_seg(collection_name, 'collection')}/stats")
 
     def drop_collection(self, name: str) -> Dict[str, Any]:
         return self._request("DELETE", f"/collections/{_seg(name, 'collection')}")
@@ -144,6 +147,32 @@ class SutraClient:
             "POST",
             f"/collections/{_seg(collection_name, 'collection')}/upsert",
             json_body={"documents": list(documents)},
+        )
+
+    def get(self, collection_name: str, doc_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            return self._request(
+                "GET",
+                f"/collections/{_seg(collection_name, 'collection')}/documents/{_seg(doc_id, 'doc_id')}",
+            )
+        except SutraClientError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def list_documents(
+        self,
+        collection_name: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise SutraClientError(f"limit must be an integer between 1 and 10000, got {limit!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise SutraClientError(f"offset must be a non-negative integer, got {offset!r}")
+        return self._request(
+            "GET",
+            f"/collections/{_seg(collection_name, 'collection')}/documents?limit={limit}&offset={offset}",
         )
 
     def update_metadata(self, collection_name: str, doc_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
@@ -169,25 +198,69 @@ class SutraClient:
         namespace: Optional[str] = None,
         top_k: int = 10,
         hybrid: bool = True,
-        use_ann: bool = False,
+        use_ann: Optional[bool] = None,
+        rerank_k: Optional[int] = None,
+        alpha: Optional[float] = None,
+        rrf_constant: Optional[int] = None,
+        sparse_vector: Optional[Dict[Union[int, str], float]] = None,
+        colbert_tokens: Optional[Sequence[Sequence[float]]] = None,
+        dense_weight: Optional[float] = None,
+        bm25_weight: Optional[float] = None,
+        sparse_weight: Optional[float] = None,
+        colbert_weight: Optional[float] = None,
+        time_decay: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        payload = {
-            "vector": vector,
-            "text": text,
-            "filter": filter,
-            "namespace": namespace,
+        payload: Dict[str, Any] = {
             "top_k": top_k,
             "hybrid": hybrid,
-            "use_ann": use_ann,
         }
+        if vector is not None:
+            payload["vector"] = vector
+        if text is not None:
+            payload["text"] = text
+        if filter is not None:
+            payload["filter"] = filter
+        if namespace is not None:
+            payload["namespace"] = namespace
+        if use_ann is not None:
+            payload["use_ann"] = use_ann
+        if rerank_k is not None:
+            payload["rerank_k"] = rerank_k
+        if alpha is not None:
+            payload["alpha"] = alpha
+        if rrf_constant is not None:
+            payload["rrf_constant"] = rrf_constant
+        if sparse_vector is not None:
+            payload["sparse_vector"] = {str(k): v for k, v in sparse_vector.items()}
+        if colbert_tokens is not None:
+            payload["colbert_tokens"] = colbert_tokens
+        if dense_weight is not None:
+            payload["dense_weight"] = dense_weight
+        if bm25_weight is not None:
+            payload["bm25_weight"] = bm25_weight
+        if sparse_weight is not None:
+            payload["sparse_weight"] = sparse_weight
+        if colbert_weight is not None:
+            payload["colbert_weight"] = colbert_weight
+        if time_decay is not None:
+            payload["time_decay"] = time_decay
         return self._request(
             "POST",
             f"/collections/{_seg(collection_name, 'collection')}/query",
             json_body=payload,
         ).get("results", [])
 
+    def enable_bq(self, collection_name: str) -> Dict[str, Any]:
+        return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/bq", json_body={})
+
     def enable_sq8(self, collection_name: str) -> Dict[str, Any]:
         return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/sq8")
+
+    def compact(self, collection_name: str) -> Dict[str, Any]:
+        return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/compact", json_body={})
+
+    def save(self, collection_name: str) -> Dict[str, Any]:
+        return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/save", json_body={})
 
     def build_hnsw(self, collection_name: str, m: int = 16, ef_construction: int = 64, ef_search: int = 32) -> Dict[str, Any]:
         return self._request(

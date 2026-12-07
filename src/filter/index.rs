@@ -1,4 +1,6 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use roaring::RoaringBitmap;
 use serde_json::Value;
 
@@ -10,6 +12,23 @@ pub fn float_to_sortable_u64(f: f64) -> u64 {
         !bits
     } else {
         bits ^ 0x8000_0000_0000_0000
+    }
+}
+
+/// Maps signed `i64` to `u64` preserving signed total order (`i64::MIN -> 0`, `0 -> 2^63`, `i64::MAX -> u64::MAX`).
+#[inline]
+pub fn i64_to_sortable_u64(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
+#[inline]
+fn range_bounds_from_sortable(key: u64, op: &str) -> (Bound<u64>, Bound<u64>) {
+    match op {
+        "$gt" => (Bound::Excluded(key), Bound::Unbounded),
+        "$gte" => (Bound::Included(key), Bound::Unbounded),
+        "$lt" => (Bound::Unbounded, Bound::Excluded(key)),
+        "$lte" => (Bound::Unbounded, Bound::Included(key)),
+        _ => (Bound::Unbounded, Bound::Unbounded),
     }
 }
 
@@ -33,13 +52,19 @@ impl IndexEval {
 pub struct SecondaryMetadataIndex {
     /// Categorical inverted index: field_name -> type-tagged value key ("s:<str>", "b:true"/"b:false", "n:<num>") -> RoaringBitmap of doc_ids
     categorical: HashMap<String, HashMap<String, RoaringBitmap>>,
-    /// Numerical range index: field_name -> sortable_u64 -> RoaringBitmap of doc_ids
+    /// Numerical float range index: field_name -> sortable_u64(f64) -> RoaringBitmap of doc_ids
     numerical: HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+    /// Exact 64-bit integer range index: field_name -> sortable_u64(i64) -> RoaringBitmap of doc_ids
+    int_numerical: HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+    /// ISO-8601 epoch-ms range index: field_name -> sortable_u64(i64 epoch ms) -> RoaringBitmap of doc_ids
+    date_numerical: HashMap<String, BTreeMap<u64, RoaringBitmap>>,
     /// Presence index for all non-null fields (including objects and empty arrays)
     field_exists: HashMap<String, RoaringBitmap>,
     /// Reverse maps for O(k) document removal
     doc_categorical_keys: HashMap<u32, Vec<(String, String)>>,
     doc_numerical_keys: HashMap<u32, Vec<(String, u64)>>,
+    doc_int_numerical_keys: HashMap<u32, Vec<(String, u64)>>,
+    doc_date_numerical_keys: HashMap<u32, Vec<(String, u64)>>,
     doc_exists_keys: HashMap<u32, Vec<String>>,
     /// All active document IDs in this index
     all_docs: RoaringBitmap,
@@ -65,14 +90,28 @@ impl SecondaryMetadataIndex {
         Self {
             categorical,
             numerical,
+            int_numerical: HashMap::new(),
+            date_numerical: HashMap::new(),
             field_exists,
             doc_categorical_keys: HashMap::new(),
             doc_numerical_keys: HashMap::new(),
+            doc_int_numerical_keys: HashMap::new(),
+            doc_date_numerical_keys: HashMap::new(),
             doc_exists_keys: HashMap::new(),
             all_docs,
             doc_count,
             has_untracked_docs: true,
         }
+    }
+
+    pub fn with_extended_trees(
+        mut self,
+        int_numerical: HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+        date_numerical: HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+    ) -> Self {
+        self.int_numerical = int_numerical;
+        self.date_numerical = date_numerical;
+        self
     }
 
     pub fn categorical_map(&self) -> &HashMap<String, HashMap<String, RoaringBitmap>> {
@@ -81,6 +120,14 @@ impl SecondaryMetadataIndex {
 
     pub fn numerical_map(&self) -> &HashMap<String, BTreeMap<u64, RoaringBitmap>> {
         &self.numerical
+    }
+
+    pub fn int_numerical_map(&self) -> &HashMap<String, BTreeMap<u64, RoaringBitmap>> {
+        &self.int_numerical
+    }
+
+    pub fn date_numerical_map(&self) -> &HashMap<String, BTreeMap<u64, RoaringBitmap>> {
+        &self.date_numerical
     }
 
     pub fn field_exists_map(&self) -> &HashMap<String, RoaringBitmap> {
@@ -138,28 +185,42 @@ impl SecondaryMetadataIndex {
                 }
                 Value::Number(num) => {
                     self.insert_exists(&full_key, doc_id);
-                    if let Some(f) = num.as_f64() {
-                        self.insert_numerical(&full_key, f, doc_id);
-                    } else {
+                    if let Some(i) = num.as_i64() {
+                        self.insert_int_numerical(&full_key, i, doc_id);
+                    } else if num.as_u64().is_some() {
                         self.insert_categorical(&full_key, &Self::categorical_number_key(num), doc_id);
+                    } else if let Some(f) = num.as_f64() {
+                        if f.is_finite() {
+                            self.insert_numerical(&full_key, f, doc_id);
+                        }
                     }
                 }
                 Value::String(s) => {
                     self.insert_exists(&full_key, doc_id);
                     self.insert_categorical(&full_key, &Self::categorical_string_key(s), doc_id);
+                    if let Some(epoch_ms) = crate::filter::parse_iso8601_epoch_ms(s) {
+                        self.insert_date_numerical(&full_key, epoch_ms, doc_id);
+                    }
                 }
                 Value::Array(arr) => {
                     self.insert_exists(&full_key, doc_id);
                     for item in arr {
                         match item {
                             Value::String(s) => {
-                                self.insert_categorical(&full_key, &Self::categorical_string_key(s), doc_id)
+                                self.insert_categorical(&full_key, &Self::categorical_string_key(s), doc_id);
+                                if let Some(epoch_ms) = crate::filter::parse_iso8601_epoch_ms(s) {
+                                    self.insert_date_numerical(&full_key, epoch_ms, doc_id);
+                                }
                             }
                             Value::Number(n) => {
-                                if let Some(f) = n.as_f64() {
-                                    self.insert_numerical(&full_key, f, doc_id);
-                                } else {
+                                if let Some(i) = n.as_i64() {
+                                    self.insert_int_numerical(&full_key, i, doc_id);
+                                } else if n.as_u64().is_some() {
                                     self.insert_categorical(&full_key, &Self::categorical_number_key(n), doc_id);
+                                } else if let Some(f) = n.as_f64() {
+                                    if f.is_finite() {
+                                        self.insert_numerical(&full_key, f, doc_id);
+                                    }
                                 }
                             }
                             Value::Bool(b) => {
@@ -210,13 +271,67 @@ impl SecondaryMetadataIndex {
         }
     }
 
+    fn insert_int_numerical(&mut self, field: &str, value: i64, doc_id: u32) {
+        let sort_key = i64_to_sortable_u64(value);
+        let field_btree = self.int_numerical.entry(field.to_string()).or_default();
+        let bitmap = field_btree.entry(sort_key).or_default();
+        if bitmap.insert(doc_id) {
+            self.doc_int_numerical_keys
+                .entry(doc_id)
+                .or_default()
+                .push((field.to_string(), sort_key));
+        }
+    }
+
+    fn insert_date_numerical(&mut self, field: &str, epoch_ms: i64, doc_id: u32) {
+        let sort_key = i64_to_sortable_u64(epoch_ms);
+        let field_btree = self.date_numerical.entry(field.to_string()).or_default();
+        let bitmap = field_btree.entry(sort_key).or_default();
+        if bitmap.insert(doc_id) {
+            self.doc_date_numerical_keys
+                .entry(doc_id)
+                .or_default()
+                .push((field.to_string(), sort_key));
+        }
+    }
+
+    fn remove_btree_keys(
+        tree_map: &mut HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+        keys: Vec<(String, u64)>,
+        doc_id: u32,
+    ) {
+        for (field, sort_key) in keys {
+            let mut remove_field = false;
+            if let Some(field_btree) = tree_map.get_mut(&field) {
+                let mut remove_key = false;
+                if let Some(bitmap) = field_btree.get_mut(&sort_key) {
+                    bitmap.remove(doc_id);
+                    remove_key = bitmap.is_empty();
+                }
+                if remove_key {
+                    field_btree.remove(&sort_key);
+                }
+                remove_field = field_btree.is_empty();
+            }
+            if remove_field {
+                tree_map.remove(&field);
+            }
+        }
+    }
+
     /// Removes a document ID from all indexes in O(k) time where k is the document's indexed keys.
     pub fn remove_document(&mut self, doc_id: u32) {
         let was_active = self.all_docs.remove(doc_id);
         let cat_keys = self.doc_categorical_keys.remove(&doc_id);
         let num_keys = self.doc_numerical_keys.remove(&doc_id);
+        let int_keys = self.doc_int_numerical_keys.remove(&doc_id);
+        let date_keys = self.doc_date_numerical_keys.remove(&doc_id);
         let ex_keys = self.doc_exists_keys.remove(&doc_id);
-        let was_tracked = cat_keys.is_some() || num_keys.is_some() || ex_keys.is_some();
+        let was_tracked = cat_keys.is_some()
+            || num_keys.is_some()
+            || int_keys.is_some()
+            || date_keys.is_some()
+            || ex_keys.is_some();
 
         if let Some(keys) = cat_keys {
             for (field, val) in keys {
@@ -238,23 +353,13 @@ impl SecondaryMetadataIndex {
             }
         }
         if let Some(keys) = num_keys {
-            for (field, sort_key) in keys {
-                let mut remove_field = false;
-                if let Some(field_btree) = self.numerical.get_mut(&field) {
-                    let mut remove_key = false;
-                    if let Some(bitmap) = field_btree.get_mut(&sort_key) {
-                        bitmap.remove(doc_id);
-                        remove_key = bitmap.is_empty();
-                    }
-                    if remove_key {
-                        field_btree.remove(&sort_key);
-                    }
-                    remove_field = field_btree.is_empty();
-                }
-                if remove_field {
-                    self.numerical.remove(&field);
-                }
-            }
+            Self::remove_btree_keys(&mut self.numerical, keys, doc_id);
+        }
+        if let Some(keys) = int_keys {
+            Self::remove_btree_keys(&mut self.int_numerical, keys, doc_id);
+        }
+        if let Some(keys) = date_keys {
+            Self::remove_btree_keys(&mut self.date_numerical, keys, doc_id);
         }
         if let Some(keys) = ex_keys {
             for field in keys {
@@ -277,13 +382,15 @@ impl SecondaryMetadataIndex {
                 });
                 !field_map.is_empty()
             });
-            self.numerical.retain(|_, field_btree| {
-                field_btree.retain(|_, bm| {
-                    bm.remove(doc_id);
-                    !bm.is_empty()
+            for tree_map in [&mut self.numerical, &mut self.int_numerical, &mut self.date_numerical] {
+                tree_map.retain(|_, field_btree| {
+                    field_btree.retain(|_, bm| {
+                        bm.remove(doc_id);
+                        !bm.is_empty()
+                    });
+                    !field_btree.is_empty()
                 });
-                !field_btree.is_empty()
-            });
+            }
             self.field_exists.retain(|_, bm| {
                 bm.remove(doc_id);
                 !bm.is_empty()
@@ -295,9 +402,13 @@ impl SecondaryMetadataIndex {
     pub fn clear(&mut self) {
         self.categorical.clear();
         self.numerical.clear();
+        self.int_numerical.clear();
+        self.date_numerical.clear();
         self.field_exists.clear();
         self.doc_categorical_keys.clear();
         self.doc_numerical_keys.clear();
+        self.doc_int_numerical_keys.clear();
+        self.doc_date_numerical_keys.clear();
         self.doc_exists_keys.clear();
         self.all_docs.clear();
         self.doc_count = 0;
@@ -329,10 +440,13 @@ impl SecondaryMetadataIndex {
             return None;
         }
 
-        Some(self.evaluate_object_checked(filter_obj).into_parts())
+        Some(self.evaluate_object_checked(filter_obj, 0).into_parts())
     }
 
-    fn evaluate_object_checked(&self, obj: &serde_json::Map<String, Value>) -> IndexEval {
+    fn evaluate_object_checked(&self, obj: &serde_json::Map<String, Value>, depth: usize) -> IndexEval {
+        if depth > crate::filter::MAX_FILTER_DEPTH {
+            return IndexEval::Superset(self.all_docs.clone());
+        }
         let mut result_bitmap = self.all_docs.clone();
         let mut all_exact = true;
         let mut first = true;
@@ -347,7 +461,7 @@ impl SecondaryMetadataIndex {
                             match sub {
                                 Value::Object(sub_obj) if !sub_obj.is_empty() => {
                                     let (sub_bm, sub_exact) =
-                                        self.evaluate_object_checked(sub_obj).into_parts();
+                                        self.evaluate_object_checked(sub_obj, depth + 1).into_parts();
                                     and_bm &= sub_bm;
                                     and_exact &= sub_exact;
                                 }
@@ -370,7 +484,7 @@ impl SecondaryMetadataIndex {
                             match sub {
                                 Value::Object(sub_obj) if !sub_obj.is_empty() => {
                                     let (sub_bm, sub_exact) =
-                                        self.evaluate_object_checked(sub_obj).into_parts();
+                                        self.evaluate_object_checked(sub_obj, depth + 1).into_parts();
                                     or_bm |= sub_bm;
                                     or_exact &= sub_exact;
                                 }
@@ -391,7 +505,7 @@ impl SecondaryMetadataIndex {
                 }
                 "$not" => match val {
                     Value::Object(sub_obj) if !sub_obj.is_empty() => {
-                        match self.evaluate_object_checked(sub_obj) {
+                        match self.evaluate_object_checked(sub_obj, depth + 1) {
                             IndexEval::Exact(sub_bm) => (&self.all_docs - &sub_bm, true),
                             IndexEval::Superset(_) => (self.all_docs.clone(), false),
                         }
@@ -418,13 +532,38 @@ impl SecondaryMetadataIndex {
     }
 
     fn match_scalar_exact(&self, field: &str, val: &Value) -> Option<RoaringBitmap> {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
         match val {
             Value::String(s) => Some(self.get_categorical_exact(field, &Self::categorical_string_key(s))),
             Value::Bool(b) => Some(self.get_categorical_exact(field, Self::categorical_bool_key(*b))),
-            Value::Number(n) => Some(if let Some(f) = n.as_f64() {
-                self.get_numerical_exact(field, f)
+            Value::Number(n) => Some(if let Some(i) = n.as_i64() {
+                let mut bm = self.get_int_numerical_exact(field, i);
+                let f = i as f64;
+                if crate::filter::cmp_i64_f64(i, f) == Some(Ordering::Equal) {
+                    bm |= self.get_numerical_exact(field, f);
+                }
+                bm
+            } else if let Some(u) = n.as_u64() {
+                let mut bm = self.get_categorical_exact(field, &Self::categorical_number_key(n));
+                let f = u as f64;
+                if crate::filter::cmp_u64_f64(u, f) == Some(Ordering::Equal) {
+                    bm |= self.get_numerical_exact(field, f);
+                }
+                bm
+            } else if let Some(f) = n.as_f64() {
+                let mut bm = self.get_numerical_exact(field, f);
+                if f.is_finite() && f.fract() == 0.0 {
+                    if (-TWO_POW_63..TWO_POW_63).contains(&f) {
+                        bm |= self.get_int_numerical_exact(field, f as i64);
+                    } else if (TWO_POW_63..TWO_POW_64).contains(&f) {
+                        let u = f as u64;
+                        bm |= self.get_categorical_exact(field, &format!("n:{}", u));
+                    }
+                }
+                bm
             } else {
-                self.get_categorical_exact(field, &Self::categorical_number_key(n))
+                RoaringBitmap::new()
             }),
             _ => None,
         }
@@ -508,45 +647,8 @@ impl SecondaryMetadataIndex {
                                 (self.all_docs.clone(), false)
                             }
                         }
-                        "$gt" => {
-                            if let Some(f) = target.as_f64() {
-                                (
-                                    self.get_numerical_range(field, Some(f), None, false, false),
-                                    true,
-                                )
-                            } else {
-                                (self.all_docs.clone(), false)
-                            }
-                        }
-                        "$gte" => {
-                            if let Some(f) = target.as_f64() {
-                                (
-                                    self.get_numerical_range(field, Some(f), None, true, false),
-                                    true,
-                                )
-                            } else {
-                                (self.all_docs.clone(), false)
-                            }
-                        }
-                        "$lt" => {
-                            if let Some(f) = target.as_f64() {
-                                (
-                                    self.get_numerical_range(field, None, Some(f), false, false),
-                                    true,
-                                )
-                            } else {
-                                (self.all_docs.clone(), false)
-                            }
-                        }
-                        "$lte" => {
-                            if let Some(f) = target.as_f64() {
-                                (
-                                    self.get_numerical_range(field, None, Some(f), false, true),
-                                    true,
-                                )
-                            } else {
-                                (self.all_docs.clone(), false)
-                            }
+                        "$gt" | "$gte" | "$lt" | "$lte" => {
+                            self.evaluate_range_op(field, op.as_str(), target)
                         }
                         "$exists" => {
                             let expected = target.as_bool().unwrap_or(false);
@@ -603,6 +705,135 @@ impl SecondaryMetadataIndex {
         RoaringBitmap::new()
     }
 
+    fn get_int_numerical_exact(&self, field: &str, value: i64) -> RoaringBitmap {
+        let key = i64_to_sortable_u64(value);
+        if let Some(btree) = self.int_numerical.get(field) {
+            if let Some(bm) = btree.get(&key) {
+                return bm.clone();
+            }
+        }
+        RoaringBitmap::new()
+    }
+
+    fn scan_btree_range(
+        tree_map: &HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+        field: &str,
+        start_bound: Bound<u64>,
+        end_bound: Bound<u64>,
+    ) -> RoaringBitmap {
+        let Some(btree) = tree_map.get(field) else {
+            return RoaringBitmap::new();
+        };
+        let mut res = RoaringBitmap::new();
+        for (_, bm) in btree.range((start_bound, end_bound)) {
+            res |= bm;
+        }
+        res
+    }
+
+    fn all_int_docs(&self, field: &str) -> RoaringBitmap {
+        Self::scan_btree_range(&self.int_numerical, field, Bound::Unbounded, Bound::Unbounded)
+    }
+
+    fn has_categorical_large_u64(&self, field: &str) -> bool {
+        self.categorical
+            .get(field)
+            .is_some_and(|m| m.keys().any(|k| k.starts_with("n:")))
+    }
+
+    fn evaluate_range_op(&self, field: &str, op: &str, target: &Value) -> (RoaringBitmap, bool) {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        match target {
+            Value::Number(num) => {
+                if self.has_categorical_large_u64(field) {
+                    return (self.all_docs.clone(), false);
+                }
+                if let Some(i) = num.as_i64() {
+                    let (int_start, int_end) = range_bounds_from_sortable(i64_to_sortable_u64(i), op);
+                    let mut bm = Self::scan_btree_range(&self.int_numerical, field, int_start, int_end);
+
+                    let f = i as f64;
+                    let ord = crate::filter::cmp_i64_f64(i, f).unwrap_or(Ordering::Equal);
+                    let fk = float_to_sortable_u64(f);
+                    let (f_start, f_end) = match (op, ord) {
+                        ("$gt" | "$gte" | "$lt" | "$lte", Ordering::Equal) => {
+                            range_bounds_from_sortable(fk, op)
+                        }
+                        // f < i: floats x > i (or >= i) must satisfy x > f; floats x < i (or <= i) satisfy x <= f
+                        ("$gt" | "$gte", Ordering::Greater) => (Bound::Excluded(fk), Bound::Unbounded),
+                        ("$lt" | "$lte", Ordering::Greater) => (Bound::Unbounded, Bound::Included(fk)),
+                        // f > i: floats x > i (or >= i) satisfy x >= f; floats x < i (or <= i) satisfy x < f
+                        ("$gt" | "$gte", Ordering::Less) => (Bound::Included(fk), Bound::Unbounded),
+                        ("$lt" | "$lte", Ordering::Less) => (Bound::Unbounded, Bound::Excluded(fk)),
+                        _ => (Bound::Unbounded, Bound::Unbounded),
+                    };
+                    bm |= Self::scan_btree_range(&self.numerical, field, f_start, f_end);
+                    (bm, true)
+                } else if num.as_u64().is_some() {
+                    // u64 > i64::MAX
+                    (self.all_docs.clone(), false)
+                } else if let Some(f) = num.as_f64() {
+                    if !f.is_finite() {
+                        return (RoaringBitmap::new(), true);
+                    }
+                    let (f_start, f_end) = range_bounds_from_sortable(float_to_sortable_u64(f), op);
+                    let mut bm = Self::scan_btree_range(&self.numerical, field, f_start, f_end);
+
+                    let int_bm = if f < -TWO_POW_63 {
+                        match op {
+                            "$gt" | "$gte" => self.all_int_docs(field),
+                            _ => RoaringBitmap::new(),
+                        }
+                    } else if f >= TWO_POW_63 {
+                        match op {
+                            "$lt" | "$lte" => self.all_int_docs(field),
+                            _ => RoaringBitmap::new(),
+                        }
+                    } else if f == -TWO_POW_63 {
+                        let (s, e) = range_bounds_from_sortable(i64_to_sortable_u64(i64::MIN), op);
+                        Self::scan_btree_range(&self.int_numerical, field, s, e)
+                    } else {
+                        let f_trunc = f.trunc();
+                        let t = f_trunc as i64;
+                        let frac = f - f_trunc;
+                        let tk = i64_to_sortable_u64(t);
+                        let (s, e) = if frac == 0.0 {
+                            range_bounds_from_sortable(tk, op)
+                        } else if frac > 0.0 {
+                            match op {
+                                "$gt" | "$gte" => (Bound::Excluded(tk), Bound::Unbounded),
+                                _ => (Bound::Unbounded, Bound::Included(tk)),
+                            }
+                        } else {
+                            match op {
+                                "$gt" | "$gte" => (Bound::Included(tk), Bound::Unbounded),
+                                _ => (Bound::Unbounded, Bound::Excluded(tk)),
+                            }
+                        };
+                        Self::scan_btree_range(&self.int_numerical, field, s, e)
+                    };
+                    bm |= int_bm;
+                    (bm, true)
+                } else {
+                    (RoaringBitmap::new(), true)
+                }
+            }
+            Value::String(s) => {
+                if let Some(epoch_ms) = crate::filter::parse_iso8601_epoch_ms(s) {
+                    let (start, end) = range_bounds_from_sortable(i64_to_sortable_u64(epoch_ms), op);
+                    (
+                        Self::scan_btree_range(&self.date_numerical, field, start, end),
+                        true,
+                    )
+                } else {
+                    (RoaringBitmap::new(), true)
+                }
+            }
+            _ => (RoaringBitmap::new(), true),
+        }
+    }
+
+    #[allow(dead_code)]
     fn get_numerical_range(
         &self,
         field: &str,
@@ -611,42 +842,29 @@ impl SecondaryMetadataIndex {
         include_min: bool,
         include_max: bool,
     ) -> RoaringBitmap {
-        let btree = match self.numerical.get(field) {
-            Some(b) => b,
-            None => return RoaringBitmap::new(),
-        };
-
-        let mut res = RoaringBitmap::new();
-
         let start_bound = match min {
             Some(f) => {
                 let sort_val = float_to_sortable_u64(f);
                 if include_min {
-                    std::ops::Bound::Included(sort_val)
+                    Bound::Included(sort_val)
                 } else {
-                    std::ops::Bound::Excluded(sort_val)
+                    Bound::Excluded(sort_val)
                 }
             }
-            None => std::ops::Bound::Unbounded,
+            None => Bound::Unbounded,
         };
-
         let end_bound = match max {
             Some(f) => {
                 let sort_val = float_to_sortable_u64(f);
                 if include_max {
-                    std::ops::Bound::Included(sort_val)
+                    Bound::Included(sort_val)
                 } else {
-                    std::ops::Bound::Excluded(sort_val)
+                    Bound::Excluded(sort_val)
                 }
             }
-            None => std::ops::Bound::Unbounded,
+            None => Bound::Unbounded,
         };
-
-        for (_, bm) in btree.range((start_bound, end_bound)) {
-            res |= bm;
-        }
-
-        res
+        Self::scan_btree_range(&self.numerical, field, start_bound, end_bound)
     }
 }
 

@@ -666,3 +666,102 @@ test("Regression: 2048-chunk partial-failure atomicity, Float32Array byteOffset 
     SutraClientError
   );
 });
+
+test("v6.0.3 native close/flushWal/Symbol.dispose, timeDecay, and SutraClient defaults", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sutradb-node-v603-"));
+  try {
+    // 1. Deterministic flushWal, close (idempotent), and Symbol.dispose
+    {
+      const db = new SutraDB(dir);
+      const col = db.createCollection("node_v603", 4, "cosine", true);
+      assert.equal(typeof db[Symbol.dispose], "function");
+      assert.equal(typeof col[Symbol.dispose], "function");
+
+      col.insert([
+        {
+          id: "n_old",
+          vector: new Float32Array([1, 0, 0, 0]),
+          text: "node time decay old",
+          metadata: { published_at: "2024-01-01T00:00:00Z", snowflake: 9007199254740992 },
+        },
+        {
+          id: "n_fresh",
+          vector: new Float32Array([0.95, 0.31, 0, 0]),
+          text: "node time decay fresh",
+          metadata: { published_at: new Date().toISOString(), snowflake: 9007199254740993 },
+        },
+      ]);
+
+      const decHits = col.query({
+        vector: new Float32Array([1, 0, 0, 0]),
+        topK: 2,
+        hybrid: false,
+        timeDecay: {
+          field: "published_at",
+          scaleSeconds: 86400,
+          curve: "exponential",
+          weight: 0.9,
+        },
+      });
+      assert.equal(decHits[0].id, "n_fresh");
+
+      col.flushWal();
+      col.close();
+      col.close(); // idempotent
+      db[Symbol.dispose]();
+      db.close(); // idempotent after dispose
+    }
+
+    // Reopen and confirm data durability + using declaration support
+    {
+      using db2 = new SutraDB(dir);
+      using col2 = db2.getCollection("node_v603");
+      assert.equal(col2.count(), 2);
+      assert.ok(col2.get("n_fresh"));
+    }
+
+    // 2. SutraClient HTTP payload defaults: enable_wal=true, use_ann omitted when unset, time_decay forwarded
+    const http = await import("node:http");
+    const captured = [];
+    const srv = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => {
+        raw += c;
+      });
+      req.on("end", () => {
+        const body = raw ? JSON.parse(raw) : null;
+        captured.push({ method: req.method, url: req.url, body });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (req.url.endsWith("/query")) {
+          res.end(JSON.stringify({ results: [] }));
+        } else {
+          res.end(JSON.stringify({ success: true }));
+        }
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = srv.address().port;
+
+    try {
+      const client = new SutraClient(`http://127.0.0.1:${port}`);
+      await client.createCollection("c_def", 4);
+      await client.query("c_def", {
+        vector: [1, 0, 0, 0],
+        timeDecay: { field: "ts", scaleSeconds: 3600, curve: "linear", weight: 0.5 },
+      });
+
+      assert.equal(captured[0].body.enable_wal, true);
+      assert.equal("use_ann" in captured[1].body, false);
+      assert.deepEqual(captured[1].body.time_decay, {
+        field: "ts",
+        scale_seconds: 3600,
+        curve: "linear",
+        weight: 0.5,
+      });
+    } finally {
+      srv.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

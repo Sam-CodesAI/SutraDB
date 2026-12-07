@@ -1,27 +1,29 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tonic::Status;
 
 use crate::collection::{NativeCollection, NativeDocument};
-use crate::grpc::auth::{HttpAuthError, Role};
+use crate::fusion::TimeDecayConfig;
+use crate::grpc::auth::{ApiKeyPolicy, CreateKeySpec, HttpAuthError, Role};
 use crate::grpc::metrics::{classify_query_mode, MetricsRegistry};
+use crate::grpc::pool::{write_manifest_for_collection_with_meta, CatalogEntry};
 use crate::grpc::service::{
-    sutra_err_to_status, wal_records_for_collection, write_manifest_for_collection,
-    SutraGrpcService,
+    max_batch_concurrency, sutra_err_to_status, wal_records_for_collection, SutraGrpcService,
+    MAX_BATCH_QUERIES,
 };
 use crate::index::hnsw::HNSWConfig;
 use crate::sparse::SparseVector;
 
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BATCH_QUERIES: usize = 1000;
 const MAX_HNSW_EF: u64 = 100_000;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +39,29 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+struct RequestAudit {
+    req_id: String,
+    key_id: Option<String>,
+    tenant: Option<String>,
+}
+
+impl RequestAudit {
+    fn new(req_id: String) -> Self {
+        Self {
+            req_id,
+            key_id: None,
+            tenant: None,
+        }
+    }
+
+    fn set_policy(&mut self, policy: Option<&ApiKeyPolicy>) {
+        if let Some(p) = policy {
+            self.key_id = Some(p.key_id.clone());
+            self.tenant = p.tenant_namespace.clone();
+        }
+    }
+}
+
 struct HttpResponse {
     status_code: u16,
     reason: &'static str,
@@ -44,6 +69,7 @@ struct HttpResponse {
     body: Vec<u8>,
     force_close: bool,
     csp: Option<&'static str>,
+    retry_after_secs: Option<u64>,
 }
 
 impl HttpResponse {
@@ -56,6 +82,7 @@ impl HttpResponse {
             body,
             force_close: false,
             csp: None,
+            retry_after_secs: None,
         }
     }
 
@@ -67,6 +94,7 @@ impl HttpResponse {
             body: text.into_bytes(),
             force_close: false,
             csp: None,
+            retry_after_secs: None,
         }
     }
 
@@ -78,6 +106,7 @@ impl HttpResponse {
             body: Vec::new(),
             force_close: false,
             csp: None,
+            retry_after_secs: None,
         }
     }
 
@@ -101,7 +130,9 @@ impl HttpResponse {
     }
 
     fn from_auth_err(err: HttpAuthError) -> Self {
-        Self::error(err.status, err.message)
+        let mut resp = Self::error(err.status, err.message);
+        resp.retry_after_secs = err.retry_after_secs;
+        resp
     }
 }
 
@@ -119,6 +150,7 @@ fn reason_phrase(code: u16) -> &'static str {
         409 => "Conflict",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -133,9 +165,80 @@ fn status_to_http(status: Status) -> HttpResponse {
         tonic::Code::PermissionDenied => 403,
         tonic::Code::NotFound => 404,
         tonic::Code::AlreadyExists => 409,
+        tonic::Code::ResourceExhausted => 429,
         _ => 500,
     };
-    HttpResponse::error(code, status.message())
+    let mut resp = HttpResponse::error(code, status.message());
+    if code == 429 {
+        resp.retry_after_secs = Some(1);
+    }
+    resp
+}
+
+fn format_utc_iso8601_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Civil-from-days algorithm (Howard Hinnant) for UTC timestamp formatting
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, millis
+    )
+}
+
+fn resolve_request_id(headers: &HashMap<String, String>) -> String {
+    if let Some(raw) = headers.get("x-request-id") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return trimmed.to_string();
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn emit_json_access_log(
+    audit: &RequestAudit,
+    method: &str,
+    path: &str,
+    status: u16,
+    elapsed: Duration,
+) {
+    let latency_ms = ((elapsed.as_secs_f64() * 1000.0) * 1000.0).round() / 1000.0;
+    let log_line = serde_json::json!({
+        "ts": format_utc_iso8601_now(),
+        "req_id": audit.req_id,
+        "key_id": audit.key_id,
+        "tenant": audit.tenant,
+        "method": method,
+        "path": path,
+        "status": status,
+        "latency_ms": latency_ms,
+    });
+    println!("{}", log_line);
 }
 
 pub async fn serve_http_bridge(
@@ -143,12 +246,39 @@ pub async fn serve_http_bridge(
     service: SutraGrpcService,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let max_conns = std::env::var("SUTRA_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+    let conn_sem = Arc::new(Semaphore::new(max_conns));
+    service.spawn_pool_reaper(shutdown.clone());
+
+    let mut conn_tasks = JoinSet::new();
     loop {
         if *shutdown.borrow() {
             break;
         }
+        while conn_tasks.try_join_next().is_some() {}
+
+        let permit = tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            p_res = Arc::clone(&conn_sem).acquire_owned() => {
+                match p_res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            }
+        };
+
         tokio::select! {
             res = shutdown.changed() => {
+                drop(permit);
                 if res.is_err() || *shutdown.borrow() {
                     break;
                 }
@@ -157,36 +287,72 @@ pub async fn serve_http_bridge(
                 match accept_res {
                     Ok((stream, _peer)) => {
                         let svc = service.clone();
-                        let mut conn_shutdown = shutdown.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                _ = handle_connection(stream, svc) => {}
-                                _ = async {
-                                    while !*conn_shutdown.borrow() {
-                                        if conn_shutdown.changed().await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                } => {}
-                            }
+                        let conn_shutdown = shutdown.clone();
+                        conn_tasks.spawn(async move {
+                            let _permit = permit;
+                            handle_connection(stream, svc, conn_shutdown).await;
                         });
                     }
                     Err(e) => {
+                        drop(permit);
                         eprintln!("[SutraDB] HTTP bridge accept error: {}", e);
                     }
                 }
             }
         }
     }
+    drop(listener);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while conn_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    conn_tasks.abort_all();
     Ok(())
 }
 
-async fn handle_connection(mut stream: TcpStream, service: SutraGrpcService) {
+async fn handle_connection(
+    mut stream: TcpStream,
+    service: SutraGrpcService,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
 
     loop {
-        match read_http_request(&mut stream, &mut buf).await {
+        if *shutdown.borrow() && buf.is_empty() {
+            break;
+        }
+        let read_res = if buf.is_empty() {
+            tokio::select! {
+                res = read_http_request(&mut stream, &mut buf) => res,
+                _ = async {
+                    while !*shutdown.borrow() {
+                        if shutdown.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {
+                    if buf.is_empty() {
+                        break;
+                    }
+                    read_http_request(&mut stream, &mut buf).await
+                }
+            }
+        } else {
+            read_http_request(&mut stream, &mut buf).await
+        };
+
+        match read_res {
             Ok(Some(req)) => {
+                let start = Instant::now();
+                let req_id = resolve_request_id(&req.headers);
+                let method_log = req.method.clone();
+                let path_log = req
+                    .target
+                    .split_once('?')
+                    .map(|(p, _)| p)
+                    .unwrap_or(&req.target)
+                    .to_string();
+
                 let conn_hdr = req
                     .headers
                     .get("connection")
@@ -199,25 +365,36 @@ async fn handle_connection(mut stream: TcpStream, service: SutraGrpcService) {
                 };
 
                 let req_origin = req.headers.get("origin").cloned();
-                let resp = route_request(&service, req).await;
+                let mut audit = RequestAudit::new(req_id);
+                let resp = route_request(&service, req, &mut audit).await;
                 if resp.status_code >= 400 {
                     service.metrics().record_error();
                 }
-                let close_after = wants_close || resp.force_close;
+                let close_after = wants_close || resp.force_close || *shutdown.borrow();
+                let auth_enabled = service.auth_registry().requires_auth();
 
-                if write_http_response(&mut stream, &resp, !close_after, req_origin.as_deref())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if close_after {
+                let write_res = write_http_response(
+                    &mut stream,
+                    &resp,
+                    !close_after,
+                    req_origin.as_deref(),
+                    &audit.req_id,
+                    auth_enabled,
+                )
+                .await;
+                emit_json_access_log(&audit, &method_log, &path_log, resp.status_code, start.elapsed());
+
+                if write_res.is_err() || close_after {
                     break;
                 }
             }
             Ok(None) => break,
             Err(early_resp) => {
-                let _ = write_http_response(&mut stream, &early_resp, false, None).await;
+                let req_id = uuid::Uuid::new_v4().to_string();
+                let auth_enabled = service.auth_registry().requires_auth();
+                let _ = write_http_response(&mut stream, &early_resp, false, None, &req_id, auth_enabled).await;
+                let audit = RequestAudit::new(req_id);
+                emit_json_access_log(&audit, "BAD_REQUEST", "/", early_resp.status_code, Duration::ZERO);
                 break;
             }
         }
@@ -498,7 +675,6 @@ async fn read_chunked_body(
                 .with_force_close()
         })?;
         if chunk_size == 0 {
-            // Drain trailing headers until empty line with strict cumulative cap
             let mut trailer_bytes: usize = 0;
             loop {
                 let trailer = read_line_from_buf(stream, buf, deadline).await?;
@@ -525,7 +701,6 @@ async fn read_chunked_body(
         }
         let chunk_bytes = read_exact_body(stream, buf, chunk_size, deadline).await?;
         decoded.extend_from_slice(&chunk_bytes);
-        // Consume CRLF after chunk payload
         let crlf = read_exact_body(stream, buf, 2, deadline).await?;
         if crlf != b"\r\n" {
             return Err(HttpResponse::error(400, "Malformed chunk terminator").with_force_close());
@@ -534,9 +709,19 @@ async fn read_chunked_body(
     Ok(decoded)
 }
 
-fn resolve_cors_origin_with(raw_origins: Option<&str>, req_origin: Option<&str>) -> (Option<String>, bool) {
-    let trimmed = raw_origins.unwrap_or("*").trim();
-    if trimmed.is_empty() || trimmed == "*" {
+fn resolve_cors_origin_with(
+    raw_origins: Option<&str>,
+    req_origin: Option<&str>,
+    auth_enabled: bool,
+) -> (Option<String>, bool) {
+    let trimmed = raw_origins.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        if auth_enabled {
+            return (None, true);
+        }
+        return (Some("*".to_string()), false);
+    }
+    if trimmed == "*" {
         return (Some("*".to_string()), false);
     }
     let Some(origin) = req_origin else {
@@ -557,9 +742,9 @@ fn resolve_cors_origin_with(raw_origins: Option<&str>, req_origin: Option<&str>)
     }
 }
 
-fn resolve_cors_origin(req_origin: Option<&str>) -> (Option<String>, bool) {
+fn resolve_cors_origin(req_origin: Option<&str>, auth_enabled: bool) -> (Option<String>, bool) {
     let raw = std::env::var("SUTRA_CORS_ORIGINS").ok();
-    resolve_cors_origin_with(raw.as_deref(), req_origin)
+    resolve_cors_origin_with(raw.as_deref(), req_origin, auth_enabled)
 }
 
 async fn write_http_response(
@@ -567,26 +752,32 @@ async fn write_http_response(
     resp: &HttpResponse,
     keep_alive: bool,
     req_origin: Option<&str>,
+    req_id: &str,
+    auth_enabled: bool,
 ) -> std::io::Result<()> {
     let conn_val = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nX-Request-Id: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
         resp.status_code,
         resp.reason,
         resp.content_type,
         resp.body.len(),
-        conn_val
+        conn_val,
+        req_id
     );
+    if let Some(secs) = resp.retry_after_secs {
+        head.push_str(&format!("Retry-After: {}\r\n", secs.max(1)));
+    }
     if let Some(csp) = resp.csp {
         head.push_str("Content-Security-Policy: ");
         head.push_str(csp);
         head.push_str("\r\n");
     }
-    let (cors_origin, add_vary) = resolve_cors_origin(req_origin);
+    let (cors_origin, add_vary) = resolve_cors_origin(req_origin, auth_enabled);
     if let Some(origin) = cors_origin {
         head.push_str("Access-Control-Allow-Origin: ");
         head.push_str(&origin);
-        head.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n");
+        head.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, X-Request-Id\r\nAccess-Control-Expose-Headers: X-Request-Id, Retry-After\r\n");
     }
     if add_vary {
         head.push_str("Vary: Origin\r\n");
@@ -658,9 +849,13 @@ fn parse_query_params(raw_query: &str) -> Result<HashMap<String, String>, ()> {
     Ok(params)
 }
 
-fn col_stats_json(col: &NativeCollection) -> Value {
+fn col_stats_json(col: &NativeCollection, tenant_ns: Option<&str>) -> Value {
     let mut val = col.stats();
     if let Some(obj) = val.as_object_mut() {
+        if let Some(ns) = tenant_ns {
+            let scoped_count = col.list_active_documents_in_namespace(Some(ns), 0, 0).0;
+            obj.insert("count".to_string(), Value::from(scoped_count));
+        }
         obj.insert(
             "wal_records".to_string(),
             Value::from(wal_records_for_collection(col)),
@@ -668,6 +863,24 @@ fn col_stats_json(col: &NativeCollection) -> Value {
         obj.insert("is_dirty".to_string(), Value::from(col.dirty_index));
     }
     val
+}
+
+fn cold_entry_stats_json(ce: &CatalogEntry, tenant_ns: Option<&str>) -> Value {
+    let count = match tenant_ns {
+        Some(ns) => ce.namespace_doc_counts.get(ns).copied().unwrap_or(0),
+        None => ce.doc_count_hint,
+    };
+    serde_json::json!({
+        "name": ce.name,
+        "count": count,
+        "dimension": ce.dimension,
+        "metric": ce.metric.as_str(),
+        "enable_wal": ce.enable_wal,
+        "disk_bytes": ce.disk_bytes_hint,
+        "resident": false,
+        "wal_records": 0,
+        "is_dirty": false,
+    })
 }
 
 fn sparse_to_json(sv: &Option<SparseVector>) -> Value {
@@ -838,15 +1051,91 @@ fn parse_optional_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
         .map_err(|e| HttpResponse::error(400, format!("Invalid JSON body: {}", e)))
 }
 
+fn parse_string_list_field(obj: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, HttpResponse> {
+    match obj.get(key) {
+        Some(v) if !v.is_null() => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| HttpResponse::error(400, format!("Field '{}' must be an array of strings", key)))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                let s = elem
+                    .as_str()
+                    .ok_or_else(|| HttpResponse::error(400, format!("All '{}' entries must be strings", key)))?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn authorize_cluster_admin(
+    service: &SutraGrpcService,
+    headers: &HashMap<String, String>,
+    audit: &mut RequestAudit,
+) -> Result<Option<ApiKeyPolicy>, HttpResponse> {
+    let policy = service
+        .auth_registry()
+        .authorize_http(headers, Role::Admin, None)
+        .map_err(HttpResponse::from_auth_err)?;
+    audit.set_policy(policy.as_ref());
+    if let Some(ref p) = policy {
+        if !p.is_cluster_admin() {
+            return Err(HttpResponse::error(
+                403,
+                "Forbidden: cluster-wide admin key (without tenant_namespace) required",
+            ));
+        }
+    }
+    Ok(policy)
+}
+
+async fn authorize_http_and_audit(
+    service: &SutraGrpcService,
+    headers: &HashMap<String, String>,
+    required_role: Role,
+    collection: Option<&str>,
+    audit: &mut RequestAudit,
+) -> Result<Option<ApiKeyPolicy>, HttpResponse> {
+    let policy = service
+        .auth_registry()
+        .authorize_http(headers, required_role, collection)
+        .map_err(HttpResponse::from_auth_err)?;
+    audit.set_policy(policy.as_ref());
+    if let Some(col_name) = collection {
+        service
+            .ensure_tenant_collection_access(policy.as_ref(), col_name)
+            .await
+            .map_err(|s| status_to_http(*s))?;
+    }
+    Ok(policy)
+}
+
 async fn execute_json_query(
     col_arc: Arc<RwLock<NativeCollection>>,
     payload: &Value,
     metrics: &MetricsRegistry,
+    policy: Option<&ApiKeyPolicy>,
 ) -> Result<Value, HttpResponse> {
     let start = Instant::now();
     let obj = payload
         .as_object()
         .ok_or_else(|| HttpResponse::error(400, "Query payload must be a JSON object"))?;
+
+    let raw_ns = match obj.get("namespace") {
+        Some(v) if !v.is_null() => Some(
+            v.as_str()
+                .ok_or_else(|| HttpResponse::error(400, "'namespace' must be a string"))?,
+        ),
+        _ => None,
+    };
+    let namespace_owned = if let Some(p) = policy {
+        p.enforce_namespace_http(raw_ns)
+            .map_err(HttpResponse::from_auth_err)?
+    } else {
+        raw_ns.filter(|s| !s.is_empty()).map(|s| s.to_string())
+    };
 
     let vector = match obj.get("vector") {
         Some(v) if !v.is_null() => Some(parse_f32_vec(v, "vector").map_err(|e| HttpResponse::error(400, e))?),
@@ -894,21 +1183,9 @@ async fn execute_json_query(
             if !v.is_object() {
                 return Err(HttpResponse::error(400, "'filter' must be a JSON object"));
             }
+            crate::filter::FilterEngine::validate(Some(v))
+                .map_err(|e| status_to_http(sutra_err_to_status(e)))?;
             Some(v.clone())
-        }
-        _ => None,
-    };
-
-    let namespace_owned = match obj.get("namespace") {
-        Some(v) if !v.is_null() => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| HttpResponse::error(400, "'namespace' must be a string"))?;
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
         }
         _ => None,
     };
@@ -974,15 +1251,41 @@ async fn execute_json_query(
     let sparse_weight = parse_weight("sparse_weight")?;
     let colbert_weight = parse_weight("colbert_weight")?;
 
-    let use_ann = match obj.get("use_ann") {
-        Some(v) if !v.is_null() => v
-            .as_bool()
-            .ok_or_else(|| HttpResponse::error(400, "'use_ann' must be a boolean"))?,
-        _ => false,
+    let use_ann: Option<bool> = match obj.get("use_ann") {
+        Some(v) if !v.is_null() => Some(
+            v.as_bool()
+                .ok_or_else(|| HttpResponse::error(400, "'use_ann' must be a boolean"))?,
+        ),
+        _ => None,
+    };
+
+    let rerank_k: Option<usize> = match obj.get("rerank_k") {
+        Some(v) if !v.is_null() => {
+            let rk = v
+                .as_u64()
+                .ok_or_else(|| HttpResponse::error(400, "'rerank_k' must be a positive integer"))?;
+            if rk == 0 || rk > 100_000 {
+                return Err(HttpResponse::error(
+                    400,
+                    "'rerank_k' must be between 1 and 100000",
+                ));
+            }
+            Some(rk as usize)
+        }
+        _ => None,
+    };
+
+    let time_decay = match obj.get("time_decay") {
+        Some(v) if !v.is_null() => Some(
+            TimeDecayConfig::from_json_value(v)
+                .map_err(|e| status_to_http(sutra_err_to_status(e)))?,
+        ),
+        _ => None,
     };
 
     let col = col_arc.read_owned().await;
     let col_name = col.name.clone();
+    let effective_ann = col.resolve_use_ann(use_ann);
     let mode = classify_query_mode(
         &col,
         vector.is_some(),
@@ -990,10 +1293,13 @@ async fn execute_json_query(
         sparse_vector.as_ref().is_some_and(|sv| !sv.is_empty()),
         colbert_tokens.as_ref().is_some_and(|ct| !ct.is_empty()),
         hybrid,
-        use_ann,
+        effective_ann,
     );
+    let metric_tenant = policy
+        .and_then(|p| p.tenant_namespace.clone())
+        .or_else(|| namespace_owned.clone());
     let search_results = tokio::task::spawn_blocking(move || {
-        col.query(
+        col.query_with_options_and_decay(
             vector.as_deref(),
             text.as_deref(),
             sparse_vector.as_ref(),
@@ -1009,6 +1315,8 @@ async fn execute_json_query(
             sparse_weight,
             colbert_weight,
             use_ann,
+            rerank_k,
+            time_decay.as_ref(),
         )
     })
     .await
@@ -1033,7 +1341,7 @@ async fn execute_json_query(
         .collect();
 
     let elapsed = start.elapsed();
-    metrics.record_query(&col_name, mode, elapsed.as_secs_f64());
+    metrics.record_query_for_tenant(&col_name, mode, elapsed.as_secs_f64(), metric_tenant.as_deref());
     let latency_micros = elapsed.as_micros() as u64;
     Ok(serde_json::json!({
         "count": results_json.len(),
@@ -1042,7 +1350,11 @@ async fn execute_json_query(
     }))
 }
 
-async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResponse {
+async fn route_request(
+    service: &SutraGrpcService,
+    req: HttpRequest,
+    audit: &mut RequestAudit,
+) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::empty(204);
     }
@@ -1078,68 +1390,223 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
     let seg_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
 
     match (req.method.as_str(), seg_refs.as_slice()) {
-        // GET / or GET /health
+        // Minimal public health endpoint leaking zero collection counts or keys
         ("GET", []) | ("GET", ["health"]) => {
-            let names: Vec<String> = if service.auth().is_enabled() {
-                match service.auth().authorize_http(&req.headers, Role::Read, None) {
-                    Ok(policy) => {
-                        let map = service.collections().read().await;
-                        let mut allowed: Vec<String> = map
-                            .keys()
-                            .filter(|k| policy.as_ref().is_none_or(|p| p.allows_collection(k)))
-                            .cloned()
-                            .collect();
-                        allowed.sort();
-                        allowed
-                    }
-                    Err(_) => Vec::new(),
-                }
-            } else {
-                let map = service.collections().read().await;
-                let mut list: Vec<String> = map.keys().cloned().collect();
-                list.sort();
-                list
-            };
-            HttpResponse::json(
-                200,
-                &serde_json::json!({
-                    "status": "healthy",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "collections": names,
-                    "uptime_seconds": service.start_time().elapsed().as_secs(),
-                }),
-            )
+            HttpResponse::json(200, &serde_json::json!({ "status": "ok" }))
         }
 
-        // GET /ui or GET /dashboard (public HTML console; API calls pass Bearer/X-API-Key)
+        // Public Workbench UI with strict CSP
         ("GET", ["ui"]) | ("GET", ["dashboard"]) => {
             let html = WORKBENCH_HTML_TEMPLATE.replace("__VERSION__", env!("CARGO_PKG_VERSION"));
             HttpResponse::text(200, "text/html; charset=utf-8", html).with_csp(WORKBENCH_CSP)
         }
 
-        // GET /ui/stats (RBAC-filtered collection summary for Workbench console)
-        ("GET", ["ui", "stats"]) => {
-            let policy = match service.auth().authorize_http(&req.headers, Role::Read, None) {
-                Ok(p) => p,
-                Err(err) => return HttpResponse::from_auth_err(err),
+        // POST /admin/keys (Cluster-Admin only; mints hashed key and returns raw secret ONCE)
+        ("POST", ["admin", "keys"]) => {
+            if let Err(resp) = authorize_cluster_admin(service, &req.headers, audit) {
+                return resp;
+            }
+            let body = match parse_optional_json_body(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
             };
-            let pairs: Vec<(String, Arc<RwLock<NativeCollection>>)> = {
-                let map = service.collections().read().await;
-                let mut list: Vec<_> = map
-                    .iter()
-                    .filter(|(k, _)| policy.as_ref().is_none_or(|p| p.allows_collection(k)))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                list.sort_by(|a, b| a.0.cmp(&b.0));
-                list
+            let Some(obj) = body.as_object() else {
+                return HttpResponse::error(400, "Request body must be a JSON object");
+            };
+            let role = match obj.get("role") {
+                Some(v) if !v.is_null() => {
+                    let Some(s) = v.as_str() else {
+                        return HttpResponse::error(400, "'role' must be a string");
+                    };
+                    match Role::from_str_strict(s) {
+                        Ok(r) => r,
+                        Err(e) => return HttpResponse::error(400, e),
+                    }
+                }
+                _ => Role::Read,
+            };
+            let tenant_namespace = match obj.get("tenant_namespace") {
+                Some(v) if !v.is_null() => {
+                    let Some(s) = v.as_str() else {
+                        return HttpResponse::error(400, "'tenant_namespace' must be a string");
+                    };
+                    let t = s.trim();
+                    if t.is_empty() || t.len() > 128 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return HttpResponse::error(400, "Invalid 'tenant_namespace'");
+                    }
+                    Some(t.to_string())
+                }
+                _ => None,
+            };
+            let collections = match parse_string_list_field(obj, "collections") {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            let prefixes = match parse_string_list_field(obj, "prefixes") {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
+            let max_qps = match obj.get("max_qps") {
+                Some(v) if !v.is_null() => {
+                    let Some(n) = v.as_u64().and_then(|x| u32::try_from(x).ok()) else {
+                        return HttpResponse::error(400, "'max_qps' must be a positive u32 integer");
+                    };
+                    if n == 0 {
+                        return HttpResponse::error(400, "'max_qps' must be >= 1");
+                    }
+                    Some(n)
+                }
+                _ => None,
+            };
+            let max_docs = match obj.get("max_docs") {
+                Some(v) if !v.is_null() => {
+                    let Some(n) = v.as_u64() else {
+                        return HttpResponse::error(400, "'max_docs' must be a non-negative integer");
+                    };
+                    Some(n)
+                }
+                _ => None,
+            };
+            let max_collections = match obj.get("max_collections") {
+                Some(v) if !v.is_null() => {
+                    let Some(n) = v.as_u64().and_then(|x| u32::try_from(x).ok()) else {
+                        return HttpResponse::error(400, "'max_collections' must be a non-negative u32 integer");
+                    };
+                    Some(n)
+                }
+                _ => None,
+            };
+            let expires_at = match (obj.get("expires_at"), obj.get("ttl_secs")) {
+                (Some(v), _) if !v.is_null() => {
+                    let Some(ts) = v.as_u64() else {
+                        return HttpResponse::error(400, "'expires_at' must be a Unix epoch timestamp");
+                    };
+                    Some(ts)
+                }
+                (_, Some(v)) if !v.is_null() => {
+                    let Some(ttl) = v.as_u64() else {
+                        return HttpResponse::error(400, "'ttl_secs' must be a non-negative integer");
+                    };
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    Some(now.saturating_add(ttl))
+                }
+                _ => None,
             };
 
-            let mut total_documents: usize = 0;
-            let mut cols = Vec::with_capacity(pairs.len());
-            for (_, col_arc) in pairs {
-                let col = col_arc.read().await;
-                total_documents += col.count();
-                cols.push(col_stats_json(&col));
+            let spec = CreateKeySpec {
+                role,
+                collections,
+                prefixes,
+                tenant_namespace,
+                max_qps,
+                max_docs,
+                max_collections,
+                expires_at,
+            };
+            match service.auth_registry().create_key(spec) {
+                Ok((raw_secret, view)) => HttpResponse::json(
+                    201,
+                    &serde_json::json!({
+                        "api_key": raw_secret,
+                        "key_id": view.key_id,
+                        "key_prefix": view.key_prefix,
+                        "role": view.role,
+                        "collections": view.collections,
+                        "prefixes": view.prefixes,
+                        "tenant_namespace": view.tenant_namespace,
+                        "max_qps": view.max_qps,
+                        "max_docs": view.max_docs,
+                        "max_collections": view.max_collections,
+                        "expires_at": view.expires_at,
+                    }),
+                ),
+                Err(e) => status_to_http(sutra_err_to_status(e)),
+            }
+        }
+
+        // GET /admin/keys
+        ("GET", ["admin", "keys"]) => {
+            if let Err(resp) = authorize_cluster_admin(service, &req.headers, audit) {
+                return resp;
+            }
+            let keys = service.auth_registry().list_keys();
+            HttpResponse::json(200, &serde_json::json!({ "keys": keys }))
+        }
+
+        // DELETE /admin/keys/{key_id}
+        ("DELETE", ["admin", "keys", key_id]) => {
+            if let Err(resp) = authorize_cluster_admin(service, &req.headers, audit) {
+                return resp;
+            }
+            match service.auth_registry().revoke_key(key_id) {
+                Ok(true) => HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "deleted": true,
+                        "key_id": key_id,
+                    }),
+                ),
+                Ok(false) => HttpResponse::error(404, format!("Key '{}' not found", key_id)),
+                Err(e) => status_to_http(sutra_err_to_status(e)),
+            }
+        }
+
+        // GET /admin/usage (Zero-wake usage report from cold catalog + counters)
+        ("GET", ["admin", "usage"]) => {
+            if let Err(resp) = authorize_cluster_admin(service, &req.headers, audit) {
+                return resp;
+            }
+            let known_tenants = service.auth_registry().known_tenants();
+            let tenant_queries = service.metrics().tenant_query_totals();
+            let summary = service
+                .pool()
+                .usage_summary(&known_tenants, &tenant_queries)
+                .await;
+            HttpResponse::json(
+                200,
+                &serde_json::to_value(summary).unwrap_or(Value::Null),
+            )
+        }
+
+        // GET /ui/stats (RBAC + tenant scoped without waking cold collections)
+        ("GET", ["ui", "stats"]) => {
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, None, audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.as_deref());
+            let catalog = service.pool().catalog_snapshot().await;
+            let resident_names: std::collections::HashSet<String> = service
+                .pool()
+                .resident_names()
+                .into_iter()
+                .collect();
+
+            let mut total_documents: u64 = 0;
+            let mut cols = Vec::new();
+            for ce in catalog {
+                if !SutraGrpcService::policy_allows_catalog_entry(policy.as_ref(), &ce) {
+                    continue;
+                }
+                if resident_names.contains(&ce.name) {
+                    if let Ok(lease) = service.acquire_lease(&ce.name).await {
+                        let col = lease.handle().read().await;
+                        let st = col_stats_json(&col, tenant_ns);
+                        total_documents = total_documents.saturating_add(
+                            st.get("count").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                        cols.push(st);
+                        continue;
+                    }
+                }
+                let st = cold_entry_stats_json(&ce, tenant_ns);
+                total_documents = total_documents.saturating_add(
+                    st.get("count").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+                cols.push(st);
             }
             HttpResponse::json(
                 200,
@@ -1152,11 +1619,11 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             )
         }
 
-        // GET /metrics
+        // GET /metrics (Admin full metrics or strictly scoped to caller ACL/tenant)
         ("GET", ["metrics"]) => {
-            let policy = match service.auth().authorize_http(&req.headers, Role::Read, None) {
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, None, audit).await {
                 Ok(p) => p,
-                Err(err) => return HttpResponse::from_auth_err(err),
+                Err(resp) => return resp,
             };
             let text = service
                 .render_prometheus_metrics_for_policy(policy.as_ref())
@@ -1164,36 +1631,43 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             HttpResponse::text(200, "text/plain; version=0.0.4", text)
         }
 
-        // GET /collections
+        // GET /collections (Catalog-backed without waking cold collections)
         ("GET", ["collections"]) => {
-            let policy = match service.auth().authorize_http(&req.headers, Role::Read, None) {
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, None, audit).await {
                 Ok(p) => p,
-                Err(err) => return HttpResponse::from_auth_err(err),
+                Err(resp) => return resp,
             };
-            let pairs: Vec<(String, Arc<RwLock<NativeCollection>>)> = {
-                let map = service.collections().read().await;
-                let mut list: Vec<_> = map
-                    .iter()
-                    .filter(|(k, _)| policy.as_ref().is_none_or(|p| p.allows_collection(k)))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                list.sort_by(|a, b| a.0.cmp(&b.0));
-                list
-            };
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.as_deref());
+            let catalog = service.pool().catalog_snapshot().await;
+            let resident_names: std::collections::HashSet<String> = service
+                .pool()
+                .resident_names()
+                .into_iter()
+                .collect();
 
-            let mut cols = Vec::with_capacity(pairs.len());
-            for (_, col_arc) in pairs {
-                let col = col_arc.read().await;
-                cols.push(col_stats_json(&col));
+            let mut cols = Vec::new();
+            for ce in catalog {
+                if !SutraGrpcService::policy_allows_catalog_entry(policy.as_ref(), &ce) {
+                    continue;
+                }
+                if resident_names.contains(&ce.name) {
+                    if let Ok(lease) = service.acquire_lease(&ce.name).await {
+                        let col = lease.handle().read().await;
+                        cols.push(col_stats_json(&col, tenant_ns));
+                        continue;
+                    }
+                }
+                cols.push(cold_entry_stats_json(&ce, tenant_ns));
             }
             HttpResponse::json(200, &serde_json::json!({ "collections": cols }))
         }
 
         // POST /collections
         ("POST", ["collections"]) => {
-            if let Err(err) = service.auth().authorize_http(&req.headers, Role::Admin, None) {
-                return HttpResponse::from_auth_err(err);
-            }
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, None, audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
             let body = match parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(resp) => return resp,
@@ -1204,11 +1678,13 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
                 return HttpResponse::error(400, "Field 'name' (string) is required");
             };
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
+            if let Some(ref p) = policy {
+                if !p.allows_collection(name) {
+                    return HttpResponse::error(
+                        403,
+                        format!("API key is not authorized for collection '{}'", name),
+                    );
+                }
             }
             let Some(dim_u64) = obj.get("dimension").and_then(|v| v.as_u64()) else {
                 return HttpResponse::error(400, "Field 'dimension' (positive integer) is required");
@@ -1229,11 +1705,11 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                     Some(b) => b,
                     None => return HttpResponse::error(400, "Field 'enable_wal' must be a boolean"),
                 },
-                _ => false,
+                _ => true,
             };
 
             match service
-                .create_collection_internal(name, dimension, metric, None, enable_wal)
+                .create_collection_internal(name, dimension, metric, None, enable_wal, policy.as_ref())
                 .await
             {
                 Ok((true, Some(stats))) => HttpResponse::json(
@@ -1254,11 +1730,8 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // DELETE /collections/{name}
         ("DELETE", ["collections", name]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
+            if let Err(resp) = authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                return resp;
             }
             match service.drop_collection_internal(name).await {
                 Ok(true) => HttpResponse::json(
@@ -1274,28 +1747,35 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // GET /collections/{name}/stats
         ("GET", ["collections", name, "stats"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Read, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let col = col_arc.read().await;
-            HttpResponse::json(200, &col_stats_json(&col))
+            let col = lease.handle().read().await;
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.as_deref());
+            HttpResponse::json(200, &col_stats_json(&col, tenant_ns))
         }
 
         // GET /collections/{name}/documents
         ("GET", ["collections", name, "documents"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Read, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let req_ns = query_params.get("namespace").map(|s| s.as_str());
+            let scoped_ns = if let Some(ref p) = policy {
+                match p.enforce_namespace_http(req_ns) {
+                    Ok(ns) => ns,
+                    Err(e) => return HttpResponse::from_auth_err(e),
+                }
+            } else {
+                req_ns.filter(|s| !s.is_empty()).map(|s| s.to_string())
+            };
+
             let limit: usize = match query_params.get("limit") {
                 Some(s) => match s.parse::<usize>() {
                     Ok(v) if (1..=10_000).contains(&v) => v,
@@ -1311,12 +1791,12 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 None => 0,
             };
 
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let col = col_arc.read().await;
-            let (total, page_docs) = col.list_active_documents(offset, limit);
+            let col = lease.handle().read().await;
+            let (total, page_docs) = col.list_active_documents_in_namespace(scoped_ns.as_deref(), offset, limit);
             let docs: Vec<Value> = page_docs
                 .iter()
                 .map(|doc| native_doc_to_json(doc, None, false))
@@ -1335,19 +1815,44 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // GET /collections/{name}/documents/{id}
         ("GET", ["collections", name, "documents", doc_id]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Read, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let req_ns = query_params.get("namespace").map(|s| s.as_str());
+            let scoped_ns = if let Some(ref p) = policy {
+                match p.enforce_namespace_http(req_ns) {
+                    Ok(ns) => ns,
+                    Err(e) => return HttpResponse::from_auth_err(e),
+                }
+            } else {
+                req_ns.filter(|s| !s.is_empty()).map(|s| s.to_string())
+            };
+
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let col = col_arc.read().await;
+            let col = lease.handle().read().await;
             match col.get_document_by_id(doc_id) {
                 Some(doc) => {
+                    if let Some(ref expected_ns) = scoped_ns {
+                        if doc.namespace.as_deref() != Some(expected_ns.as_str()) {
+                            if policy.as_ref().is_some_and(|p| p.tenant_namespace.is_some()) {
+                                return HttpResponse::error(
+                                    403,
+                                    format!(
+                                        "Forbidden: document '{}' belongs to another tenant_namespace",
+                                        doc_id
+                                    ),
+                                );
+                            }
+                            return HttpResponse::error(
+                                404,
+                                format!("Document '{}' not found in collection '{}'", doc_id, name),
+                            );
+                        }
+                    }
                     let vec = col.get_vector_by_id(doc_id);
                     HttpResponse::json(
                         200,
@@ -1364,12 +1869,20 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
         // GET /collections/{name}/sample or /collections/{name}/sample_vectors
         ("GET", ["collections", name, "sample"])
         | ("GET", ["collections", name, "sample_vectors"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Read, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let req_ns = query_params.get("namespace").map(|s| s.as_str());
+            let scoped_ns = if let Some(ref p) = policy {
+                match p.enforce_namespace_http(req_ns) {
+                    Ok(ns) => ns,
+                    Err(e) => return HttpResponse::from_auth_err(e),
+                }
+            } else {
+                req_ns.filter(|s| !s.is_empty()).map(|s| s.to_string())
+            };
+
             let limit: usize = match query_params.get("limit") {
                 Some(s) => match s.parse::<usize>() {
                     Ok(v) if (1..=10_000).contains(&v) => v,
@@ -1378,12 +1891,13 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 None => 100,
             };
 
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let col = col_arc.read().await;
-            let (_, sample_docs) = col.list_active_documents(0, limit);
+            let col = lease.handle().read().await;
+            let (_, sample_docs) =
+                col.list_active_documents_in_namespace(scoped_ns.as_deref(), 0, limit);
             let mut vectors = Vec::with_capacity(sample_docs.len());
             for doc in sample_docs {
                 let preview_vec: Vec<f32> = col
@@ -1414,14 +1928,12 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/insert | /documents | /upsert
         ("POST", ["collections", name, action @ ("insert" | "documents" | "upsert")]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Write, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Write, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
             let body = match parse_json_body(&req.body) {
@@ -1494,14 +2006,22 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                     _ => String::new(),
                 };
 
-                let namespace = match d_obj.get("namespace") {
+                let req_ns = match d_obj.get("namespace") {
                     Some(v) if !v.is_null() => match v.as_str() {
-                        Some(s) => Some(s.to_string()),
+                        Some(s) => Some(s),
                         None => {
                             return HttpResponse::error(400, "Document 'namespace' must be a string")
                         }
                     },
                     _ => None,
+                };
+                let namespace = if let Some(ref p) = policy {
+                    match p.enforce_namespace_http(req_ns) {
+                        Ok(ns) => ns,
+                        Err(e) => return HttpResponse::from_auth_err(e),
+                    }
+                } else {
+                    req_ns.filter(|s| !s.is_empty()).map(|s| s.to_string())
                 };
 
                 let metadata = match d_obj.get("metadata") {
@@ -1544,14 +2064,48 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 vectors.push(vec);
             }
 
-            let is_upsert = *action == "upsert";
-            let mut col = col_arc.write_owned().await;
-            let res = tokio::task::spawn_blocking(move || {
-                if is_upsert {
-                    col.upsert(native_docs, vectors)
-                } else {
-                    col.insert(native_docs, vectors)
+            let col_arc = Arc::clone(lease.handle());
+            let scoped_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let new_docs_delta = {
+                let guard = col_arc.read().await;
+                let mut delta = 0u64;
+                for d in &native_docs {
+                    if let Some(existing) = guard.get_document_by_id(&d.id) {
+                        if let Some(ref ns) = scoped_ns {
+                            if existing.namespace.as_deref() != Some(ns.as_str()) {
+                                return HttpResponse::error(
+                                    403,
+                                    format!(
+                                        "Forbidden: cannot overwrite document '{}' belonging to another tenant_namespace",
+                                        d.id
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        delta += 1;
+                    }
                 }
+                delta
+            };
+
+            if let Err(status) = service
+                .check_doc_quota(policy.as_ref(), name, new_docs_delta)
+                .await
+            {
+                return status_to_http(*status);
+            }
+
+            let is_upsert = *action == "upsert";
+            let mut col = Arc::clone(&col_arc).write_owned().await;
+            let res = tokio::task::spawn_blocking(move || {
+                let total = if is_upsert {
+                    col.upsert(native_docs, vectors)?
+                } else {
+                    col.insert(native_docs, vectors)?
+                };
+                let needs_compact = col.should_auto_compact();
+                Ok::<_, crate::error::SutraError>((total, needs_compact))
             })
             .await;
             let res = match res {
@@ -1559,13 +2113,20 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 Err(e) => return HttpResponse::error(500, format!("insert task panicked: {}", e)),
             };
             match res {
-                Ok(total_count) => {
+                Ok((total_count, needs_compact)) => {
+                    {
+                        let guard = col_arc.read().await;
+                        service.pool().update_catalog_after_write(name, &guard).await;
+                    }
+                    if needs_compact {
+                        SutraGrpcService::spawn_async_compaction(
+                            Arc::clone(service.pool()),
+                            col_arc,
+                            name.to_string(),
+                        );
+                    }
                     service.metrics().record_ingest(batch_len as u64);
-                    let key = if is_upsert {
-                        "upserted"
-                    } else {
-                        "inserted"
-                    };
+                    let key = if is_upsert { "upserted" } else { "inserted" };
                     HttpResponse::json(
                         200,
                         &serde_json::json!({
@@ -1580,31 +2141,59 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // DELETE /collections/{name}/documents/{id}
         ("DELETE", ["collections", name, "documents", doc_id]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Write, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Write, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let req_ns = query_params.get("namespace").map(|s| s.as_str());
+            let scoped_ns = if let Some(ref p) = policy {
+                match p.enforce_namespace_http(req_ns) {
+                    Ok(ns) => ns,
+                    Err(e) => return HttpResponse::from_auth_err(e),
+                }
+            } else {
+                req_ns.filter(|s| !s.is_empty()).map(|s| s.to_string())
+            };
+
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
+            let col_arc = Arc::clone(lease.handle());
+            if let Some(ref expected_ns) = scoped_ns {
+                let guard = col_arc.read().await;
+                if let Some(existing) = guard.get_document_by_id(doc_id) {
+                    if existing.namespace.as_deref() != Some(expected_ns.as_str()) {
+                        return HttpResponse::error(
+                            403,
+                            format!(
+                                "Forbidden: cannot delete document '{}' belonging to another tenant_namespace",
+                                doc_id
+                            ),
+                        );
+                    }
+                }
+            }
+
             let id_owned = (*doc_id).to_string();
-            let mut col = col_arc.write_owned().await;
+            let mut col = Arc::clone(&col_arc).write_owned().await;
             let res = tokio::task::spawn_blocking(move || col.delete(&[id_owned])).await;
             match res {
                 Ok(Ok(0)) => HttpResponse::error(
                     404,
                     format!("Document '{}' not found in collection '{}'", doc_id, name),
                 ),
-                Ok(Ok(deleted)) => HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "deleted": deleted,
-                        "message": format!("Document '{}' deleted successfully", doc_id),
-                    }),
-                ),
+                Ok(Ok(deleted)) => {
+                    let guard = col_arc.read().await;
+                    service.pool().update_catalog_after_write(name, &guard).await;
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "deleted": deleted,
+                            "message": format!("Document '{}' deleted successfully", doc_id),
+                        }),
+                    )
+                }
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
                 Err(e) => HttpResponse::error(500, format!("delete task panicked: {}", e)),
             }
@@ -1612,30 +2201,51 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // DELETE /collections/{name}/documents
         ("DELETE", ["collections", name, "documents"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Write, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
-                Err(status) => return status_to_http(*status),
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Write, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
             };
+            let q_ns = query_params.get("namespace").map(|s| s.as_str());
+            if let Some(ref p) = policy {
+                if let Err(e) = p.enforce_namespace_http(q_ns) {
+                    return HttpResponse::from_auth_err(e);
+                }
+            }
             let body = match parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let ids_val = match body {
-                Value::Array(arr) => arr,
-                Value::Object(mut obj) => match obj.remove("ids") {
-                    Some(Value::Array(arr)) => arr,
-                    _ => {
-                        return HttpResponse::error(400, "Missing 'ids' list for batch deletion")
-                    }
-                },
+            let (body_ns, ids_val) = match body {
+                Value::Array(arr) => (None, arr),
+                Value::Object(mut obj) => {
+                    let bns = obj
+                        .remove("namespace")
+                        .and_then(|v| v.as_str().map(|s| s.to_string()));
+                    let arr = match obj.remove("ids") {
+                        Some(Value::Array(arr)) => arr,
+                        _ => {
+                            return HttpResponse::error(
+                                400,
+                                "Missing 'ids' list for batch deletion",
+                            )
+                        }
+                    };
+                    (bns, arr)
+                }
                 _ => return HttpResponse::error(400, "Missing 'ids' list for batch deletion"),
             };
+
+            let scoped_ns = if let Some(ref p) = policy {
+                match p.enforce_namespace_http(body_ns.as_deref().or(q_ns)) {
+                    Ok(ns) => ns,
+                    Err(e) => return HttpResponse::from_auth_err(e),
+                }
+            } else {
+                body_ns
+                    .or_else(|| q_ns.map(|s| s.to_string()))
+                    .filter(|s| !s.is_empty())
+            };
+
             let mut ids = Vec::with_capacity(ids_val.len());
             for v in ids_val {
                 let Some(s) = v.as_str() else {
@@ -1647,15 +2257,41 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 return HttpResponse::error(400, "Missing 'ids' list for batch deletion");
             }
 
-            let mut col = col_arc.write_owned().await;
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
+                Err(status) => return status_to_http(*status),
+            };
+            let col_arc = Arc::clone(lease.handle());
+            if let Some(ref expected_ns) = scoped_ns {
+                let guard = col_arc.read().await;
+                for id in &ids {
+                    if let Some(existing) = guard.get_document_by_id(id) {
+                        if existing.namespace.as_deref() != Some(expected_ns.as_str()) {
+                            return HttpResponse::error(
+                                403,
+                                format!(
+                                    "Forbidden: cannot delete document '{}' belonging to another tenant_namespace",
+                                    id
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut col = Arc::clone(&col_arc).write_owned().await;
             match tokio::task::spawn_blocking(move || col.delete(&ids)).await {
-                Ok(Ok(deleted)) => HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "deleted": deleted,
-                        "message": format!("Deleted {} documents", deleted),
-                    }),
-                ),
+                Ok(Ok(deleted)) => {
+                    let guard = col_arc.read().await;
+                    service.pool().update_catalog_after_write(name, &guard).await;
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "deleted": deleted,
+                            "message": format!("Deleted {} documents", deleted),
+                        }),
+                    )
+                }
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
                 Err(e) => HttpResponse::error(500, format!("batch delete task panicked: {}", e)),
             }
@@ -1663,15 +2299,9 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // PATCH /collections/{name}/documents/{id}/metadata
         ("PATCH", ["collections", name, "documents", doc_id, "metadata"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Write, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
-                Err(status) => return status_to_http(*status),
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Write, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
             };
             let body = match parse_json_body(&req.body) {
                 Ok(v) => v,
@@ -1684,8 +2314,28 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 return HttpResponse::error(400, "Field 'metadata' must be a JSON object");
             }
 
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
+                Err(status) => return status_to_http(*status),
+            };
+            let col_arc = Arc::clone(lease.handle());
+            if let Some(ref tenant_ns) = policy.as_ref().and_then(|p| p.tenant_namespace.clone()) {
+                let guard = col_arc.read().await;
+                if let Some(existing) = guard.get_document_by_id(doc_id) {
+                    if existing.namespace.as_deref() != Some(tenant_ns.as_str()) {
+                        return HttpResponse::error(
+                            403,
+                            format!(
+                                "Forbidden: cannot modify metadata for document '{}' in another tenant_namespace",
+                                doc_id
+                            ),
+                        );
+                    }
+                }
+            }
+
             let id_owned = (*doc_id).to_string();
-            let mut col = col_arc.write_owned().await;
+            let mut col = Arc::clone(&col_arc).write_owned().await;
             match tokio::task::spawn_blocking(move || col.update_metadata(&id_owned, meta)).await {
                 Ok(Ok(true)) => HttpResponse::json(
                     200,
@@ -1705,21 +2355,26 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/query
         ("POST", ["collections", name, "query"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Read, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
             let body = match parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match execute_json_query(col_arc, &body, service.metrics()).await {
+            match execute_json_query(
+                Arc::clone(lease.handle()),
+                &body,
+                service.metrics(),
+                policy.as_ref(),
+            )
+            .await
+            {
                 Ok(resp_val) => HttpResponse::json(200, &resp_val),
                 Err(resp) => resp,
             }
@@ -1727,14 +2382,12 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/batch_query
         ("POST", ["collections", name, "batch_query"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Read, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Read, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
             let body = match parse_json_body(&req.body) {
@@ -1755,17 +2408,34 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
             }
 
             let total = queries.len();
+            let max_conc = max_batch_concurrency();
             let mut join_set = JoinSet::new();
+            let mut ordered: Vec<Option<Value>> = vec![None; total];
+            let col_arc = Arc::clone(lease.handle());
+
             for (idx, q) in queries.into_iter().enumerate() {
-                let c = col_arc.clone();
+                while join_set.len() >= max_conc {
+                    match join_set.join_next().await {
+                        Some(Ok((done_idx, Ok(val)))) => ordered[done_idx] = Some(val),
+                        Some(Ok((_, Err(err_resp)))) => return err_resp,
+                        Some(Err(e)) => {
+                            return HttpResponse::error(
+                                500,
+                                format!("batch_query worker failed: {}", e),
+                            )
+                        }
+                        None => break,
+                    }
+                }
+                let c = Arc::clone(&col_arc);
                 let svc = service.clone();
+                let pol = policy.clone();
                 join_set.spawn(async move {
-                    let res = execute_json_query(c, &q, svc.metrics()).await;
+                    let res = execute_json_query(c, &q, svc.metrics(), pol.as_ref()).await;
                     (idx, res)
                 });
             }
 
-            let mut ordered: Vec<Option<Value>> = vec![None; total];
             while let Some(joined) = join_set.join_next().await {
                 match joined {
                     Ok((idx, Ok(val))) => ordered[idx] = Some(val),
@@ -1784,14 +2454,12 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/hnsw
         ("POST", ["collections", name, "hnsw"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
             let body = match parse_optional_json_body(&req.body) {
@@ -1842,8 +2510,16 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 ml: 1.0 / (m as f64).ln(),
                 seed: 42,
             };
-            let mut col = col_arc.write_owned().await;
-            match tokio::task::spawn_blocking(move || col.build_hnsw(Some(cfg)).map(|()| col.count())).await {
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let mut col = Arc::clone(lease.handle()).write_owned().await;
+            match tokio::task::spawn_blocking(move || {
+                col.build_hnsw(Some(cfg)).map(|()| match tenant_ns.as_deref() {
+                    Some(ns) => col.list_active_documents_in_namespace(Some(ns), 0, 0).0,
+                    None => col.count(),
+                })
+            })
+            .await
+            {
                 Ok(Ok(count)) => HttpResponse::json(
                     200,
                     &serde_json::json!({
@@ -1863,20 +2539,19 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/sq8
         ("POST", ["collections", name, "sq8"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let mut col = col_arc.write_owned().await;
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let mut col = Arc::clone(lease.handle()).write_owned().await;
             match tokio::task::spawn_blocking(move || {
                 col.enable_sq8();
-                col_stats_json(&col)
+                col_stats_json(&col, tenant_ns.as_deref())
             })
             .await
             {
@@ -1893,20 +2568,19 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/bq
         ("POST", ["collections", name, "bq"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let mut col = col_arc.write_owned().await;
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let mut col = Arc::clone(lease.handle()).write_owned().await;
             match tokio::task::spawn_blocking(move || {
                 col.enable_bq();
-                col_stats_json(&col)
+                col_stats_json(&col, tenant_ns.as_deref())
             })
             .await
             {
@@ -1923,14 +2597,12 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/pq/train
         ("POST", ["collections", name, "pq", "train"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
             let body = match parse_optional_json_body(&req.body) {
@@ -1955,10 +2627,11 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
                 _ => None,
             };
 
-            let mut col = col_arc.write_owned().await;
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let mut col = Arc::clone(lease.handle()).write_owned().await;
             match tokio::task::spawn_blocking(move || {
                 col.train_pq(m, max_samples)?;
-                Ok::<Value, crate::error::SutraError>(col_stats_json(&col))
+                Ok::<Value, crate::error::SutraError>(col_stats_json(&col, tenant_ns.as_deref()))
             })
             .await
             {
@@ -1976,20 +2649,19 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/pq
         ("POST", ["collections", name, "pq"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let mut col = col_arc.write_owned().await;
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let mut col = Arc::clone(lease.handle()).write_owned().await;
             match tokio::task::spawn_blocking(move || {
                 col.enable_pq()?;
-                Ok::<Value, crate::error::SutraError>(col_stats_json(&col))
+                Ok::<Value, crate::error::SutraError>(col_stats_json(&col, tenant_ns.as_deref()))
             })
             .await
             {
@@ -2007,11 +2679,8 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/save
         ("POST", ["collections", name, "save"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
+            if let Err(resp) = authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                return resp;
             }
             match service.save_collection_internal(name).await {
                 Ok((_path, bytes)) => HttpResponse::json(
@@ -2027,39 +2696,53 @@ async fn route_request(service: &SutraGrpcService, req: HttpRequest) -> HttpResp
 
         // POST /collections/{name}/compact
         ("POST", ["collections", name, "compact"]) => {
-            if let Err(err) = service
-                .auth()
-                .authorize_http(&req.headers, Role::Admin, Some(name))
-            {
-                return HttpResponse::from_auth_err(err);
-            }
-            let col_arc = match service.get_collection_arc(name).await {
-                Ok(c) => c,
+            let policy = match authorize_http_and_audit(service, &req.headers, Role::Admin, Some(name), audit).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let lease = match service.acquire_lease(name).await {
+                Ok(l) => l,
                 Err(status) => return status_to_http(*status),
             };
-            let mut col = col_arc.write_owned().await;
+            let cat_meta = service.pool().get_catalog_entry(name).await;
+            let owner_tenant = cat_meta.as_ref().and_then(|c| c.owner_tenant.clone());
+            let owner_key_id = cat_meta.as_ref().and_then(|c| c.owner_key_id.clone());
+            let tenant_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
+            let col_arc = Arc::clone(lease.handle());
+            let mut col = Arc::clone(&col_arc).write_owned().await;
             match tokio::task::spawn_blocking(move || {
                 col.compact()?;
-                let _ = write_manifest_for_collection(&col);
-                Ok::<Value, crate::error::SutraError>(col_stats_json(&col))
+                let _ = write_manifest_for_collection_with_meta(
+                    &col,
+                    owner_tenant.as_deref(),
+                    owner_key_id.as_deref(),
+                    true,
+                );
+                Ok::<Value, crate::error::SutraError>(col_stats_json(&col, tenant_ns.as_deref()))
             })
             .await
             {
-                Ok(Ok(stats)) => HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "message": "Collection compacted",
-                        "stats": stats,
-                    }),
-                ),
+                Ok(Ok(stats)) => {
+                    {
+                        let guard = col_arc.read().await;
+                        service.pool().update_catalog_after_write(name, &guard).await;
+                    }
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "message": "Collection compacted",
+                            "stats": stats,
+                        }),
+                    )
+                }
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
                 Err(e) => HttpResponse::error(500, format!("compact task panicked: {}", e)),
             }
         }
 
         _ => {
-            if let Err(err) = service.auth().authorize_http(&req.headers, Role::Read, None) {
-                return HttpResponse::from_auth_err(err);
+            if let Err(resp) = authorize_http_and_audit(service, &req.headers, Role::Read, None, audit).await {
+                return resp;
             }
             HttpResponse::error(404, "Endpoint not found")
         }
@@ -2073,27 +2756,34 @@ mod tests {
     #[test]
     fn cors_allowlist_and_crlf_defense() {
         assert_eq!(
-            resolve_cors_origin_with(None, Some("https://any.example.com")),
+            resolve_cors_origin_with(None, Some("https://any.example.com"), false),
             (Some("*".to_string()), false)
+        );
+        assert_eq!(
+            resolve_cors_origin_with(None, Some("https://any.example.com"), true),
+            (None, true)
         );
         assert_eq!(
             resolve_cors_origin_with(
                 Some("https://app.sutradb.dev, https://console.sutradb.dev"),
-                Some("https://app.sutradb.dev")
+                Some("https://app.sutradb.dev"),
+                true
             ),
             (Some("https://app.sutradb.dev".to_string()), true)
         );
         assert_eq!(
             resolve_cors_origin_with(
                 Some("https://app.sutradb.dev"),
-                Some("https://evil.example.com")
+                Some("https://evil.example.com"),
+                true
             ),
             (None, true)
         );
         assert_eq!(
             resolve_cors_origin_with(
                 Some("https://app.sutradb.dev"),
-                Some("https://app.sutradb.dev\r\nX-Injected: 1")
+                Some("https://app.sutradb.dev\r\nX-Injected: 1"),
+                true
             ),
             (None, true)
         );

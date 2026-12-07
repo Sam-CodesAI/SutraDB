@@ -5125,3 +5125,706 @@ fn test_audit_lsm_save_relocate_and_all_tombstoned_compaction() {
     assert_eq!(loaded2.sealed_segment_count(), 0);
     assert_eq!(loaded2.count(), 0);
 }
+
+#[test]
+fn test_v602_strict_filter_validation_and_depth_cap() {
+    use _sutradb::error::SutraError;
+    use _sutradb::filter::MAX_FILTER_DEPTH;
+
+    let mut col = NativeCollection::new("flt_val".into(), 4, Metric::Cosine, None, false).unwrap();
+    let bad_op = json!({"score": {"$gteq": 0.5}});
+    let q_vec = [1.0, 0.0, 0.0, 0.0];
+
+    // Rejected upfront even on an empty collection
+    assert!(matches!(
+        col.query_with_options(
+            Some(&q_vec),
+            None,
+            None,
+            None,
+            None,
+            Some(&bad_op),
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            None,
+            None,
+        ),
+        Err(SutraError::InvalidQuery(_))
+    ));
+
+    col.insert(
+        vec![NativeDocument {
+            id: "d1".into(),
+            namespace: None,
+            text: "rust vector".into(),
+            metadata: json!({"score": 0.9}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        }],
+        vec![vec![1.0, 0.0, 0.0, 0.0]],
+    )
+    .unwrap();
+
+    // Unknown field operator and unknown top-level $ operator both return InvalidQuery
+    assert!(matches!(
+        FilterEngine::validate(Some(&bad_op)),
+        Err(SutraError::InvalidQuery(_))
+    ));
+    let top_bad = json!({"$bad_logical": [{"score": 0.9}]});
+    assert!(matches!(
+        col.query_with_options(
+            Some(&q_vec),
+            None,
+            None,
+            None,
+            None,
+            Some(&top_bad),
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            None,
+            None,
+        ),
+        Err(SutraError::InvalidQuery(_))
+    ));
+
+    // Nesting <= MAX_FILTER_DEPTH succeeds; > MAX_FILTER_DEPTH returns InvalidQuery
+    let mut ok_filter = json!({"score": {"$gte": 0.5}});
+    for _ in 0..MAX_FILTER_DEPTH {
+        ok_filter = json!({"$and": [ok_filter]});
+    }
+    let ok_hits = col
+        .query_with_options(
+            Some(&q_vec),
+            None,
+            None,
+            None,
+            None,
+            Some(&ok_filter),
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ok_hits.len(), 1);
+
+    let too_deep = json!({"$and": [ok_filter]});
+    assert!(matches!(
+        col.query_with_options(
+            Some(&q_vec),
+            None,
+            None,
+            None,
+            None,
+            Some(&too_deep),
+            5,
+            false,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            None,
+            None,
+        ),
+        Err(SutraError::InvalidQuery(_))
+    ));
+}
+
+#[test]
+fn test_v602_will_auto_flush_churn_background_compaction_and_wal_metrics() {
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+    use _sutradb::storage::WriteAheadLog;
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("churn_auto.sutra");
+    let col_arc = Arc::new(RwLock::new({
+        let mut c =
+            NativeCollection::new("churn_auto".into(), 4, Metric::Cosine, Some(path.clone()), true)
+                .unwrap();
+        c.set_memtable_max_docs(5);
+        c
+    }));
+    {
+        let mut guard = col_arc.write().unwrap();
+        guard.attach_weak_handle(Arc::downgrade(&col_arc));
+
+        // Simulate insert/delete churn keeping active count < 5 while dead slots reach >= 5.
+        for i in 0..10 {
+            let doc = NativeDocument {
+                id: format!("ch_{i}"),
+                namespace: None,
+                text: format!("churn doc {i}"),
+                metadata: json!({"round": i}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            };
+            guard.insert(vec![doc], vec![vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+            if i % 2 == 0 {
+                guard.delete(&[format!("ch_{i}")]).unwrap();
+            }
+        }
+        assert!(
+            guard.documents.len() < 5,
+            "Dead memtable slots should auto-flush cleanly during churn instead of growing unboundedly"
+        );
+        assert!(guard.sealed_segment_count() >= 1);
+
+        // Insert enough batches to trigger >= 8 segments -> background auto-compaction
+        for batch in 0..8 {
+            let docs: Vec<NativeDocument> = (0..5)
+                .map(|j| NativeDocument {
+                    id: format!("seg_{batch}_{j}"),
+                    namespace: None,
+                    text: format!("segment batch {batch} item {j}"),
+                    metadata: json!({"batch": batch}),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                })
+                .collect();
+            let vecs = vec![vec![1.0, 0.0, 0.0, 0.0]; 5];
+            guard.insert(docs, vecs).unwrap();
+        }
+    }
+
+    // Wait briefly for background compaction thread to finish and release compaction_in_flight guard
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (in_flight, segs) = {
+            let g = col_arc.read().unwrap();
+            (
+                g.compaction_in_flight.load(std::sync::atomic::Ordering::Acquire),
+                g.sealed_segment_count(),
+            )
+        };
+        if !in_flight && segs < 8 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Auto background compaction timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    {
+        let mut g = col_arc.write().unwrap();
+        assert_eq!(g.count(), 45);
+        assert!(g.sealed_segment_count() < 8);
+        // WriteAheadLog pending_records atomic counter tracks un-flushed entries and resets on flush
+        assert_eq!(g.wal.as_ref().unwrap().pending_records(), 0);
+        g.insert(
+            vec![NativeDocument {
+                id: "wal_cnt_1".into(),
+                namespace: None,
+                text: "pending record check".into(),
+                metadata: json!({}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![vec![0.0, 1.0, 0.0, 0.0]],
+        )
+        .unwrap();
+        assert_eq!(g.wal.as_ref().unwrap().pending_records(), 1);
+        g.flush_memtable_to_segment().unwrap();
+        assert_eq!(g.wal.as_ref().unwrap().pending_records(), 0);
+    }
+
+    // Verify first_vector_dimension returns dim without scanning unrelated tail
+    let wal_probe_path = tmp.path().join("probe_dim.wal");
+    {
+        let mut w = WriteAheadLog::open(&wal_probe_path).unwrap();
+        w.append(&WalRecord {
+            op: "insert".into(),
+            docs: vec![json!({"id": "p1", "vector": [1.0, 2.0, 3.0, 4.0, 5.0]})],
+            ids: Vec::new(),
+        })
+        .unwrap();
+        w.append(&WalRecord {
+            op: "insert".into(),
+            docs: vec![json!({"id": "p2", "vector": [9.0, 8.0]})],
+            ids: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(w.pending_records(), 2);
+    }
+    assert_eq!(
+        WriteAheadLog::first_vector_dimension(&wal_probe_path).unwrap(),
+        Some(5)
+    );
+}
+
+#[test]
+fn test_v602_single_memtable_hybrid_wand_and_colbert() {
+    use _sutradb::sparse::SparseVector;
+
+    let mut col = NativeCollection::new("wand_mem".into(), 4, Metric::Cosine, None, false).unwrap();
+    let docs: Vec<NativeDocument> = (0..64)
+        .map(|i| NativeDocument {
+            id: format!("doc_{i:02}"),
+            namespace: None,
+            text: if i == 7 { "rust simd vector hybrid".into() } else { format!("filler item {i}") },
+            metadata: json!({"idx": i}),
+            sparse_vector: Some(if i == 7 {
+                SparseVector::new(vec![10, 20], vec![5.0, 4.0])
+            } else {
+                SparseVector::new(vec![100 + (i as u32 % 5)], vec![0.1])
+            }),
+            colbert_tokens: Some(if i == 7 {
+                vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]
+            } else {
+                vec![vec![0.0, 0.0, 1.0, 0.0]]
+            }),
+        })
+        .collect();
+    let vecs: Vec<Vec<f32>> = (0..64)
+        .map(|i| {
+            if i == 7 {
+                vec![1.0, 0.0, 0.0, 0.0]
+            } else {
+                vec![0.0, 0.0, 1.0, 0.0]
+            }
+        })
+        .collect();
+    col.insert(docs, vecs).unwrap();
+
+    let q_sv = SparseVector::new(vec![10, 20], vec![2.0, 2.0]);
+    let q_cb = vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]];
+    let hits = col
+        .query_with_options(
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            Some("rust simd"),
+            Some(&q_sv),
+            Some(&q_cb),
+            None,
+            None,
+            3,
+            true,
+            None,
+            60,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            None,
+            Some(8),
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].id, "doc_07");
+}
+
+#[test]
+fn test_v603_i64_precision_filter_and_secondary_index_roundtrip() {
+    use _sutradb::filter::SecondaryMetadataIndex;
+
+    let id_base: i64 = 9_007_199_254_740_992; // 2^53 (exact f64 boundary)
+    let id_plus1: i64 = 9_007_199_254_740_993; // 2^53 + 1 (loses precision in f64)
+    let id_plus2: i64 = 9_007_199_254_740_994; // 2^53 + 2
+    let id_neg: i64 = -9_007_199_254_740_993;
+
+    // 1. Direct FilterEngine scalar & range evaluation preserves full 64-bit precision
+    let meta_a = json!({"snowflake": id_base});
+    let meta_b = json!({"snowflake": id_plus1});
+    assert!(FilterEngine::evaluate(Some(&meta_b), Some(&json!({"snowflake": id_plus1}))));
+    assert!(!FilterEngine::evaluate(Some(&meta_a), Some(&json!({"snowflake": id_plus1}))));
+    assert!(FilterEngine::evaluate(Some(&meta_b), Some(&json!({"snowflake": {"$gt": id_base}}))));
+    assert!(!FilterEngine::evaluate(Some(&meta_a), Some(&json!({"snowflake": {"$gt": id_base}}))));
+    assert!(FilterEngine::evaluate(Some(&meta_a), Some(&json!({"snowflake": {"$lt": id_plus1}}))));
+
+    // 2. SecondaryMetadataIndex B-Tree distinguishes adjacent i64 > 2^53 exactly
+    let mut idx = SecondaryMetadataIndex::new();
+    idx.index_document(0, &json!({"snowflake": id_base}));
+    idx.index_document(1, &json!({"snowflake": id_plus1}));
+    idx.index_document(2, &json!({"snowflake": id_plus2}));
+    idx.index_document(3, &json!({"snowflake": id_neg}));
+
+    let (gt_bm, exact_gt) = idx
+        .evaluate_filter_checked(Some(&json!({"snowflake": {"$gt": id_base}})))
+        .expect("gt filter must evaluate");
+    assert!(exact_gt, "i64 $gt must execute as exact bitmap index lookup");
+    assert_eq!(gt_bm.iter().collect::<Vec<_>>(), vec![1, 2]);
+
+    let (eq_bm, exact_eq) = idx
+        .evaluate_filter_checked(Some(&json!({"snowflake": id_plus1})))
+        .expect("eq filter must evaluate");
+    assert!(exact_eq, "i64 $eq must execute as exact bitmap index lookup");
+    assert_eq!(eq_bm.iter().collect::<Vec<_>>(), vec![1]);
+
+    // 3. Persist through LSM segment + sidecar index and query after reopen
+    let dir = tempdir().unwrap();
+    let col_dir = dir.path().join("i64_col");
+    {
+        let mut col =
+            NativeCollection::new("i64_col".into(), 4, Metric::Cosine, Some(col_dir.clone()), true)
+                .unwrap();
+        let docs = vec![
+            NativeDocument {
+                id: "s_base".into(),
+                namespace: None,
+                text: "base".into(),
+                metadata: json!({"snowflake": id_base}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+            NativeDocument {
+                id: "s_p1".into(),
+                namespace: None,
+                text: "plus1".into(),
+                metadata: json!({"snowflake": id_plus1}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+            NativeDocument {
+                id: "s_p2".into(),
+                namespace: None,
+                text: "plus2".into(),
+                metadata: json!({"snowflake": id_plus2}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+            NativeDocument {
+                id: "s_neg".into(),
+                namespace: None,
+                text: "neg".into(),
+                metadata: json!({"snowflake": id_neg}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+        ];
+        col.insert(docs, vec![vec![1.0, 0.0, 0.0, 0.0]; 4]).unwrap();
+        col.flush_memtable_to_segment().unwrap();
+        col.close().unwrap();
+    }
+
+    let mut reopened =
+        NativeCollection::new("i64_col".into(), 4, Metric::Cosine, Some(col_dir), true).unwrap();
+    assert_eq!(reopened.load::<PathBuf>(None).unwrap(), 4);
+    let hits = reopened
+        .query_with_options(
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({"snowflake": {"$gte": id_plus1}})),
+            10,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut ids: Vec<String> = hits.into_iter().map(|r| r.id).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["s_p1", "s_p2"]);
+}
+
+#[test]
+fn test_v603_iso8601_date_range_indexing_and_persistence() {
+    use _sutradb::filter::{parse_iso8601_epoch_ms, SecondaryMetadataIndex};
+
+    let z = parse_iso8601_epoch_ms("2025-01-15T12:30:00Z").unwrap();
+    let plus2 = parse_iso8601_epoch_ms("2025-01-15T14:30:00+02:00").unwrap();
+    assert_eq!(z, plus2);
+    assert!(parse_iso8601_epoch_ms("2025-01-15").is_some());
+    assert!(parse_iso8601_epoch_ms("hello-world").is_none());
+
+    let mut idx = SecondaryMetadataIndex::new();
+    idx.index_document(0, &json!({"created_at": "2025-01-01"}));
+    idx.index_document(1, &json!({"created_at": "2025-01-15T12:00:00Z"}));
+    idx.index_document(2, &json!({"created_at": "2025-01-15T15:00:00+02:00"})); // 13:00:00Z
+    idx.index_document(3, &json!({"created_at": "not-a-date"}));
+
+    // Notice "2025-01-15T15:00:00+02:00" > "2025-01-15T12:00:00Z" chronologically (13:00Z > 12:00Z)
+    let (bm, exact) = idx
+        .evaluate_filter_checked(Some(&json!({"created_at": {"$gt": "2025-01-15T12:00:00Z"}})))
+        .expect("date range must evaluate");
+    assert!(exact, "ISO-8601 range must use exact date_numerical index");
+    assert_eq!(bm.iter().collect::<Vec<_>>(), vec![2]);
+
+    // Non-date strings remain exact-matchable via $eq, while $gt does not do lexicographic string ordering
+    assert!(FilterEngine::evaluate(
+        Some(&json!({"created_at": "not-a-date"})),
+        Some(&json!({"created_at": "not-a-date"}))
+    ));
+    assert!(!FilterEngine::evaluate(
+        Some(&json!({"created_at": "not-a-date"})),
+        Some(&json!({"created_at": {"$gt": "a"}}))
+    ));
+
+    // Persist through .sutra.idx save/load as well as LSM segment flush
+    let dir = tempdir().unwrap();
+    let col_dir = dir.path().join("dates_col");
+    {
+        let mut col =
+            NativeCollection::new("dates_col".into(), 4, Metric::Cosine, Some(col_dir.clone()), false)
+                .unwrap();
+        let docs = vec![
+            NativeDocument {
+                id: "d_old".into(),
+                namespace: None,
+                text: "old".into(),
+                metadata: json!({"created_at": "2025-01-01T00:00:00Z"}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+            NativeDocument {
+                id: "d_mid".into(),
+                namespace: None,
+                text: "mid".into(),
+                metadata: json!({"created_at": "2025-01-15T12:00:00Z"}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+            NativeDocument {
+                id: "d_tz".into(),
+                namespace: None,
+                text: "tz".into(),
+                metadata: json!({"created_at": "2025-01-15T15:00:00+02:00"}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+            NativeDocument {
+                id: "d_txt".into(),
+                namespace: None,
+                text: "txt".into(),
+                metadata: json!({"created_at": "not-a-date"}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            },
+        ];
+        col.insert(docs, vec![vec![1.0, 0.0, 0.0, 0.0]; 4]).unwrap();
+        col.save(Some(&col_dir)).unwrap();
+    }
+
+    let mut reopened =
+        NativeCollection::new("dates_col".into(), 4, Metric::Cosine, Some(col_dir.clone()), false)
+            .unwrap();
+    assert_eq!(reopened.load(Some(&col_dir)).unwrap(), 4);
+    let hits = reopened
+        .query_with_options(
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+            Some(&json!({
+                "created_at": {
+                    "$gte": "2025-01-15T11:00:00Z",
+                    "$lte": "2025-01-15T16:00:00+02:00"
+                }
+            })),
+            10,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut ids: Vec<String> = hits.into_iter().map(|r| r.id).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["d_mid", "d_tz"]);
+}
+
+#[test]
+fn test_v603_time_decay_rrf_curves_and_large_topk_m_bound() {
+    use _sutradb::filter::parse_iso8601_epoch_ms;
+    use _sutradb::fusion::{TimeDecayConfig, TimeDecayCurve};
+
+    let mut col = NativeCollection::new("decay_col".into(), 4, Metric::Cosine, None, false).unwrap();
+    // doc_old has higher pure cosine (1.0 vs ~0.949) so without decay it ranks #1;
+    // doc_new is at origin and must win once strong Exponential time decay is enabled.
+    let origin_iso = "2026-06-15T00:00:00Z";
+    let origin_s = parse_iso8601_epoch_ms(origin_iso).unwrap() as f64 / 1000.0;
+    let docs = vec![
+        NativeDocument {
+            id: "doc_old".into(),
+            namespace: None,
+            text: "vector release notes".into(),
+            metadata: json!({"published_at": "2026-01-01T00:00:00Z"}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        },
+        NativeDocument {
+            id: "doc_missing".into(),
+            namespace: None,
+            text: "vector release notes".into(),
+            metadata: json!({"tag": "no-date"}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        },
+        NativeDocument {
+            id: "doc_new".into(),
+            namespace: None,
+            text: "vector release notes".into(),
+            metadata: json!({"published_at": origin_iso}),
+            sparse_vector: None,
+            colbert_tokens: None,
+        },
+    ];
+    let vecs = vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.96, 0.28, 0.0, 0.0],
+        vec![0.95, 0.3122, 0.0, 0.0],
+    ];
+    col.insert(docs, vecs).unwrap();
+
+    let baseline = col
+        .query_with_options(
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            3,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(baseline[0].id, "doc_old");
+
+    for curve in [TimeDecayCurve::Exponential, TimeDecayCurve::Linear, TimeDecayCurve::Gaussian] {
+        let cfg = TimeDecayConfig {
+            field: "published_at".into(),
+            scale_seconds: 86_400.0,
+            origin_epoch_s: Some(origin_s),
+            curve,
+            weight: 0.9,
+        };
+        let ranked = col
+            .query_with_options_and_decay(
+                Some(&[1.0, 0.0, 0.0, 0.0]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                3,
+                false,
+                None,
+                60,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                None,
+                None,
+                Some(&cfg),
+            )
+            .unwrap();
+        assert_eq!(ranked[0].id, "doc_new", "doc_new must beat older docs for {:?}", curve);
+        // doc_missing receives neutral 0.5 decay (score * (1 - 0.9 + 0.9 * 0.5) = score * 0.55)
+        // whereas ~165-day-old doc_old decays near 0 -> score * ~0.10, so doc_missing beats doc_old!
+        assert_eq!(ranked[1].id, "doc_missing", "neutral 0.5 fallback should outrank ancient doc_old for {:?}", curve);
+        assert_eq!(ranked[2].id, "doc_old");
+    }
+
+    // Verify invalid TimeDecayConfig (e.g. negative weight) is rejected cleanly
+    let bad_cfg = TimeDecayConfig {
+        field: "published_at".into(),
+        scale_seconds: 86_400.0,
+        origin_epoch_s: Some(origin_s),
+        curve: TimeDecayCurve::Exponential,
+        weight: 1.5,
+    };
+    assert!(col
+        .query_with_options_and_decay(
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            3,
+            false,
+            None,
+            60,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+            Some(&bad_cfg),
+        )
+        .is_err());
+
+    // Verify m_bound floor Fix: reciprocal_rank_fusion with top_k = 250 (> 200) must return 250 items
+    let dense: Vec<f32> = (0..300).map(|i| (300 - i) as f32).collect();
+    let bm25: Vec<f32> = (0..300).map(|i| (i + 1) as f32 * 0.1).collect();
+    let fused = reciprocal_rank_fusion(&dense, &bm25, 250, 60, 1.0, 1.0, None);
+    assert_eq!(fused.len(), 250);
+}
+
+#[test]
+fn test_v603_native_collection_close_idempotent() {
+    let dir = tempdir().unwrap();
+    let col_path = dir.path().join("close_col.sutra");
+    {
+        let mut col = NativeCollection::new(
+            "close_col".into(),
+            4,
+            Metric::Cosine,
+            Some(col_path.clone()),
+            true,
+        )
+        .unwrap();
+        col.insert(
+            vec![NativeDocument {
+                id: "c1".into(),
+                namespace: None,
+                text: "close persistence".into(),
+                metadata: json!({"v": 1}),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![vec![1.0, 0.0, 0.0, 0.0]],
+        )
+        .unwrap();
+        col.close().unwrap();
+        // Idempotent second close must not fail
+        col.close().unwrap();
+    }
+
+    // NativeCollection::new automatically replays the WAL flushed by close()
+    let reopened =
+        NativeCollection::new("close_col".into(), 4, Metric::Cosine, Some(col_path), true).unwrap();
+    assert_eq!(reopened.count(), 1);
+    assert!(reopened.get_document_by_id("c1").is_some());
+}

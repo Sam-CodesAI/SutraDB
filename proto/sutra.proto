@@ -42,12 +42,12 @@ message QueryRequest {
   optional string filter_json = 6;
   uint32 top_k = 7;
   bool hybrid = 8;
-  float dense_weight = 9;
-  float bm25_weight = 10;
-  float sparse_weight = 11;
+  optional float dense_weight = 9;
+  optional float bm25_weight = 10;
+  optional float sparse_weight = 11;
   bool use_ann = 12;
   optional MultiVector colbert_tokens = 13;
-  float colbert_weight = 14;
+  optional float colbert_weight = 14;
   map<string, float> idf_overrides = 15;
   optional float avg_doc_length = 16;
   bool return_raw_modalities = 17;

@@ -30,7 +30,7 @@ from sutradb.cluster import (
     DistributedCluster,
 )
 
-__version__ = "6.0.1"
+__version__ = "6.1.0"
 __all__ = [
     "SutraDB",
     "Collection",

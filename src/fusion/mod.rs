@@ -1,5 +1,194 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::SutraError;
+use crate::filter::{parse_iso8601_epoch_ms, FilterEngine};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimeDecayCurve {
+    #[default]
+    Exponential,
+    Linear,
+    Gaussian,
+}
+
+impl TimeDecayCurve {
+    pub fn from_str_opt(s: &str) -> Result<Self, SutraError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "exponential" | "exp" => Ok(Self::Exponential),
+            "linear" | "lin" => Ok(Self::Linear),
+            "gaussian" | "gauss" => Ok(Self::Gaussian),
+            other => Err(SutraError::InvalidQuery(format!(
+                "Unsupported time_decay.curve '{}'; expected 'exponential', 'linear', or 'gaussian'",
+                other
+            ))),
+        }
+    }
+}
+
+fn default_time_decay_weight() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimeDecayConfig {
+    pub field: String,
+    pub scale_seconds: f64,
+    #[serde(default)]
+    pub origin_epoch_s: Option<f64>,
+    #[serde(default)]
+    pub curve: TimeDecayCurve,
+    #[serde(default = "default_time_decay_weight")]
+    pub weight: f64,
+}
+
+impl TimeDecayConfig {
+    pub fn validate(&self) -> Result<(), SutraError> {
+        if self.field.trim().is_empty() {
+            return Err(SutraError::InvalidQuery(
+                "time_decay.field must be a non-empty string".into(),
+            ));
+        }
+        if !self.scale_seconds.is_finite() || self.scale_seconds <= 0.0 {
+            return Err(SutraError::InvalidQuery(
+                "time_decay.scale_seconds must be a finite number > 0.0".into(),
+            ));
+        }
+        if let Some(orig) = self.origin_epoch_s {
+            if !orig.is_finite() {
+                return Err(SutraError::InvalidQuery(
+                    "time_decay.origin_epoch_s must be finite".into(),
+                ));
+            }
+        }
+        if !self.weight.is_finite() || !(0.0..=1.0).contains(&self.weight) {
+            return Err(SutraError::InvalidQuery(
+                "time_decay.weight must be a finite number between 0.0 and 1.0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn resolve_origin_epoch_s(&self) -> f64 {
+        self.origin_epoch_s.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0)
+        })
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, SutraError> {
+        let obj = val.as_object().ok_or_else(|| {
+            SutraError::InvalidQuery("'time_decay' must be a JSON object".into())
+        })?;
+        let field = obj
+            .get("field")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SutraError::InvalidQuery("'time_decay.field' must be a non-empty string".into())
+            })?
+            .to_string();
+        let scale_seconds = obj
+            .get("scale_seconds")
+            .or_else(|| obj.get("scaleSeconds"))
+            .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
+            .ok_or_else(|| {
+                SutraError::InvalidQuery("'time_decay.scale_seconds' must be a positive number".into())
+            })?;
+        let origin_epoch_s = match obj
+            .get("origin_epoch_s")
+            .or_else(|| obj.get("originEpochS"))
+        {
+            Some(v) if !v.is_null() => {
+                let o = if v.is_boolean() { None } else { v.as_f64() }.ok_or_else(|| {
+                    SutraError::InvalidQuery("'time_decay.origin_epoch_s' must be a number".into())
+                })?;
+                Some(o)
+            }
+            _ => None,
+        };
+        let curve = match obj.get("curve") {
+            Some(v) if !v.is_null() => {
+                let s = v.as_str().ok_or_else(|| {
+                    SutraError::InvalidQuery("'time_decay.curve' must be a string".into())
+                })?;
+                TimeDecayCurve::from_str_opt(s)?
+            }
+            _ => TimeDecayCurve::Exponential,
+        };
+        let weight = match obj.get("weight") {
+            Some(v) if !v.is_null() => {
+                if v.is_boolean() {
+                    None
+                } else {
+                    v.as_f64()
+                }
+                .ok_or_else(|| {
+                    SutraError::InvalidQuery("'time_decay.weight' must be a number".into())
+                })?
+            }
+            _ => default_time_decay_weight(),
+        };
+        let cfg = Self {
+            field,
+            scale_seconds,
+            origin_epoch_s,
+            curve,
+            weight,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn compute_decay(&self, metadata: &Value, origin_epoch_s: f64) -> f64 {
+        let Some(doc_epoch_s) = extract_epoch_seconds(metadata, &self.field) else {
+            return 0.5;
+        };
+        let age_s = (origin_epoch_s - doc_epoch_s).max(0.0);
+        let u = age_s / self.scale_seconds;
+        match self.curve {
+            TimeDecayCurve::Exponential => (-u * std::f64::consts::LN_2).exp().clamp(0.0, 1.0),
+            TimeDecayCurve::Linear => (1.0 - u).clamp(0.0, 1.0),
+            TimeDecayCurve::Gaussian => (-0.5 * u * u).exp().clamp(0.0, 1.0),
+        }
+    }
+
+    #[inline]
+    pub fn blend_score(&self, base_score: f32, metadata: &Value, origin_epoch_s: f64) -> f32 {
+        if !base_score.is_finite() {
+            return base_score;
+        }
+        let decay = self.compute_decay(metadata, origin_epoch_s);
+        let factor = 1.0 - self.weight + self.weight * decay;
+        let blended = (base_score as f64) * factor;
+        if blended.is_finite() {
+            blended as f32
+        } else {
+            base_score
+        }
+    }
+}
+
+pub fn extract_epoch_seconds(metadata: &Value, field: &str) -> Option<f64> {
+    match FilterEngine::resolve_path(Some(metadata), field)? {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i as f64)
+            } else if let Some(u) = n.as_u64() {
+                Some(u as f64)
+            } else {
+                n.as_f64().filter(|f| f.is_finite())
+            }
+        }
+        Value::String(s) => parse_iso8601_epoch_ms(s).map(|ms| (ms as f64) / 1000.0),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FusedCandidate {
@@ -46,8 +235,8 @@ pub fn reciprocal_rank_fusion(
         return Vec::new();
     }
 
-    // Candidate bound M = min(top_k * 4, 200)
-    let m_bound = (top_k * 4).min(200);
+    // Candidate bound M = min(top_k * 4, 200).max(top_k)
+    let m_bound = (top_k * 4).min(200).max(top_k);
 
     // 1. Top dense candidates (finite scores only so un-reranked -inf docs are excluded)
     let mut dense_pairs: Vec<(usize, f32)> = valid_indices
@@ -257,7 +446,7 @@ pub fn tri_modal_reciprocal_rank_fusion(
         return Vec::new();
     }
 
-    let m_bound = (top_k * 4).min(200);
+    let m_bound = (top_k * 4).min(200).max(top_k);
 
     // 1. Dense ranks (finite scores only)
     let mut dense_pairs: Vec<(usize, f32)> = valid_indices
@@ -397,7 +586,7 @@ pub fn quad_modal_reciprocal_rank_fusion(
         return Vec::new();
     }
 
-    let m_bound = (top_k * 4).min(200);
+    let m_bound = (top_k * 4).min(200).max(top_k);
 
     // 1. Dense ranks (finite scores only)
     let mut dense_pairs: Vec<(usize, f32)> = valid_indices

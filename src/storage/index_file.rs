@@ -747,6 +747,44 @@ fn read_roaring(r: &mut ByteReader<'_>) -> Result<RoaringBitmap, SutraError> {
         .map_err(|e| SutraError::InvalidHeader(format!("Corrupt RoaringBitmap: {}", e)))
 }
 
+fn encode_btree_map(
+    out: &mut Vec<u8>,
+    map: &HashMap<String, BTreeMap<u64, RoaringBitmap>>,
+    label: &str,
+) -> Result<(), SutraError> {
+    push_u32_count(out, map.len(), label)?;
+    for (field, btree) in map {
+        push_string(out, field)?;
+        push_u32_count(out, btree.len(), label)?;
+        for (&sort_key, bm) in btree {
+            out.extend_from_slice(&sort_key.to_le_bytes());
+            push_roaring(out, bm)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_btree_map(
+    r: &mut ByteReader<'_>,
+    fields_label: &str,
+    keys_label: &str,
+) -> Result<HashMap<String, BTreeMap<u64, RoaringBitmap>>, SutraError> {
+    let num_fields = r.read_bounded_count(8, fields_label)?;
+    let mut out = HashMap::with_capacity(num_fields);
+    for _ in 0..num_fields {
+        let field = r.read_string()?;
+        let key_count = r.read_bounded_count(12, keys_label)?;
+        let mut btree = BTreeMap::new();
+        for _ in 0..key_count {
+            let sort_key = r.read_u64()?;
+            let bm = read_roaring(r)?;
+            btree.insert(sort_key, bm);
+        }
+        out.insert(field, btree);
+    }
+    Ok(out)
+}
+
 fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraError> {
     let mut out = Vec::with_capacity(4096);
     let doc_count = u32::try_from(idx.doc_count())
@@ -765,16 +803,7 @@ fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraE
         }
     }
 
-    let num = idx.numerical_map();
-    push_u32_count(&mut out, num.len(), "Metadata numerical fields")?;
-    for (field, btree) in num {
-        push_string(&mut out, field)?;
-        push_u32_count(&mut out, btree.len(), "Metadata numerical keys")?;
-        for (&sort_key, bm) in btree {
-            out.extend_from_slice(&sort_key.to_le_bytes());
-            push_roaring(&mut out, bm)?;
-        }
-    }
+    encode_btree_map(&mut out, idx.numerical_map(), "Metadata numerical fields")?;
 
     let exists = idx.field_exists_map();
     push_u32_count(&mut out, exists.len(), "Metadata exists fields")?;
@@ -782,6 +811,9 @@ fn encode_metadata_index(idx: &SecondaryMetadataIndex) -> Result<Vec<u8>, SutraE
         push_string(&mut out, field)?;
         push_roaring(&mut out, bm)?;
     }
+
+    encode_btree_map(&mut out, idx.int_numerical_map(), "Metadata int numerical fields")?;
+    encode_btree_map(&mut out, idx.date_numerical_map(), "Metadata date numerical fields")?;
 
     Ok(out)
 }
@@ -805,19 +837,7 @@ fn decode_metadata_index(payload: &[u8]) -> Result<SecondaryMetadataIndex, Sutra
         categorical.insert(field, val_map);
     }
 
-    let num_fields = r.read_bounded_count(8, "Metadata numerical fields")?;
-    let mut numerical = HashMap::with_capacity(num_fields);
-    for _ in 0..num_fields {
-        let field = r.read_string()?;
-        let key_count = r.read_bounded_count(12, "Metadata numerical keys")?;
-        let mut btree = BTreeMap::new();
-        for _ in 0..key_count {
-            let sort_key = r.read_u64()?;
-            let bm = read_roaring(&mut r)?;
-            btree.insert(sort_key, bm);
-        }
-        numerical.insert(field, btree);
-    }
+    let numerical = decode_btree_map(&mut r, "Metadata numerical fields", "Metadata numerical keys")?;
 
     let exists_fields = r.read_bounded_count(8, "Metadata exists fields")?;
     let mut field_exists = HashMap::with_capacity(exists_fields);
@@ -827,19 +847,36 @@ fn decode_metadata_index(payload: &[u8]) -> Result<SecondaryMetadataIndex, Sutra
         field_exists.insert(field, bm);
     }
 
+    let int_numerical = if r.remaining() > 0 {
+        decode_btree_map(
+            &mut r,
+            "Metadata int numerical fields",
+            "Metadata int numerical keys",
+        )?
+    } else {
+        HashMap::new()
+    };
+
+    let date_numerical = if r.remaining() > 0 {
+        decode_btree_map(
+            &mut r,
+            "Metadata date numerical fields",
+            "Metadata date numerical keys",
+        )?
+    } else {
+        HashMap::new()
+    };
+
     if r.remaining() != 0 {
         return Err(SutraError::InvalidHeader(
             "Trailing bytes in metadata index section".into(),
         ));
     }
 
-    Ok(SecondaryMetadataIndex::from_persisted(
-        categorical,
-        numerical,
-        field_exists,
-        all_docs,
-        doc_count,
-    ))
+    Ok(
+        SecondaryMetadataIndex::from_persisted(categorical, numerical, field_exists, all_docs, doc_count)
+            .with_extended_trees(int_numerical, date_numerical),
+    )
 }
 
 fn encode_bm25(bm25: &BM25Index) -> Result<Vec<u8>, SutraError> {

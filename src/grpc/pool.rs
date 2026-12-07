@@ -1,0 +1,1233 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tonic::Status;
+
+use crate::collection::NativeCollection;
+use crate::distance::Metric;
+use crate::error::SutraError;
+use crate::grpc::auth::ApiKeyPolicy;
+use crate::grpc::metrics::MetricsRegistry;
+use crate::storage::{
+    atomic_write_with, index_sidecar_path, lock_path_for_storage, lsm_dir_for_storage,
+    manifest_path_for as lsm_manifest_path_for, SutraHeader, WriteAheadLog, HEADER_SIZE,
+};
+use crate::validate_collection_name;
+
+pub const DEFAULT_MAX_RESIDENT_COLLECTIONS: usize = 64;
+pub const DEFAULT_IDLE_TTL_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionManifest {
+    pub name: String,
+    pub dimension: usize,
+    pub metric: String,
+    pub enable_wal: bool,
+    #[serde(default)]
+    pub owner_tenant: Option<String>,
+    #[serde(default)]
+    pub owner_key_id: Option<String>,
+    #[serde(default)]
+    pub doc_count_hint: Option<u64>,
+    #[serde(default)]
+    pub namespace_doc_counts: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub name: String,
+    pub dimension: usize,
+    pub metric: Metric,
+    pub enable_wal: bool,
+    pub storage_dir: Option<PathBuf>,
+    pub owner_tenant: Option<String>,
+    pub owner_key_id: Option<String>,
+    pub doc_count_hint: u64,
+    pub disk_bytes_hint: u64,
+    pub namespace_doc_counts: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TenantUsageEntry {
+    pub tenant_namespace: String,
+    pub collections: u64,
+    pub docs: u64,
+    pub disk_bytes: u64,
+    pub queries_total: u64,
+    pub resident_collections: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageSummary {
+    pub tenants: Vec<TenantUsageEntry>,
+    pub total_collections: u64,
+    pub resident_collections: u64,
+    pub total_docs: u64,
+    pub total_disk_bytes: u64,
+    pub total_queries: u64,
+}
+
+#[inline]
+pub(crate) fn sutra_path_for(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.sutra", name))
+}
+
+#[inline]
+pub(crate) fn wal_path_for(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.wal", name))
+}
+
+#[inline]
+pub(crate) fn tmp_path_for(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.tmp", name))
+}
+
+#[inline]
+pub(crate) fn meta_manifest_path_for(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.meta.json", name))
+}
+
+#[inline]
+pub(crate) fn meta_manifest_tmp_path_for(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.meta.tmp", name))
+}
+
+pub(crate) fn write_collection_manifest_atomic(
+    dir: &Path,
+    manifest: &CollectionManifest,
+) -> std::io::Result<()> {
+    let payload = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let final_path = meta_manifest_path_for(dir, &manifest.name);
+    atomic_write_with(&final_path, 4096, |writer| {
+        writer.write_all(&payload)?;
+        Ok(())
+    })
+    .map_err(std::io::Error::other)
+}
+
+pub(crate) fn write_manifest_for_collection_with_meta(
+    col: &NativeCollection,
+    owner_tenant: Option<&str>,
+    owner_key_id: Option<&str>,
+    include_ns_counts: bool,
+) -> std::io::Result<()> {
+    if let Some(ref sp) = col.storage_path {
+        let dir = sp.parent().unwrap_or_else(|| Path::new("."));
+        let ns_counts = if include_ns_counts {
+            col.namespace_doc_counts()
+        } else {
+            HashMap::new()
+        };
+        let manifest = CollectionManifest {
+            name: col.name.clone(),
+            dimension: col.dimension,
+            metric: col.metric.as_str().to_string(),
+            enable_wal: col.wal.is_some(),
+            owner_tenant: owner_tenant.map(|s| s.to_string()),
+            owner_key_id: owner_key_id.map(|s| s.to_string()),
+            doc_count_hint: Some(col.count() as u64),
+            namespace_doc_counts: ns_counts,
+        };
+        write_collection_manifest_atomic(dir, &manifest)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_collection_disk_bytes(dir: &Path, name: &str) -> u64 {
+    let mut total: u64 = 0;
+    let sutra = sutra_path_for(dir, name);
+    for p in [
+        sutra.clone(),
+        index_sidecar_path(&sutra),
+        wal_path_for(dir, name),
+        meta_manifest_path_for(dir, name),
+    ] {
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.is_file() {
+                total = total.saturating_add(md.len());
+            }
+        }
+    }
+    let lsm_dir = dir.join(format!("{}.lsm", name));
+    if lsm_dir.is_dir() {
+        total = total.saturating_add(dir_size_bounded(&lsm_dir, 4));
+    }
+    total
+}
+
+fn dir_size_bounded(dir: &Path, depth_left: u8) -> u64 {
+    if depth_left == 0 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.is_file() {
+                total = total.saturating_add(md.len());
+            } else if md.is_dir() {
+                total = total.saturating_add(dir_size_bounded(&p, depth_left - 1));
+            }
+        }
+    }
+    total
+}
+
+/// Scans `dir` for persisted collection descriptors without opening WAL files, mmaps, or HNSW graphs.
+fn scan_cold_entry(dir: &Path, name: &str) -> Option<CatalogEntry> {
+    let meta_path = meta_manifest_path_for(dir, name);
+    let sutra_path = sutra_path_for(dir, name);
+    let lsm_dir = lsm_dir_for_storage(&sutra_path);
+    let lsm_mpath = lsm_manifest_path_for(&lsm_dir);
+
+    let meta_opt: Option<CollectionManifest> = if meta_path.is_file() {
+        std::fs::read(&meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CollectionManifest>(&bytes).ok())
+    } else {
+        None
+    };
+
+    let lsm_opt = if lsm_mpath.is_file() {
+        crate::storage::CollectionManifest::load(&lsm_mpath).ok().flatten()
+    } else {
+        None
+    };
+
+    let mut dimension = meta_opt.as_ref().map(|m| m.dimension).unwrap_or(0);
+    let mut metric = meta_opt
+        .as_ref()
+        .and_then(|m| Metric::from_str(&m.metric).ok())
+        .unwrap_or(Metric::Cosine);
+    let enable_wal = meta_opt.as_ref().map(|m| m.enable_wal).unwrap_or(true);
+    let owner_tenant = meta_opt.as_ref().and_then(|m| m.owner_tenant.clone());
+    let owner_key_id = meta_opt.as_ref().and_then(|m| m.owner_key_id.clone());
+    let mut doc_count_hint = meta_opt.as_ref().and_then(|m| m.doc_count_hint).unwrap_or(0);
+    let namespace_doc_counts = meta_opt
+        .as_ref()
+        .map(|m| m.namespace_doc_counts.clone())
+        .unwrap_or_default();
+
+    if let Some(ref lm) = lsm_opt {
+        if dimension == 0 && lm.dimension > 0 {
+            dimension = lm.dimension;
+        }
+        if !lm.metric.is_empty() {
+            if let Ok(m) = Metric::from_str(&lm.metric) {
+                metric = m;
+            }
+        }
+        let lsm_docs: u64 = lm.segments.iter().map(|s| s.active_count() as u64).sum();
+        if doc_count_hint < lsm_docs {
+            doc_count_hint = lsm_docs;
+        }
+    } else if sutra_path.is_file() {
+        // Inspect only the fixed 64-byte header without opening mmap or index sidecars.
+        if let Ok(mut f) = File::open(&sutra_path) {
+            let mut hdr_buf = [0u8; HEADER_SIZE];
+            if f.read_exact(&mut hdr_buf).is_ok() {
+                if let Ok(hdr) = SutraHeader::from_bytes(&hdr_buf) {
+                    if dimension == 0 && hdr.dimension > 0 {
+                        dimension = hdr.dimension as usize;
+                    }
+                    if let Ok(m) = Metric::from_str(&hdr.metric) {
+                        metric = m;
+                    }
+                    if doc_count_hint == 0 {
+                        doc_count_hint = hdr.doc_count as u64;
+                    }
+                }
+            }
+        }
+    } else if meta_opt.is_none() && !wal_path_for(dir, name).is_file() {
+        return None;
+    }
+
+    let disk_bytes_hint = compute_collection_disk_bytes(dir, name);
+    Some(CatalogEntry {
+        name: name.to_string(),
+        dimension,
+        metric,
+        enable_wal,
+        storage_dir: Some(dir.to_path_buf()),
+        owner_tenant,
+        owner_key_id,
+        doc_count_hint,
+        disk_bytes_hint,
+        namespace_doc_counts,
+    })
+}
+
+pub(crate) fn recover_collection_from_dir(
+    dir: &Path,
+    name: &str,
+) -> Result<Option<NativeCollection>, SutraError> {
+    let sutra_path = sutra_path_for(dir, name);
+    let wal_path = wal_path_for(dir, name);
+    let meta_path = meta_manifest_path_for(dir, name);
+
+    let manifest: Option<CollectionManifest> = if meta_path.is_file() {
+        match std::fs::read(&meta_path) {
+            Ok(bytes) => serde_json::from_slice::<CollectionManifest>(&bytes).ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let lsm_dir = lsm_dir_for_storage(&sutra_path);
+    let lsm_manifest_path = lsm_manifest_path_for(&lsm_dir);
+    if lsm_manifest_path.is_file() {
+        if let Some(lsm_m) = crate::storage::CollectionManifest::load(&lsm_manifest_path)? {
+            let dim = if lsm_m.dimension > 0 {
+                lsm_m.dimension
+            } else if let Some(ref m) = manifest {
+                m.dimension
+            } else {
+                0
+            };
+            if dim == 0 {
+                return Err(SutraError::InvalidHeader(format!(
+                    "LSM manifest for '{}' has dimension 0",
+                    name
+                )));
+            }
+            let metric_str = if !lsm_m.metric.is_empty() {
+                lsm_m.metric.as_str()
+            } else {
+                manifest
+                    .as_ref()
+                    .map(|m| m.metric.as_str())
+                    .unwrap_or("cosine")
+            };
+            let metric = Metric::from_str(metric_str).unwrap_or(Metric::Cosine);
+            let enable_wal = manifest.as_ref().map(|m| m.enable_wal).unwrap_or(true);
+            let mut col = NativeCollection::new_without_replay(
+                name.to_string(),
+                dim,
+                metric,
+                Some(sutra_path.clone()),
+                enable_wal,
+                crate::bm25::Analyzer::default(),
+            )?;
+            col.set_managed_async_compaction(true);
+            col.load(Some(&sutra_path))?;
+            return Ok(Some(col));
+        }
+    }
+
+    if sutra_path.is_file() {
+        let header = {
+            let mut f = File::open(&sutra_path)?;
+            let mut buf = [0u8; HEADER_SIZE];
+            f.read_exact(&mut buf)?;
+            SutraHeader::from_bytes(&buf)?
+        };
+        let dim = header.dimension as usize;
+        if dim == 0 {
+            return Err(SutraError::InvalidHeader(format!(
+                "Snapshot '{}' has dimension 0",
+                sutra_path.display()
+            )));
+        }
+        let metric = Metric::from_str(&header.metric).unwrap_or(Metric::Cosine);
+        let enable_wal = manifest.as_ref().map(|m| m.enable_wal).unwrap_or(true);
+        let mut col = NativeCollection::new_without_replay(
+            name.to_string(),
+            dim,
+            metric,
+            Some(sutra_path.clone()),
+            enable_wal,
+            crate::bm25::Analyzer::default(),
+        )?;
+        col.set_managed_async_compaction(true);
+        col.load(Some(&sutra_path))?;
+        return Ok(Some(col));
+    }
+
+    if let Some(m) = manifest {
+        if m.dimension == 0 {
+            return Err(SutraError::InvalidHeader(format!(
+                "Manifest '{}' has dimension 0",
+                meta_path.display()
+            )));
+        }
+        let metric = Metric::from_str(&m.metric).unwrap_or(Metric::Cosine);
+        let mut col = NativeCollection::new(
+            name.to_string(),
+            m.dimension,
+            metric,
+            Some(sutra_path),
+            m.enable_wal,
+        )?;
+        col.set_managed_async_compaction(true);
+        return Ok(Some(col));
+    }
+
+    if wal_path.is_file() {
+        if let Some(dim) = WriteAheadLog::first_vector_dimension(&wal_path)? {
+            let mut col = NativeCollection::new(
+                name.to_string(),
+                dim,
+                Metric::Cosine,
+                Some(sutra_path),
+                true,
+            )?;
+            col.set_managed_async_compaction(true);
+            return Ok(Some(col));
+        }
+    }
+
+    Ok(None)
+}
+
+struct ResidentEntry {
+    handle: Arc<RwLock<NativeCollection>>,
+    active_pins: Arc<AtomicUsize>,
+    compaction_in_flight: Arc<AtomicBool>,
+    last_accessed: Instant,
+    access_seq: u64,
+    pinned_in_memory: bool,
+}
+
+struct ResidentState {
+    entries: HashMap<String, ResidentEntry>,
+    seq_counter: u64,
+}
+
+impl ResidentState {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq_counter: 0,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq_counter = self.seq_counter.saturating_add(1);
+        self.seq_counter
+    }
+}
+
+/// RAII lease keeping a resident collection pinned until the caller finishes using it.
+pub struct CollectionLease {
+    name: String,
+    handle: Arc<RwLock<NativeCollection>>,
+    pins: Arc<AtomicUsize>,
+}
+
+impl CollectionLease {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn handle(&self) -> &Arc<RwLock<NativeCollection>> {
+        &self.handle
+    }
+}
+
+impl Drop for CollectionLease {
+    fn drop(&mut self) {
+        self.pins.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Pin-counted LRU pool bridging a cold on-disk catalog with bounded resident collection handles.
+pub struct CollectionPool {
+    catalog: RwLock<HashMap<String, CatalogEntry>>,
+    resident: StdMutex<ResidentState>,
+    load_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    max_resident_collections: usize,
+    idle_ttl: Option<Duration>,
+    default_data_dir: Option<PathBuf>,
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl CollectionPool {
+    pub fn from_env(
+        default_data_dir: Option<PathBuf>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Arc<Self> {
+        let max_resident = std::env::var("SUTRA_MAX_RESIDENT_COLLECTIONS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_RESIDENT_COLLECTIONS);
+        let idle_secs = std::env::var("SUTRA_IDLE_TTL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_TTL_SECS);
+        Self::with_limits(default_data_dir, metrics, max_resident, idle_secs)
+    }
+
+    pub fn with_limits(
+        default_data_dir: Option<PathBuf>,
+        metrics: Arc<MetricsRegistry>,
+        max_resident_collections: usize,
+        idle_ttl_secs: u64,
+    ) -> Arc<Self> {
+        let mut catalog = HashMap::new();
+        if let Some(ref dir) = default_data_dir {
+            if dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    let mut candidates = BTreeSet::new();
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let candidate = if path.is_dir() {
+                            fname.strip_suffix(".lsm")
+                        } else if path.is_file() {
+                            if let Some(stem) = fname.strip_suffix(".meta.json") {
+                                Some(stem)
+                            } else if let Some(stem) = fname.strip_suffix(".sutra") {
+                                Some(stem)
+                            } else {
+                                fname.strip_suffix(".wal")
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(name) = candidate {
+                            if validate_collection_name(name).is_ok() {
+                                candidates.insert(name.to_string());
+                            }
+                        }
+                    }
+                    for name in candidates {
+                        if let Some(ce) = scan_cold_entry(dir, &name) {
+                            catalog.insert(name, ce);
+                        }
+                    }
+                }
+            }
+        }
+
+        Arc::new(Self {
+            catalog: RwLock::new(catalog),
+            resident: StdMutex::new(ResidentState::new()),
+            load_locks: AsyncMutex::new(HashMap::new()),
+            max_resident_collections: max_resident_collections.max(1),
+            idle_ttl: if idle_ttl_secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(idle_ttl_secs))
+            },
+            default_data_dir,
+            metrics,
+        })
+    }
+
+    pub fn max_resident_collections(&self) -> usize {
+        self.max_resident_collections
+    }
+
+    pub fn default_data_dir(&self) -> Option<&PathBuf> {
+        self.default_data_dir.as_ref()
+    }
+
+    async fn per_collection_lock(&self, name: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.load_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn try_pin_resident(&self, name: &str) -> Option<CollectionLease> {
+        let mut state = self.resident.lock().ok()?;
+        let seq = state.next_seq();
+        let entry = state.entries.get_mut(name)?;
+        entry.active_pins.fetch_add(1, Ordering::AcqRel);
+        entry.last_accessed = Instant::now();
+        entry.access_seq = seq;
+        Some(CollectionLease {
+            name: name.to_string(),
+            handle: Arc::clone(&entry.handle),
+            pins: Arc::clone(&entry.active_pins),
+        })
+    }
+
+    pub fn resident_names(&self) -> Vec<String> {
+        let Ok(state) = self.resident.lock() else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = state.entries.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn resident_count(&self) -> usize {
+        self.resident
+            .lock()
+            .map(|s| s.entries.len())
+            .unwrap_or(0)
+    }
+
+    pub async fn catalog_snapshot(&self) -> Vec<CatalogEntry> {
+        let map = self.catalog.read().await;
+        let mut entries: Vec<CatalogEntry> = map.values().cloned().collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries
+    }
+
+    pub async fn get_catalog_entry(&self, name: &str) -> Option<CatalogEntry> {
+        self.catalog.read().await.get(name).cloned()
+    }
+
+    pub async fn contains_collection(&self, name: &str) -> bool {
+        self.catalog.read().await.contains_key(name)
+    }
+
+    pub fn register_in_memory_sync(&self, name: String, col: NativeCollection) {
+        let comp_flag = Arc::clone(&col.compaction_in_flight);
+        let dim = col.dimension;
+        let metric = col.metric;
+        let enable_wal = col.wal.is_some();
+        let dir = col
+            .storage_path
+            .as_ref()
+            .and_then(|sp| sp.parent())
+            .map(|p| p.to_path_buf());
+        let doc_count_hint = col.count() as u64;
+        let ns_counts = col.namespace_doc_counts();
+        let pinned_in_memory = dir.is_none();
+
+        let handle = Arc::new(RwLock::new(col));
+
+        let entry_meta = CatalogEntry {
+            name: name.clone(),
+            dimension: dim,
+            metric,
+            enable_wal,
+            storage_dir: dir,
+            owner_tenant: None,
+            owner_key_id: None,
+            doc_count_hint,
+            disk_bytes_hint: 0,
+            namespace_doc_counts: ns_counts,
+        };
+        if let Ok(mut cat) = self.catalog.try_write() {
+            cat.insert(name.clone(), entry_meta);
+        }
+        if let Ok(mut state) = self.resident.lock() {
+            let seq = state.next_seq();
+            state.entries.insert(
+                name,
+                ResidentEntry {
+                    handle,
+                    active_pins: Arc::new(AtomicUsize::new(0)),
+                    compaction_in_flight: comp_flag,
+                    last_accessed: Instant::now(),
+                    access_seq: seq,
+                    pinned_in_memory,
+                },
+            );
+        }
+    }
+
+    pub async fn register_in_memory(&self, name: String, col: NativeCollection) {
+        let handle = Arc::new(RwLock::new(col));
+        let entry_meta = {
+            let g = handle.read().await;
+            let dir = g
+                .storage_path
+                .as_ref()
+                .and_then(|sp| sp.parent())
+                .map(|p| p.to_path_buf());
+            CatalogEntry {
+                name: name.clone(),
+                dimension: g.dimension,
+                metric: g.metric,
+                enable_wal: g.wal.is_some(),
+                storage_dir: dir,
+                owner_tenant: None,
+                owner_key_id: None,
+                doc_count_hint: g.count() as u64,
+                disk_bytes_hint: 0,
+                namespace_doc_counts: g.namespace_doc_counts(),
+            }
+        };
+        let comp_flag = {
+            let g = handle.read().await;
+            Arc::clone(&g.compaction_in_flight)
+        };
+        let pinned_in_memory = entry_meta.storage_dir.is_none();
+        self.catalog.write().await.insert(name.clone(), entry_meta);
+        if let Ok(mut state) = self.resident.lock() {
+            let seq = state.next_seq();
+            state.entries.insert(
+                name,
+                ResidentEntry {
+                    handle,
+                    active_pins: Arc::new(AtomicUsize::new(0)),
+                    compaction_in_flight: comp_flag,
+                    last_accessed: Instant::now(),
+                    access_seq: seq,
+                    pinned_in_memory,
+                },
+            );
+        }
+    }
+
+    pub async fn insert_new_collection(
+        &self,
+        meta: CatalogEntry,
+        col: NativeCollection,
+    ) -> CollectionLease {
+        let name = meta.name.clone();
+        let pinned_in_memory = col.storage_path.is_none();
+        let comp_flag = Arc::clone(&col.compaction_in_flight);
+        let handle = Arc::new(RwLock::new(col));
+
+        // First evict idle collections if at or over resident cap
+        let _ = self.evict_excess_or_idle(true).await;
+
+        self.catalog.write().await.insert(name.clone(), meta);
+        let pins = Arc::new(AtomicUsize::new(1));
+        if let Ok(mut state) = self.resident.lock() {
+            let seq = state.next_seq();
+            state.entries.insert(
+                name.clone(),
+                ResidentEntry {
+                    handle: Arc::clone(&handle),
+                    active_pins: Arc::clone(&pins),
+                    compaction_in_flight: comp_flag,
+                    last_accessed: Instant::now(),
+                    access_seq: seq,
+                    pinned_in_memory,
+                },
+            );
+        }
+        CollectionLease { name, handle, pins }
+    }
+
+    pub async fn acquire_lease(&self, name: &str) -> Result<CollectionLease, Box<Status>> {
+        validate_collection_name(name).map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?;
+        if let Some(lease) = self.try_pin_resident(name) {
+            return Ok(lease);
+        }
+
+        let load_lock = self.per_collection_lock(name).await;
+        let _guard = load_lock.lock().await;
+
+        if let Some(lease) = self.try_pin_resident(name) {
+            return Ok(lease);
+        }
+
+        let catalog_entry = self
+            .catalog
+            .read()
+            .await
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Box::new(Status::not_found(format!("Collection '{}' not found", name))))?;
+
+        let Some(ref storage_dir) = catalog_entry.storage_dir else {
+            return Err(Box::new(Status::not_found(format!(
+                "In-memory collection '{}' is no longer loaded",
+                name
+            ))));
+        };
+
+        let _ = self.evict_excess_or_idle(true).await;
+
+        let dir_owned = storage_dir.clone();
+        let name_owned = name.to_string();
+        let loaded_opt = tokio::task::spawn_blocking(move || recover_collection_from_dir(&dir_owned, &name_owned))
+            .await
+            .map_err(|e| Box::new(Status::internal(format!("Collection load task panicked: {}", e))))?
+            .map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?;
+
+        let col = loaded_opt.ok_or_else(|| {
+            Box::new(Status::not_found(format!(
+                "Collection '{}' files could not be recovered from disk",
+                name
+            )))
+        })?;
+
+        let doc_count_now = col.count() as u64;
+        let ns_counts_now = col.namespace_doc_counts();
+        let disk_now = compute_collection_disk_bytes(storage_dir, name);
+        let dim_now = col.dimension;
+        let metric_now = col.metric;
+        let enable_wal_now = col.wal.is_some();
+
+        let comp_flag = Arc::clone(&col.compaction_in_flight);
+        let handle = Arc::new(RwLock::new(col));
+
+        {
+            let mut cat = self.catalog.write().await;
+            if let Some(ce) = cat.get_mut(name) {
+                ce.dimension = dim_now;
+                ce.metric = metric_now;
+                ce.enable_wal = enable_wal_now;
+                ce.doc_count_hint = doc_count_now;
+                ce.disk_bytes_hint = disk_now;
+                ce.namespace_doc_counts = ns_counts_now;
+            }
+        }
+
+        let pins = Arc::new(AtomicUsize::new(1));
+        if let Ok(mut state) = self.resident.lock() {
+            let seq = state.next_seq();
+            state.entries.insert(
+                name.to_string(),
+                ResidentEntry {
+                    handle: Arc::clone(&handle),
+                    active_pins: Arc::clone(&pins),
+                    compaction_in_flight: comp_flag,
+                    last_accessed: Instant::now(),
+                    access_seq: seq,
+                    pinned_in_memory: false,
+                },
+            );
+        }
+
+        Ok(CollectionLease {
+            name: name.to_string(),
+            handle,
+            pins,
+        })
+    }
+
+    pub async fn update_catalog_after_write(&self, name: &str, col: &NativeCollection) {
+        let count_now = col.count() as u64;
+        let ns_counts = col.namespace_doc_counts();
+        let disk_bytes = col
+            .storage_path
+            .as_ref()
+            .and_then(|sp| sp.parent())
+            .map(|dir| compute_collection_disk_bytes(dir, name))
+            .unwrap_or(0);
+        let mut cat = self.catalog.write().await;
+        if let Some(ce) = cat.get_mut(name) {
+            ce.doc_count_hint = count_now;
+            ce.disk_bytes_hint = disk_bytes;
+            ce.namespace_doc_counts = ns_counts;
+        }
+    }
+
+    /// Evicts any idle collections past `idle_ttl` and optionally trims down below `max_resident_collections`.
+    pub async fn evict_excess_or_idle(&self, make_room_for_new: bool) -> usize {
+        let mut evicted = 0usize;
+        let now = Instant::now();
+
+        loop {
+            let victim: Option<(String, Arc<RwLock<NativeCollection>>)> = {
+                let Ok(mut state) = self.resident.lock() else {
+                    break;
+                };
+
+                let expired_name = if let Some(ttl) = self.idle_ttl {
+                    state
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| {
+                            !e.pinned_in_memory
+                                && e.active_pins.load(Ordering::Acquire) == 0
+                                && !e.compaction_in_flight.load(Ordering::Acquire)
+                                && now.duration_since(e.last_accessed) >= ttl
+                        })
+                        .min_by_key(|(_, e)| e.access_seq)
+                        .map(|(n, _)| n.clone())
+                } else {
+                    None
+                };
+
+                let target_cap = if make_room_for_new {
+                    self.max_resident_collections.saturating_sub(1)
+                } else {
+                    self.max_resident_collections
+                };
+
+                let victim_name = expired_name.or_else(|| {
+                    let disk_resident = state
+                        .entries
+                        .values()
+                        .filter(|e| !e.pinned_in_memory)
+                        .count();
+                    if disk_resident > target_cap || (make_room_for_new && state.entries.len() >= self.max_resident_collections) {
+                        state
+                            .entries
+                            .iter()
+                            .filter(|(_, e)| {
+                                !e.pinned_in_memory
+                                    && e.active_pins.load(Ordering::Acquire) == 0
+                                    && !e.compaction_in_flight.load(Ordering::Acquire)
+                            })
+                            .min_by_key(|(_, e)| e.access_seq)
+                            .map(|(n, _)| n.clone())
+                    } else {
+                        None
+                    }
+                });
+
+                victim_name.and_then(|n| state.entries.remove(&n).map(|e| (n, e.handle)))
+            };
+
+            let Some((vname, vhandle)) = victim else {
+                break;
+            };
+
+            let cat_meta = self.catalog.read().await.get(&vname).cloned();
+            let owner_tenant = cat_meta.as_ref().and_then(|c| c.owner_tenant.clone());
+            let owner_key_id = cat_meta.as_ref().and_then(|c| c.owner_key_id.clone());
+
+            let mut col = vhandle.write_owned().await;
+            let update_res = tokio::task::spawn_blocking(move || {
+                if col.storage_path.is_some() {
+                    if col.lsm_manifest.is_none()
+                        && col.storage_path.as_ref().is_some_and(|p| p.is_file())
+                    {
+                        let _ = col.migrate_legacy_snapshot_to_segment();
+                    }
+                    if !col.documents.is_empty() || col.wal.is_some() || col.lsm_manifest.is_some()
+                    {
+                        let _ = col.flush_memtable_for_shutdown();
+                    }
+                    let _ = col.flush_wal();
+                }
+                let doc_cnt = col.count() as u64;
+                let ns_cnts = col.namespace_doc_counts();
+                let _ = write_manifest_for_collection_with_meta(
+                    &col,
+                    owner_tenant.as_deref(),
+                    owner_key_id.as_deref(),
+                    true,
+                );
+                let disk_bytes = col
+                    .storage_path
+                    .as_ref()
+                    .and_then(|sp| sp.parent())
+                    .map(|dir| compute_collection_disk_bytes(dir, &vname))
+                    .unwrap_or(0);
+                let _ = col.close();
+                (vname, doc_cnt, disk_bytes, ns_cnts)
+            })
+            .await;
+
+            if let Ok((vname, doc_cnt, disk_bytes, ns_cnts)) = update_res {
+                let mut cat = self.catalog.write().await;
+                if let Some(ce) = cat.get_mut(&vname) {
+                    ce.doc_count_hint = doc_cnt;
+                    ce.disk_bytes_hint = disk_bytes;
+                    ce.namespace_doc_counts = ns_cnts;
+                }
+                self.metrics.prune_collection(&vname);
+                evicted += 1;
+            }
+        }
+
+        evicted
+    }
+
+    pub async fn remove_collection(&self, name: &str) -> (Option<PathBuf>, bool) {
+        let mut removed_from_catalog = false;
+        let mut storage_dir = None;
+        if let Some(ce) = self.catalog.write().await.remove(name) {
+            removed_from_catalog = true;
+            storage_dir = ce.storage_dir;
+        }
+        let resident_arc = self
+            .resident
+            .lock()
+            .ok()
+            .and_then(|mut s| s.entries.remove(name).map(|e| e.handle));
+
+        let mut storage_path = None;
+        if let Some(col_arc) = resident_arc {
+            let mut guard = col_arc.write_owned().await;
+            storage_path = guard.storage_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = guard.close();
+            })
+            .await;
+        }
+        if storage_path.is_none() {
+            if let Some(ref d) = storage_dir {
+                storage_path = Some(sutra_path_for(d, name));
+            }
+        }
+        self.metrics.prune_collection(name);
+        (storage_path, removed_from_catalog)
+    }
+
+    pub async fn flush_all_persistent(&self) {
+        let entries: Vec<(String, Arc<RwLock<NativeCollection>>)> = {
+            let Ok(state) = self.resident.lock() else {
+                return;
+            };
+            state
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(&v.handle)))
+                .collect()
+        };
+        for (name, col_arc) in entries {
+            let cat_meta = self.catalog.read().await.get(&name).cloned();
+            let owner_tenant = cat_meta.as_ref().and_then(|c| c.owner_tenant.clone());
+            let owner_key_id = cat_meta.as_ref().and_then(|c| c.owner_key_id.clone());
+            let mut col = Arc::clone(&col_arc).write_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                if col.storage_path.is_some() {
+                    if col.lsm_manifest.is_none()
+                        && col.storage_path.as_ref().is_some_and(|p| p.is_file())
+                    {
+                        if let Err(e) = col.migrate_legacy_snapshot_to_segment() {
+                            eprintln!(
+                                "[SutraDB] Warning: legacy migration failed for '{}' on shutdown: {}",
+                                name, e
+                            );
+                        }
+                    }
+                    if !col.documents.is_empty() || col.wal.is_some() || col.lsm_manifest.is_some()
+                    {
+                        if let Err(e) = col.flush_memtable_for_shutdown() {
+                            eprintln!(
+                                "[SutraDB] Warning: flush failed for '{}' on shutdown: {}",
+                                name, e
+                            );
+                        }
+                    }
+                    let _ = write_manifest_for_collection_with_meta(
+                        &col,
+                        owner_tenant.as_deref(),
+                        owner_key_id.as_deref(),
+                        true,
+                    );
+                    let _ = col.flush_wal();
+                    let _ = col.close();
+                }
+            })
+            .await;
+        }
+    }
+
+    pub async fn count_collections_for_policy(&self, policy: &ApiKeyPolicy) -> u64 {
+        let cat = self.catalog.read().await;
+        if let Some(ref ns) = policy.tenant_namespace {
+            cat.values()
+                .filter(|ce| {
+                    ce.owner_tenant.as_deref() == Some(ns.as_str())
+                        || ce.owner_key_id.as_deref() == Some(policy.key_id.as_str())
+                })
+                .count() as u64
+        } else if policy.collections.is_some() || policy.prefixes.is_some() {
+            cat.keys().filter(|name| policy.allows_collection(name)).count() as u64
+        } else {
+            cat.len() as u64
+        }
+    }
+
+    pub async fn total_docs_for_tenant(&self, tenant: &str, col_name: Option<&str>) -> u64 {
+        let cat = self.catalog.read().await;
+        let mut total = 0u64;
+        for (name, ce) in cat.iter() {
+            if let Some(filter_col) = col_name {
+                if name != filter_col {
+                    continue;
+                }
+            }
+            if let Some(&cnt) = ce.namespace_doc_counts.get(tenant) {
+                total = total.saturating_add(cnt);
+            }
+        }
+        total
+    }
+
+    /// Snapshots resident metrics without forcing cold collections to wake up.
+    pub async fn collect_metrics_snapshots<F>(
+        &self,
+        allow_collection: F,
+    ) -> Vec<crate::grpc::metrics::CollectionMetricSnapshot>
+    where
+        F: Fn(&str, &CatalogEntry) -> bool,
+    {
+        let cat = self.catalog.read().await;
+        let mut resident_handles: HashMap<String, Arc<RwLock<NativeCollection>>> = HashMap::new();
+        if let Ok(state) = self.resident.lock() {
+            for (k, e) in &state.entries {
+                resident_handles.insert(k.clone(), Arc::clone(&e.handle));
+            }
+        }
+
+        let mut names: Vec<String> = cat
+            .iter()
+            .filter(|(name, ce)| allow_collection(name, ce))
+            .map(|(n, _)| n.clone())
+            .collect();
+        names.sort();
+
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(col_arc) = resident_handles.get(&name) {
+                let col = col_arc.read().await;
+                let st = col.stats();
+                let docs = st.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let vec_mem = st
+                    .get("vector_memory_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let hnsw_mem = st
+                    .get("hnsw")
+                    .and_then(|h| h.get("memory_bytes"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let wal_pending = col.wal.as_ref().map_or(0, |w| w.pending_records());
+                out.push(crate::grpc::metrics::CollectionMetricSnapshot {
+                    name,
+                    documents: docs,
+                    memory_bytes: vec_mem.saturating_add(hnsw_mem),
+                    vector_memory_bytes: vec_mem,
+                    wal_pending_records: wal_pending,
+                });
+            } else if let Some(ce) = cat.get(&name) {
+                out.push(crate::grpc::metrics::CollectionMetricSnapshot {
+                    name,
+                    documents: ce.doc_count_hint,
+                    memory_bytes: 0,
+                    vector_memory_bytes: 0,
+                    wal_pending_records: 0,
+                });
+            }
+        }
+        out
+    }
+
+    pub async fn usage_summary(
+        &self,
+        known_tenants: &[String],
+        tenant_queries: &HashMap<String, u64>,
+    ) -> UsageSummary {
+        let cat = self.catalog.read().await;
+        let resident_set: BTreeSet<String> = self
+            .resident
+            .lock()
+            .map(|s| s.entries.keys().cloned().collect())
+            .unwrap_or_default();
+
+        #[derive(Default)]
+        struct Acc {
+            collections: BTreeSet<String>,
+            resident_collections: BTreeSet<String>,
+            docs: u64,
+            disk_bytes: u64,
+        }
+
+        let mut by_tenant: BTreeMap<String, Acc> = BTreeMap::new();
+        for t in known_tenants {
+            by_tenant.entry(t.clone()).or_default();
+        }
+        for k in tenant_queries.keys() {
+            by_tenant.entry(k.clone()).or_default();
+        }
+
+        let mut total_docs = 0u64;
+        let mut total_disk = 0u64;
+
+        for (col_name, ce) in cat.iter() {
+            let is_res = resident_set.contains(col_name);
+            total_docs = total_docs.saturating_add(ce.doc_count_hint);
+            total_disk = total_disk.saturating_add(ce.disk_bytes_hint);
+
+            let mut touched_tenants: BTreeSet<String> = BTreeSet::new();
+            if let Some(ref owner) = ce.owner_tenant {
+                touched_tenants.insert(owner.clone());
+            } else if ce.namespace_doc_counts.is_empty() {
+                touched_tenants.insert("_default".to_string());
+            }
+
+            if ce.namespace_doc_counts.is_empty() {
+                for t in &touched_tenants {
+                    let acc = by_tenant.entry(t.clone()).or_default();
+                    acc.collections.insert(col_name.clone());
+                    if is_res {
+                        acc.resident_collections.insert(col_name.clone());
+                    }
+                    acc.docs = acc.docs.saturating_add(ce.doc_count_hint);
+                    acc.disk_bytes = acc.disk_bytes.saturating_add(ce.disk_bytes_hint);
+                }
+            } else {
+                let n_ns = ce.namespace_doc_counts.len().max(1) as u64;
+                for (ns, &cnt) in &ce.namespace_doc_counts {
+                    touched_tenants.insert(ns.clone());
+                    let acc = by_tenant.entry(ns.clone()).or_default();
+                    acc.collections.insert(col_name.clone());
+                    if is_res {
+                        acc.resident_collections.insert(col_name.clone());
+                    }
+                    acc.docs = acc.docs.saturating_add(cnt);
+                    acc.disk_bytes = acc.disk_bytes.saturating_add(ce.disk_bytes_hint / n_ns);
+                }
+                if let Some(ref owner) = ce.owner_tenant {
+                    if !ce.namespace_doc_counts.contains_key(owner) {
+                        let acc = by_tenant.entry(owner.clone()).or_default();
+                        acc.collections.insert(col_name.clone());
+                        if is_res {
+                            acc.resident_collections.insert(col_name.clone());
+                        }
+                        acc.disk_bytes = acc.disk_bytes.saturating_add(ce.disk_bytes_hint);
+                    }
+                }
+            }
+        }
+
+        let mut total_queries = 0u64;
+        let tenants: Vec<TenantUsageEntry> = by_tenant
+            .into_iter()
+            .map(|(tenant_namespace, acc)| {
+                let q = tenant_queries.get(&tenant_namespace).copied().unwrap_or(0);
+                total_queries = total_queries.saturating_add(q);
+                TenantUsageEntry {
+                    tenant_namespace,
+                    collections: acc.collections.len() as u64,
+                    docs: acc.docs,
+                    disk_bytes: acc.disk_bytes,
+                    queries_total: q,
+                    resident_collections: acc.resident_collections.len() as u64,
+                }
+            })
+            .collect();
+
+        UsageSummary {
+            tenants,
+            total_collections: cat.len() as u64,
+            resident_collections: resident_set.len() as u64,
+            total_docs,
+            total_disk_bytes: total_disk,
+            total_queries,
+        }
+    }
+}
+
+/// Computes all artifact paths that should be unlinked when dropping `name` from `dir`.
+pub(crate) fn collection_artifact_files_to_unlink(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let sp = sutra_path_for(dir, name);
+    let idx = index_sidecar_path(&sp);
+    let idx_tmp = crate::storage::temp_path_for(&idx);
+    vec![
+        sp.clone(),
+        idx,
+        idx_tmp,
+        wal_path_for(dir, name),
+        tmp_path_for(dir, name),
+        meta_manifest_path_for(dir, name),
+        meta_manifest_tmp_path_for(dir, name),
+        lock_path_for_storage(&sp),
+    ]
+}

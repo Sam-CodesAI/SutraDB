@@ -1,15 +1,190 @@
 use std::collections::HashMap;
-use serde::Deserialize;
+use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tonic::metadata::MetadataMap;
 use tonic::Status;
-use crate::error::SutraError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+use crate::error::SutraError;
+use crate::storage::atomic_write_with;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Read = 1,
     Write = 2,
     Admin = 3,
+}
+
+impl Role {
+    pub fn from_str_strict(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" => Ok(Role::Read),
+            "write" => Ok(Role::Write),
+            "admin" => Ok(Role::Admin),
+            _ => Err(format!(
+                "Invalid role '{}': expected 'read', 'write', or 'admin'",
+                s
+            )),
+        }
+    }
+}
+
+/// FIPS 180-4 SHA-256 implementation with zero external dependency overhead.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
+    if s.len() != 64 {
+        return Err("SHA-256 hex digest must be 64 characters".to_string());
+    }
+    let bytes = s.as_bytes();
+    let hex_nibble = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err("Invalid hex character in SHA-256 digest".to_string()),
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (hex_nibble(bytes[i * 2])? << 4) | hex_nibble(bytes[i * 2 + 1])?;
+    }
+    Ok(out)
+}
+
+mod hex32_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(val: &[u8; 32], ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(&hex_encode(val))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
+        let s = String::deserialize(de)?;
+        hex_decode_32(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn safe_key_prefix(raw: &str) -> String {
+    if raw.starts_with("sk_sutra_") && raw.len() > 16 {
+        format!("{}...", &raw[..16])
+    } else if raw.len() > 8 {
+        format!("{}...", &raw[..4])
+    } else if raw.is_empty() {
+        String::new()
+    } else {
+        format!("{}***", &raw[..raw.len().min(2)])
+    }
+}
+
+fn env_key_id(hash: &[u8; 32]) -> String {
+    format!("env_{}", hex_encode(&hash[..6]))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -22,6 +197,16 @@ enum RawPolicyInput {
         collections: Option<Vec<String>>,
         #[serde(default)]
         prefixes: Option<Vec<String>>,
+        #[serde(default)]
+        tenant_namespace: Option<String>,
+        #[serde(default)]
+        max_qps: Option<u32>,
+        #[serde(default)]
+        max_docs: Option<u64>,
+        #[serde(default)]
+        max_collections: Option<u32>,
+        #[serde(default)]
+        expires_at: Option<u64>,
     },
 }
 
@@ -34,15 +219,107 @@ enum RawRbacDocument {
     Flat(HashMap<String, RawPolicyInput>),
 }
 
-#[derive(Debug, Clone)]
+/// Hashed RBAC + multi-tenant policy record. Never stores plaintext keys and redacts hashes from `Debug`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ApiKeyPolicy {
-    pub key: String,
+    pub key_id: String,
+    pub key_prefix: String,
+    #[serde(with = "hex32_serde")]
+    key_hash: [u8; 32],
+    pub role: Role,
+    #[serde(default)]
+    pub collections: Option<Vec<String>>,
+    #[serde(default)]
+    pub prefixes: Option<Vec<String>>,
+    #[serde(default)]
+    pub tenant_namespace: Option<String>,
+    #[serde(default)]
+    pub max_qps: Option<u32>,
+    #[serde(default)]
+    pub max_docs: Option<u64>,
+    #[serde(default)]
+    pub max_collections: Option<u32>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(skip)]
+    from_env_source: bool,
+}
+
+impl fmt::Debug for ApiKeyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKeyPolicy")
+            .field("key_id", &self.key_id)
+            .field("key_prefix", &self.key_prefix)
+            .field("key_hash", &"[REDACTED]")
+            .field("role", &self.role)
+            .field("collections", &self.collections)
+            .field("prefixes", &self.prefixes)
+            .field("tenant_namespace", &self.tenant_namespace)
+            .field("max_qps", &self.max_qps)
+            .field("max_docs", &self.max_docs)
+            .field("max_collections", &self.max_collections)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Public, secret-free key descriptor returned by `GET /admin/keys`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicKeyView {
+    pub key_id: String,
+    pub key_prefix: String,
     pub role: Role,
     pub collections: Option<Vec<String>>,
     pub prefixes: Option<Vec<String>>,
+    pub tenant_namespace: Option<String>,
+    pub max_qps: Option<u32>,
+    pub max_docs: Option<u64>,
+    pub max_collections: Option<u32>,
+    pub expires_at: Option<u64>,
 }
 
 impl ApiKeyPolicy {
+    pub fn from_secret(raw_secret: &str, spec: CreateKeySpec, from_env_source: bool) -> Self {
+        let key_hash = sha256(raw_secret.as_bytes());
+        let key_id = env_key_id(&key_hash);
+        Self {
+            key_id,
+            key_prefix: safe_key_prefix(raw_secret),
+            key_hash,
+            role: spec.role,
+            collections: spec.collections,
+            prefixes: spec.prefixes,
+            tenant_namespace: spec
+                .tenant_namespace
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            max_qps: spec.max_qps,
+            max_docs: spec.max_docs,
+            max_collections: spec.max_collections,
+            expires_at: spec.expires_at,
+            from_env_source,
+        }
+    }
+
+    pub fn to_public_view(&self) -> PublicKeyView {
+        PublicKeyView {
+            key_id: self.key_id.clone(),
+            key_prefix: self.key_prefix.clone(),
+            role: self.role,
+            collections: self.collections.clone(),
+            prefixes: self.prefixes.clone(),
+            tenant_namespace: self.tenant_namespace.clone(),
+            max_qps: self.max_qps,
+            max_docs: self.max_docs,
+            max_collections: self.max_collections,
+            expires_at: self.expires_at,
+        }
+    }
+
+    pub fn is_cluster_admin(&self) -> bool {
+        self.role == Role::Admin && self.tenant_namespace.is_none()
+    }
+
     pub fn allows_collection(&self, collection_name: &str) -> bool {
         if self.collections.is_none() && self.prefixes.is_none() {
             return true;
@@ -68,13 +345,59 @@ impl ApiKeyPolicy {
         }
         false
     }
+
+    /// Returns `false` if explicit collection/prefix ACLs restrict this key to zero collections.
+    pub fn allows_any_collection(&self) -> bool {
+        if self.collections.is_none() && self.prefixes.is_none() {
+            return true;
+        }
+        let col_ok = self
+            .collections
+            .as_ref()
+            .is_some_and(|c| !c.is_empty());
+        let pref_ok = self
+            .prefixes
+            .as_ref()
+            .is_some_and(|p| p.iter().any(|s| !s.is_empty()));
+        col_ok || pref_ok
+    }
+
+    /// Forces `tenant_namespace` when scoped, rejecting mismatched caller namespaces with HTTP 403.
+    pub fn enforce_namespace_http(&self, requested: Option<&str>) -> Result<Option<String>, HttpAuthError> {
+        let req_norm = requested.filter(|s| !s.is_empty());
+        if let Some(ref tenant_ns) = self.tenant_namespace {
+            if let Some(req_ns) = req_norm {
+                if req_ns != tenant_ns {
+                    return Err(HttpAuthError {
+                        status: 403,
+                        message: format!(
+                            "Forbidden: API key is isolated to tenant_namespace '{}', cannot access '{}'",
+                            tenant_ns, req_ns
+                        ),
+                        retry_after_secs: None,
+                    });
+                }
+            }
+            Ok(Some(tenant_ns.clone()))
+        } else {
+            Ok(req_norm.map(|s| s.to_string()))
+        }
+    }
+
+    /// Forces `tenant_namespace` when scoped on gRPC, rejecting mismatches with `PermissionDenied`.
+    #[allow(clippy::result_large_err)]
+    pub fn enforce_namespace_grpc(&self, requested: Option<&str>) -> Result<Option<String>, Status> {
+        self.enforce_namespace_http(requested)
+            .map_err(|e| Status::permission_denied(e.message))
+    }
 }
 
-/// HTTP-oriented auth failure mapped to 401/403 status codes.
+/// HTTP-oriented auth/rate-limit failure mapped to 401/403/429 status codes.
 #[derive(Debug, Clone)]
 pub struct HttpAuthError {
     pub status: u16,
     pub message: String,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl HttpAuthError {
@@ -82,11 +405,13 @@ impl HttpAuthError {
         let code = match status.code() {
             tonic::Code::Unauthenticated => 401,
             tonic::Code::PermissionDenied => 403,
+            tonic::Code::ResourceExhausted => 429,
             _ => 500,
         };
         Self {
             status: code,
             message: status.message().to_string(),
+            retry_after_secs: if code == 429 { Some(1) } else { None },
         }
     }
 }
@@ -123,20 +448,26 @@ impl AuthConfig {
         admin_key: Option<&str>,
         rbac_json: Option<&str>,
     ) -> Result<Self, SutraError> {
-        let mut policies_map: HashMap<String, ApiKeyPolicy> = HashMap::new();
+        let mut policies_map: HashMap<[u8; 32], ApiKeyPolicy> = HashMap::new();
 
         if let Some(raw_admin) = admin_key {
             let trimmed = raw_admin.trim();
             if !trimmed.is_empty() {
-                policies_map.insert(
-                    trimmed.to_string(),
-                    ApiKeyPolicy {
-                        key: trimmed.to_string(),
+                let p = ApiKeyPolicy::from_secret(
+                    trimmed,
+                    CreateKeySpec {
                         role: Role::Admin,
                         collections: None,
                         prefixes: None,
+                        tenant_namespace: None,
+                        max_qps: None,
+                        max_docs: None,
+                        max_collections: None,
+                        expires_at: None,
                     },
+                    true,
                 );
+                policies_map.insert(p.key_hash, p);
             }
         }
 
@@ -157,37 +488,55 @@ impl AuthConfig {
                             "SUTRA_RBAC_CONFIG contains an empty API key".into(),
                         ));
                     }
-                    let policy = match raw_policy {
-                        RawPolicyInput::RoleOnly(role) => ApiKeyPolicy {
-                            key: key_trimmed.to_string(),
+                    let spec = match raw_policy {
+                        RawPolicyInput::RoleOnly(role) => CreateKeySpec {
                             role,
                             collections: None,
                             prefixes: None,
+                            tenant_namespace: None,
+                            max_qps: None,
+                            max_docs: None,
+                            max_collections: None,
+                            expires_at: None,
                         },
                         RawPolicyInput::Detailed {
                             role,
                             collections,
                             prefixes,
-                        } => ApiKeyPolicy {
-                            key: key_trimmed.to_string(),
+                            tenant_namespace,
+                            max_qps,
+                            max_docs,
+                            max_collections,
+                            expires_at,
+                        } => CreateKeySpec {
                             role,
                             collections,
                             prefixes,
+                            tenant_namespace,
+                            max_qps,
+                            max_docs,
+                            max_collections,
+                            expires_at,
                         },
                     };
-                    policies_map.insert(key_trimmed.to_string(), policy);
+                    let policy = ApiKeyPolicy::from_secret(key_trimmed, spec, true);
+                    policies_map.insert(policy.key_hash, policy);
                 }
             }
         }
 
         let mut policies: Vec<ApiKeyPolicy> = policies_map.into_values().collect();
-        policies.sort_by(|a, b| a.key.cmp(&b.key));
+        policies.sort_by(|a, b| a.key_id.cmp(&b.key_id));
         Ok(Self { policies })
     }
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
         !self.policies.is_empty()
+    }
+
+    pub fn policies(&self) -> &[ApiKeyPolicy] {
+        &self.policies
     }
 
     #[allow(clippy::result_large_err)]
@@ -200,16 +549,25 @@ impl AuthConfig {
             _ => return Err(Status::unauthenticated("Missing API key")),
         };
 
-        // Always evaluate all configured keys in constant time to avoid timing side channels.
+        let provided_hash = sha256(provided.as_bytes());
+        // Always evaluate all configured hashes in constant time to avoid timing side channels.
         let mut matched: Option<usize> = None;
         for (idx, policy) in self.policies.iter().enumerate() {
-            if constant_time_eq(policy.key.as_bytes(), provided.as_bytes()) {
+            if constant_time_eq(&policy.key_hash, &provided_hash) {
                 matched = Some(idx);
             }
         }
 
         match matched {
-            Some(idx) => Ok(Some(self.policies[idx].clone())),
+            Some(idx) => {
+                let policy = &self.policies[idx];
+                if let Some(exp) = policy.expires_at {
+                    if now_epoch_secs() >= exp {
+                        return Err(Status::unauthenticated("API key has expired"));
+                    }
+                }
+                Ok(Some(policy.clone()))
+            }
             None => Err(Status::unauthenticated("Invalid API key")),
         }
     }
@@ -314,6 +672,7 @@ impl AuthConfig {
                     "Insufficient role: requires {:?}, got {:?}",
                     required_role, policy.role
                 ),
+                retry_after_secs: None,
             });
         }
         if let Some(col_name) = collection {
@@ -321,9 +680,374 @@ impl AuthConfig {
                 return Err(HttpAuthError {
                     status: 403,
                     message: format!("API key is not authorized for collection '{}'", col_name),
+                    retry_after_secs: None,
                 });
             }
         }
         Ok(Some(policy))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedKeysFile {
+    version: u32,
+    keys: Vec<ApiKeyPolicy>,
+}
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    max_qps: u32,
+}
+
+impl TokenBucket {
+    fn new(max_qps: u32) -> Self {
+        let cap = max_qps.max(1) as f64;
+        Self {
+            tokens: cap,
+            last_refill: Instant::now(),
+            max_qps: max_qps.max(1),
+        }
+    }
+
+    fn try_consume(&mut self, configured_qps: u32) -> Result<(), u64> {
+        let rate = configured_qps.max(1) as f64;
+        if self.max_qps != configured_qps.max(1) {
+            self.max_qps = configured_qps.max(1);
+            self.tokens = self.tokens.min(rate);
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * rate).min(rate);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            let deficit = 1.0 - self.tokens;
+            let wait_secs = (deficit / rate).ceil().max(1.0) as u64;
+            Err(wait_secs)
+        }
+    }
+}
+
+/// Request parameters to mint a new dynamic API key via `POST /admin/keys`.
+#[derive(Debug, Clone)]
+pub struct CreateKeySpec {
+    pub role: Role,
+    pub collections: Option<Vec<String>>,
+    pub prefixes: Option<Vec<String>>,
+    pub tenant_namespace: Option<String>,
+    pub max_qps: Option<u32>,
+    pub max_docs: Option<u64>,
+    pub max_collections: Option<u32>,
+    pub expires_at: Option<u64>,
+}
+
+/// Thread-safe, disk-persisted key registry with token-bucket rate limiting and fail-closed support.
+pub struct AuthRegistry {
+    config: RwLock<AuthConfig>,
+    rate_limiters: Mutex<HashMap<String, TokenBucket>>,
+    fail_closed: AtomicBool,
+    keys_file: Option<PathBuf>,
+}
+
+impl AuthRegistry {
+    pub fn new(mut initial: AuthConfig, data_dir: Option<&Path>) -> Self {
+        let keys_file = data_dir.map(|d| d.join("keys.json"));
+        if let Some(ref kf) = keys_file {
+            if kf.is_file() {
+                match std::fs::read(kf) {
+                    Ok(bytes) => match serde_json::from_slice::<PersistedKeysFile>(&bytes) {
+                        Ok(parsed) => {
+                            let mut seen: HashMap<String, ApiKeyPolicy> = initial
+                                .policies
+                                .into_iter()
+                                .map(|p| (p.key_id.clone(), p))
+                                .collect();
+                            for p in parsed.keys {
+                                seen.entry(p.key_id.clone()).or_insert(p);
+                            }
+                            let mut merged: Vec<ApiKeyPolicy> = seen.into_values().collect();
+                            merged.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+                            initial.policies = merged;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[SutraDB] Warning: failed to parse '{}': {}",
+                                kf.display(),
+                                e
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!(
+                            "[SutraDB] Warning: failed to read '{}': {}",
+                            kf.display(),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        Self {
+            config: RwLock::new(initial),
+            rate_limiters: Mutex::new(HashMap::new()),
+            fail_closed: AtomicBool::new(false),
+            keys_file,
+        }
+    }
+
+    pub fn set_fail_closed(&self, enabled: bool) {
+        self.fail_closed.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_fail_closed(&self) -> bool {
+        self.fail_closed.load(Ordering::Acquire)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.is_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn requires_auth(&self) -> bool {
+        self.is_enabled() || self.is_fail_closed()
+    }
+
+    pub fn check_rate_limit(&self, policy: &ApiKeyPolicy) -> Result<(), HttpAuthError> {
+        let Some(max_qps) = policy.max_qps else {
+            return Ok(());
+        };
+        let mut guard = self.rate_limiters.lock().map_err(|_| HttpAuthError {
+            status: 500,
+            message: "Rate limiter lock poisoned".to_string(),
+            retry_after_secs: None,
+        })?;
+        let bucket = guard
+            .entry(policy.key_id.clone())
+            .or_insert_with(|| TokenBucket::new(max_qps));
+        bucket.try_consume(max_qps).map_err(|retry| HttpAuthError {
+            status: 429,
+            message: format!(
+                "Rate limit exceeded for key '{}' (max_qps={})",
+                policy.key_id, max_qps
+            ),
+            retry_after_secs: Some(retry),
+        })
+    }
+
+    pub fn authorize_http(
+        &self,
+        headers: &HashMap<String, String>,
+        required_role: Role,
+        collection: Option<&str>,
+    ) -> Result<Option<ApiKeyPolicy>, HttpAuthError> {
+        let cfg = self.config.read().map_err(|_| HttpAuthError {
+            status: 500,
+            message: "Auth registry lock poisoned".to_string(),
+            retry_after_secs: None,
+        })?;
+        if !cfg.is_enabled() {
+            if self.is_fail_closed() {
+                return Err(HttpAuthError {
+                    status: 401,
+                    message: "Authentication required: server bound without API keys; configure SUTRA_API_KEY/keys.json or pass --allow-insecure-no-auth".to_string(),
+                    retry_after_secs: None,
+                });
+            }
+            return Ok(None);
+        }
+        let policy_opt = cfg.authorize_http(headers, required_role, collection)?;
+        drop(cfg);
+        if let Some(ref policy) = policy_opt {
+            self.check_rate_limit(policy)?;
+        }
+        Ok(policy_opt)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn authorize_grpc_metadata(
+        &self,
+        metadata: &MetadataMap,
+        required_role: Role,
+        collection: Option<&str>,
+    ) -> Result<Option<ApiKeyPolicy>, Status> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| Status::internal("Auth registry lock poisoned"))?;
+        if !cfg.is_enabled() {
+            if self.is_fail_closed() {
+                return Err(Status::unauthenticated(
+                    "Authentication required: server bound without API keys; configure SUTRA_API_KEY/keys.json or pass --allow-insecure-no-auth",
+                ));
+            }
+            return Ok(None);
+        }
+        let policy_opt = cfg.authorize_grpc_metadata(metadata, required_role, collection)?;
+        drop(cfg);
+        if let Some(ref policy) = policy_opt {
+            self.check_rate_limit(policy)
+                .map_err(|e| Status::resource_exhausted(e.message))?;
+        }
+        Ok(policy_opt)
+    }
+
+    fn persist_dynamic_keys(&self, policies: &[ApiKeyPolicy]) -> Result<(), SutraError> {
+        let Some(ref kf) = self.keys_file else {
+            return Ok(());
+        };
+        let persisted = PersistedKeysFile {
+            version: 1,
+            keys: policies
+                .iter()
+                .filter(|p| !p.from_env_source)
+                .cloned()
+                .collect(),
+        };
+        let payload = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| SutraError::Serialization(e.to_string()))?;
+        atomic_write_with(kf, 4096, |writer| {
+            writer.write_all(&payload)?;
+            Ok(())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(kf, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn create_key(&self, spec: CreateKeySpec) -> Result<(String, PublicKeyView), SutraError> {
+        let rand_a = uuid::Uuid::new_v4();
+        let rand_b = uuid::Uuid::new_v4();
+        let mut combined = [0u8; 32];
+        combined[0..16].copy_from_slice(rand_a.as_bytes());
+        combined[16..32].copy_from_slice(rand_b.as_bytes());
+        let hex_secret = hex_encode(&combined);
+        let raw_secret = format!("sk_sutra_{}", &hex_secret[..48]);
+        let key_id = format!("key_{}", hex_encode(&uuid::Uuid::new_v4().as_bytes()[..8]));
+        let key_hash = sha256(raw_secret.as_bytes());
+        let key_prefix = safe_key_prefix(&raw_secret);
+
+        let policy = ApiKeyPolicy {
+            key_id,
+            key_prefix,
+            key_hash,
+            role: spec.role,
+            collections: spec.collections,
+            prefixes: spec.prefixes,
+            tenant_namespace: spec
+                .tenant_namespace
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            max_qps: spec.max_qps.map(|q| q.max(1)),
+            max_docs: spec.max_docs,
+            max_collections: spec.max_collections,
+            expires_at: spec.expires_at,
+            from_env_source: false,
+        };
+        let view = policy.to_public_view();
+
+        let mut cfg = self
+            .config
+            .write()
+            .map_err(|_| SutraError::Lock("Auth registry write lock poisoned".into()))?;
+        cfg.policies.push(policy);
+        cfg.policies.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        if let Err(e) = self.persist_dynamic_keys(&cfg.policies) {
+            cfg.policies.retain(|p| p.key_id != view.key_id);
+            return Err(e);
+        }
+        Ok((raw_secret, view))
+    }
+
+    pub fn list_keys(&self) -> Vec<PublicKeyView> {
+        self.config
+            .read()
+            .map(|c| c.policies.iter().map(ApiKeyPolicy::to_public_view).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn known_tenants(&self) -> Vec<String> {
+        let Ok(cfg) = self.config.read() else {
+            return Vec::new();
+        };
+        let mut tenants: Vec<String> = cfg
+            .policies
+            .iter()
+            .filter_map(|p| p.tenant_namespace.clone())
+            .collect();
+        tenants.sort();
+        tenants.dedup();
+        tenants
+    }
+
+    pub fn revoke_key(&self, key_id: &str) -> Result<bool, SutraError> {
+        let mut cfg = self
+            .config
+            .write()
+            .map_err(|_| SutraError::Lock("Auth registry write lock poisoned".into()))?;
+        let before = cfg.policies.len();
+        cfg.policies.retain(|p| p.key_id != key_id);
+        let removed = cfg.policies.len() < before;
+        if removed {
+            self.persist_dynamic_keys(&cfg.policies)?;
+            if let Ok(mut buckets) = self.rate_limiters.lock() {
+                buckets.remove(key_id);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn snapshot_config(&self) -> AuthConfig {
+        self.config
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_nist_vectors_and_debug_redaction() {
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let secret = "sk_sutra_super_secret_token_value_12345";
+        let pol = ApiKeyPolicy::from_secret(
+            secret,
+            CreateKeySpec {
+                role: Role::Write,
+                collections: None,
+                prefixes: None,
+                tenant_namespace: Some("ns_a".into()),
+                max_qps: Some(10),
+                max_docs: Some(100),
+                max_collections: Some(5),
+                expires_at: None,
+            },
+            false,
+        );
+        let dbg = format!("{:?}", pol);
+        assert!(!dbg.contains(secret));
+        assert!(!dbg.contains(&hex_encode(&pol.key_hash)));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

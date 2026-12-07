@@ -361,11 +361,37 @@ class Collection:
             else None
         )
 
+        self._closed = False
         self._wal_proxy: Optional[_NativeWalProxy] = (
             _NativeWalProxy(self._wal_file, self._native, self._wal_finalizer)
             if (self._enable_wal and self._wal_file is not None)
             else None
         )
+
+    def close(self) -> None:
+        """Deterministically flushes WAL buffers and releases underlying file/mmap handles (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._wal_finalizer is not None:
+            self._wal_finalizer.detach()
+            self._wal_finalizer = None
+        if self._wal_proxy is not None:
+            if self._wal_proxy._handle is not None and not self._wal_proxy._handle.closed:
+                self._wal_proxy._handle.close()
+            self._wal_proxy._handle = None
+            self._wal_proxy._finalizer = None
+            self._wal_proxy = None
+        if self._custom_wal is not None and hasattr(self._custom_wal, "close"):
+            self._custom_wal.close()
+        self._native.close()
+
+    def __enter__(self) -> Collection:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.close()
+        return False
 
     @property
     def vectors(self) -> np.ndarray:
@@ -937,6 +963,7 @@ class Collection:
         alpha: Optional[float] = None,
         use_ann: Optional[bool] = None,
         rerank_k: Optional[int] = None,
+        time_decay: Optional[Dict[str, Any]] = None,
     ) -> List[SearchResult]:
         """Executes vector, lexical, sparse, ColBERT, or hybrid search via Rust NativeCollection."""
         if top_k <= 0:
@@ -979,6 +1006,7 @@ class Collection:
             alpha=alpha,
             use_ann=use_ann,
             rerank_k=rerank_k,
+            time_decay=time_decay,
         )
 
         return [
@@ -1241,11 +1269,7 @@ class SutraDB:
         dropped = col is not None
 
         if col is not None:
-            if col._wal_finalizer is not None:
-                col._wal_finalizer.detach()
-                col._wal_finalizer = None
-            if col.wal is not None:
-                col.wal.close()
+            col.close()
 
         if self.persist_dir:
             sutra_file, wal_file = self._collection_paths(name)
@@ -1260,3 +1284,24 @@ class SutraDB:
                 dropped = True
 
         return dropped
+
+    def close(self) -> None:
+        """Deterministically flushes WALs and closes all loaded collection handles (idempotent)."""
+        cols = list(self.collections.values())
+        self.collections.clear()
+        first_err: Optional[Exception] = None
+        for col in cols:
+            try:
+                col.close()
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    def __enter__(self) -> SutraDB:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.close()
+        return False

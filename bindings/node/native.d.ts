@@ -26,6 +26,13 @@ export interface DocumentInput {
   sparseVector?: Record<string, number>
   colbertTokens?: Array<Array<number>>
 }
+export interface TimeDecayOptions {
+  field: string
+  scaleSeconds: number
+  originEpochS?: number
+  curve?: string
+  weight?: number
+}
 export interface QueryOptions {
   vector?: Float32Array | Array<number>
   text?: string
@@ -43,6 +50,7 @@ export interface QueryOptions {
   alpha?: number
   useAnn?: boolean
   rerankK?: number
+  timeDecay?: TimeDecayOptions
 }
 export interface SearchResult {
   id: string
@@ -110,6 +118,8 @@ export declare class Collection {
   verifyChecksum(path?: string | undefined | null): void
   stats(): any
   count(): number
+  flushWal(): void
+  close(): void
 }
 /** Top-level embedded database manager for disk-backed or in-memory collections. */
 export declare class SutraDB {
@@ -119,4 +129,6 @@ export declare class SutraDB {
   getOrCreateCollection(name: string, dimension?: number | undefined | null, options?: CreateCollectionOptions | undefined | null): Collection
   listCollections(): Array<string>
   dropCollection(name: string): boolean
+  flushWal(): void
+  close(): void
 }

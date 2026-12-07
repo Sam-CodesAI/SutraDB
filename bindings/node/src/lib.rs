@@ -14,6 +14,7 @@ use _sutradb::collection::{NativeCollection, NativeDocument, NativeSearchResult}
 use _sutradb::distance::simd::detect_simd_capabilities;
 use _sutradb::distance::Metric;
 use _sutradb::error::SutraError;
+use _sutradb::fusion::{TimeDecayConfig, TimeDecayCurve};
 use _sutradb::index::hnsw::{HNSWConfig, HnswQuantization};
 use _sutradb::index::ivf::IVFConfig;
 use _sutradb::sparse::SparseVector;
@@ -348,6 +349,16 @@ pub struct DocumentInput {
 }
 
 #[napi(object)]
+#[derive(Debug, Clone)]
+pub struct TimeDecayOptions {
+    pub field: String,
+    pub scale_seconds: f64,
+    pub origin_epoch_s: Option<f64>,
+    pub curve: Option<String>,
+    pub weight: Option<f64>,
+}
+
+#[napi(object)]
 pub struct QueryOptions {
     pub vector: Option<Either<Float32Array, Vec<f64>>>,
     pub text: Option<String>,
@@ -365,6 +376,7 @@ pub struct QueryOptions {
     pub alpha: Option<f64>,
     pub use_ann: Option<bool>,
     pub rerank_k: Option<u32>,
+    pub time_decay: Option<TimeDecayOptions>,
 }
 
 #[napi(object)]
@@ -464,9 +476,11 @@ impl Collection {
         )
         .map_err(sutra_err_to_napi)?;
 
-        Ok(Self {
-            inner: Arc::new(RwLock::new(col)),
-        })
+        let arc = Arc::new(RwLock::new(col));
+        if let Ok(mut guard) = arc.write() {
+            guard.attach_weak_handle(Arc::downgrade(&arc));
+        }
+        Ok(Self { inner: arc })
     }
 
     /// Zero-copy batch ingest from a flat row-major `Float32Array` (`ids.length * dimension`).
@@ -870,13 +884,31 @@ impl Collection {
         let colbert_weight = options.colbert_weight.unwrap_or(1.0) as f32;
         let alpha = options.alpha.map(|a| a as f32);
         let rerank_k = options.rerank_k.map(|k| k.max(1) as usize);
+        let time_decay: Option<TimeDecayConfig> = match options.time_decay {
+            Some(td) => {
+                let curve = match td.curve.as_deref() {
+                    Some(c) => TimeDecayCurve::from_str_opt(c).map_err(sutra_err_to_napi)?,
+                    None => TimeDecayCurve::Exponential,
+                };
+                let cfg = TimeDecayConfig {
+                    field: td.field,
+                    scale_seconds: td.scale_seconds,
+                    origin_epoch_s: td.origin_epoch_s,
+                    curve,
+                    weight: td.weight.unwrap_or(1.0),
+                };
+                cfg.validate().map_err(sutra_err_to_napi)?;
+                Some(cfg)
+            }
+            None => None,
+        };
 
         let guard = self
             .inner
             .read()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
         let results = guard
-            .query_with_options(
+            .query_with_options_and_decay(
                 q_vec_slice,
                 options.text.as_deref(),
                 sparse_vec.as_ref(),
@@ -893,6 +925,7 @@ impl Collection {
                 colbert_weight,
                 options.use_ann,
                 rerank_k,
+                time_decay.as_ref(),
             )
             .map_err(sutra_err_to_napi)?;
         Ok(search_results_to_js(results))
@@ -1071,6 +1104,24 @@ impl Collection {
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
         Ok(guard.count() as u32)
     }
+
+    #[napi]
+    pub fn flush_wal(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+        guard.flush_wal().map_err(sutra_err_to_napi)
+    }
+
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+        guard.close().map_err(sutra_err_to_napi)
+    }
 }
 
 /// Top-level embedded database manager for disk-backed or in-memory collections.
@@ -1158,6 +1209,9 @@ impl SutraDB {
             write_manifest(&meta_path, &name, dim as usize, metric.as_str(), enable_wal)?;
         }
         let arc = Arc::new(RwLock::new(col));
+        if let Ok(mut guard) = arc.write() {
+            guard.attach_weak_handle(Arc::downgrade(&arc));
+        }
         map.insert(name, Arc::clone(&arc));
         Ok(Collection { inner: arc })
     }
@@ -1258,6 +1312,42 @@ impl SutraDB {
 
         Ok(dropped)
     }
+
+    #[napi]
+    pub fn flush_wal(&self) -> Result<()> {
+        let handles: Vec<Arc<RwLock<NativeCollection>>> = {
+            let map = self
+                .collections
+                .read()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            map.values().cloned().collect()
+        };
+        for handle in handles {
+            let mut guard = handle
+                .write()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            guard.flush_wal().map_err(sutra_err_to_napi)?;
+        }
+        Ok(())
+    }
+
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        let handles: Vec<Arc<RwLock<NativeCollection>>> = {
+            let mut map = self
+                .collections
+                .write()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for handle in handles {
+            let mut guard = handle
+                .write()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            guard.close().map_err(sutra_err_to_napi)?;
+        }
+        Ok(())
+    }
 }
 
 impl SutraDB {
@@ -1312,18 +1402,15 @@ impl SutraDB {
                 .as_ref()
                 .map(|m| m.enable_wal)
                 .unwrap_or_else(|| wal_path.is_file());
-            // Create with enable_wal=false so WAL is replayed ONCE inside col.load() after flushed_lsn loads.
-            let mut col = NativeCollection::new(
+            let mut col = NativeCollection::new_without_replay(
                 name.to_string(),
                 dim,
                 metric,
                 Some(sutra_path.clone()),
-                false,
+                enable_wal,
+                _sutradb::bm25::Analyzer::default(),
             )
             .map_err(sutra_err_to_napi)?;
-            if enable_wal {
-                col.wal = Some(WriteAheadLog::open(&wal_path).map_err(sutra_err_to_napi)?);
-            }
             col.load(Some(&sutra_path)).map_err(sutra_err_to_napi)?;
             col
         } else if sutra_path.is_file() {
@@ -1337,17 +1424,15 @@ impl SutraDB {
                 .as_ref()
                 .map(|m| m.enable_wal)
                 .unwrap_or_else(|| wal_path.is_file());
-            let mut col = NativeCollection::new(
+            let mut col = NativeCollection::new_without_replay(
                 name.to_string(),
                 dim,
                 metric,
                 Some(sutra_path.clone()),
-                false,
+                enable_wal,
+                _sutradb::bm25::Analyzer::default(),
             )
             .map_err(sutra_err_to_napi)?;
-            if enable_wal {
-                col.wal = Some(WriteAheadLog::open(&wal_path).map_err(sutra_err_to_napi)?);
-            }
             col.load(Some(&sutra_path)).map_err(sutra_err_to_napi)?;
             col
         } else if let Some(ref m) = manifest {
@@ -1397,6 +1482,9 @@ impl SutraDB {
             });
         }
         let arc = Arc::new(RwLock::new(loaded_col));
+        if let Ok(mut guard) = arc.write() {
+            guard.attach_weak_handle(Arc::downgrade(&arc));
+        }
         map.insert(name.to_string(), Arc::clone(&arc));
         Ok(Collection { inner: arc })
     }

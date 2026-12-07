@@ -299,12 +299,12 @@ async fn test_grpc_server_full_lifecycle() {
             filter_json: None,
             top_k: 2,
             hybrid: false,
-            dense_weight: 1.0,
-            bm25_weight: 0.0,
-            sparse_weight: 0.0,
+            dense_weight: Some(1.0),
+            bm25_weight: Some(0.0),
+            sparse_weight: Some(0.0),
             use_ann: false,
             colbert_tokens: None,
-            colbert_weight: 1.0,
+            colbert_weight: Some(1.0),
             ..Default::default()
         })
         .await
@@ -325,12 +325,12 @@ async fn test_grpc_server_full_lifecycle() {
             filter_json: Some(r#"{"category": {"$eq": "db"}}"#.to_string()),
             top_k: 10,
             hybrid: false,
-            dense_weight: 1.0,
-            bm25_weight: 0.0,
-            sparse_weight: 0.0,
+            dense_weight: Some(1.0),
+            bm25_weight: Some(0.0),
+            sparse_weight: Some(0.0),
             use_ann: false,
             colbert_tokens: None,
-            colbert_weight: 1.0,
+            colbert_weight: Some(1.0),
             ..Default::default()
         })
         .await
@@ -356,12 +356,12 @@ async fn test_grpc_server_full_lifecycle() {
             filter_json: None,
             top_k: 3,
             hybrid: true,
-            dense_weight: 1.0,
-            bm25_weight: 1.0,
-            sparse_weight: 1.0,
+            dense_weight: Some(1.0),
+            bm25_weight: Some(1.0),
+            sparse_weight: Some(1.0),
             use_ann: false,
             colbert_tokens: None,
-            colbert_weight: 1.0,
+            colbert_weight: Some(1.0),
             ..Default::default()
         })
         .await
@@ -1000,12 +1000,12 @@ async fn test_grpc_malformed_inputs_and_concurrent_batch_query() {
             filter_json: None,
             top_k: 5,
             hybrid: false,
-            dense_weight: 1.0,
-            bm25_weight: 0.0,
-            sparse_weight: 0.0,
+            dense_weight: Some(1.0),
+            bm25_weight: Some(0.0),
+            sparse_weight: Some(0.0),
             use_ann: false,
             colbert_tokens: None,
-            colbert_weight: 1.0,
+            colbert_weight: Some(1.0),
             ..Default::default()
         })
         .await
@@ -1058,12 +1058,12 @@ async fn test_grpc_malformed_inputs_and_concurrent_batch_query() {
         filter_json: None,
         top_k: 1,
         hybrid: false,
-        dense_weight: 1.0,
-        bm25_weight: 0.0,
-        sparse_weight: 0.0,
+        dense_weight: Some(1.0),
+        bm25_weight: Some(0.0),
+        sparse_weight: Some(0.0),
         use_ann: false,
         colbert_tokens: None,
-        colbert_weight: 1.0,
+        colbert_weight: Some(1.0),
         ..Default::default()
     };
 
@@ -1099,20 +1099,20 @@ async fn test_http_bridge_endpoints_keepalive_chunked_and_grpc_parity() {
         .await
         .unwrap();
 
-    // 1. Keep-alive reuse across GET /health and GET /
+    // 1. Keep-alive reuse across GET /health and GET / (minimal {"status":"ok"} only)
     {
         let mut ka_stream = TcpStream::connect(bridge_addr).await.unwrap();
         let (code1, _h1, b1) = raw_http_request(&mut ka_stream, "GET", "/health", None, &[]).await;
         assert_eq!(code1, 200);
         let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
-        assert_eq!(j1["status"], "healthy");
-        assert_eq!(j1["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(j1["status"], "ok");
+        assert!(j1.get("collections").is_none());
 
         let (code2, _h2, b2) =
             raw_http_request(&mut ka_stream, "GET", "/", None, &[("Connection", "close")]).await;
         assert_eq!(code2, 200);
         let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
-        assert_eq!(j2["status"], "healthy");
+        assert_eq!(j2["status"], "ok");
     }
 
     // 2. Create via gRPC -> visible via HTTP /collections and /stats
@@ -1318,12 +1318,12 @@ async fn test_http_bridge_endpoints_keepalive_chunked_and_grpc_parity() {
             filter_json: Some(r#"{"origin":{"$eq":"http_patched"}}"#.into()),
             top_k: 5,
             hybrid: false,
-            dense_weight: 1.0,
-            bm25_weight: 0.0,
-            sparse_weight: 0.0,
+            dense_weight: Some(1.0),
+            bm25_weight: Some(0.0),
+            sparse_weight: Some(0.0),
             use_ann: false,
             colbert_tokens: None,
-            colbert_weight: 1.0,
+            colbert_weight: Some(1.0),
             ..Default::default()
         })
         .await
@@ -1779,12 +1779,12 @@ async fn test_auth_disabled_allows_open_access_and_rbac_enforces_roles_and_metri
                 filter_json: None,
                 top_k: 2,
                 hybrid: false,
-                dense_weight: 1.0,
-                bm25_weight: 0.0,
-                sparse_weight: 0.0,
+                dense_weight: Some(1.0),
+                bm25_weight: Some(0.0),
+                sparse_weight: Some(0.0),
                 use_ann: true,
                 colbert_tokens: None,
-                colbert_weight: 1.0,
+                colbert_weight: Some(1.0),
                 ..Default::default()
             },
             Some("reader-key"),
@@ -2101,7 +2101,9 @@ async fn test_security_hardening_http_headers_rbac_dos_and_grpc_bounds() {
     let (h_code, _, h_body) = http_json_with_headers(bridge_addr, "GET", "/health", None, &[]).await;
     assert_eq!(h_code, 200);
     let h_json: serde_json::Value = serde_json::from_slice(&h_body).unwrap();
-    assert_eq!(h_json["collections"].as_array().unwrap().len(), 0);
+    assert_eq!(h_json["status"], "ok");
+    assert!(h_json.get("collections").is_none());
+    assert!(h_json.get("collection_count").is_none());
 
     // 2. Reader-scoped /metrics must not leak secret_col
     let (m_code, _, m_body) = http_json_with_headers(
@@ -2203,12 +2205,12 @@ async fn test_security_hardening_http_headers_rbac_dos_and_grpc_bounds() {
                 filter_json: None,
                 top_k: 50_000,
                 hybrid: false,
-                dense_weight: 1.0,
-                bm25_weight: 0.0,
-                sparse_weight: 0.0,
+                dense_weight: Some(1.0),
+                bm25_weight: Some(0.0),
+                sparse_weight: Some(0.0),
                 use_ann: false,
                 colbert_tokens: None,
-                colbert_weight: 1.0,
+                colbert_weight: Some(1.0),
                 ..Default::default()
             },
             Some("reader-key"),
@@ -2413,7 +2415,7 @@ async fn test_audit_auth_utf8_empty_prefix_and_grpc_validation_hardening() {
             QueryRequest {
                 collection_name: "secret_col".into(),
                 vector: vec![1.0, 0.0, 0.0],
-                dense_weight: -1.0,
+                dense_weight: Some(-1.0),
                 top_k: 2,
                 ..Default::default()
             },
@@ -2509,4 +2511,83 @@ async fn test_audit_http_bridge_smuggling_bounds_and_shutdown() {
         .expect("bridge did not exit when shutdown sender dropped")
         .unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), gh).await;
+}
+
+#[tokio::test]
+async fn test_v603_grpc_explicit_zero_weight_vs_omitted() {
+    let (addr, _handle, _tmp) = spawn_test_server().await;
+    let mut client = SutraServiceClient::connect(format!("http://{}", addr))
+        .await
+        .expect("connect failed");
+
+    client
+        .create_collection(CreateCollectionRequest {
+            collection_name: "weights_col".into(),
+            dimension: 4,
+            metric: "cosine".into(),
+            data_dir: None,
+        })
+        .await
+        .unwrap();
+
+    client
+        .insert(InsertRequest {
+            collection_name: "weights_col".into(),
+            documents: vec![
+                Document {
+                    id: "dense_only".into(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    text: Some("unrelated archive note".into()),
+                    sparse_vector: None,
+                    metadata_json: None,
+                    namespace: None,
+                    colbert_tokens: None,
+                },
+                Document {
+                    id: "bm25_only".into(),
+                    vector: vec![0.0, 1.0, 0.0, 0.0],
+                    text: Some("uniquequantumkey phrase match".into()),
+                    sparse_vector: None,
+                    metadata_json: None,
+                    namespace: None,
+                    colbert_tokens: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    // Case A: explicit Some(0.0) disables dense channel while BM25=1.0 ranks bm25_only first
+    let res_zero_dense = client
+        .query(QueryRequest {
+            collection_name: "weights_col".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            text: Some("uniquequantumkey".into()),
+            top_k: 2,
+            hybrid: true,
+            dense_weight: Some(0.0),
+            bm25_weight: Some(1.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(res_zero_dense.results[0].id, "bm25_only");
+
+    // Case B: omitted dense_weight (None -> defaults to 1.0) with explicit bm25_weight=Some(0.0) ranks dense_only first
+    let res_zero_bm25 = client
+        .query(QueryRequest {
+            collection_name: "weights_col".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            text: Some("uniquequantumkey".into()),
+            top_k: 2,
+            hybrid: true,
+            dense_weight: None,
+            bm25_weight: Some(0.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(res_zero_bm25.results[0].id, "dense_only");
 }

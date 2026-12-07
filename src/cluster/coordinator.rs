@@ -753,12 +753,12 @@ impl ClusterCoordinator {
                 filter_json: filter_json.clone(),
                 top_k: proto_top_k,
                 hybrid,
-                dense_weight: 1.0,
-                bm25_weight: 1.0,
-                sparse_weight: 1.0,
+                dense_weight: Some(1.0),
+                bm25_weight: Some(1.0),
+                sparse_weight: Some(1.0),
                 use_ann,
                 colbert_tokens: proto_colbert.clone(),
-                colbert_weight: 1.0,
+                colbert_weight: Some(1.0),
                 idf_overrides: global_stats
                     .as_ref()
                     .map(|(m, _)| m.clone())
