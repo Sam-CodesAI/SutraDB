@@ -4,12 +4,15 @@ import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Blocks,
   Database,
   FlaskConical,
   KeyRound,
+  Layers,
   LayoutDashboard,
   LogOut,
   Menu,
+  Shield,
   X,
   Zap,
 } from "lucide-react";
@@ -20,38 +23,56 @@ import type { Profile } from "@/lib/types";
 
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
-  { href: "/dashboard/keys", label: "API Keys", icon: KeyRound },
+  { href: "/dashboard/collections", label: "Collections", icon: Layers },
   { href: "/dashboard/playground", label: "Query Lab", icon: FlaskConical },
+  { href: "/dashboard/keys", label: "API Keys", icon: KeyRound },
+  { href: "/dashboard/integrations", label: "Integrations", icon: Blocks },
   { href: "/dashboard/upgrade", label: "Upgrade", icon: Zap },
 ] as const;
 
-function EngineStatusIndicator() {
+function EngineStatusCard() {
   const { usageData, usageLoading } = useDashboard();
 
+  const initialLoading = usageLoading && !usageData;
   const isOnline = usageData?.engine_online ?? false;
-  const r2Enabled = usageData?.r2_enabled ?? false;
+  const isR2Synced = Boolean(isOnline && usageData?.r2_enabled);
 
-  let label = "API Online · R2 Synced";
-  let dotClass = "bg-[#22C55E]";
+  const engineLabel = initialLoading
+    ? "Engine: Checking..."
+    : isOnline
+      ? "Engine: Online"
+      : "Engine: Standby";
+  const engineDot = initialLoading
+    ? "bg-[#F59E0B] animate-pulse"
+    : isOnline
+      ? "bg-[#22C55E]"
+      : "bg-[#F59E0B]";
 
-  if (usageLoading && !usageData) {
-    label = "Checking Engine...";
-    dotClass = "bg-[#F59E0B] animate-pulse";
-  } else if (!isOnline) {
-    label = "Engine Offline · R2 Pending";
-    dotClass = "bg-[#EF4444]";
-  } else if (!r2Enabled) {
-    label = "API Online · Local Disk";
-    dotClass = "bg-[#22C55E]";
-  }
+  const r2Label = initialLoading
+    ? "R2: Checking..."
+    : isR2Synced
+      ? "R2: Synced"
+      : "R2: Pending";
+  const r2Dot = initialLoading
+    ? "bg-[#F59E0B] animate-pulse"
+    : isR2Synced
+      ? "bg-[#22C55E]"
+      : "bg-[#F59E0B]";
 
   return (
-    <div className="flex items-center gap-2.5 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#A1A1AA]">
-      <span
-        className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`}
-        aria-hidden="true"
-      />
-      <span className="truncate font-mono text-[11px]">{label}</span>
+    <div className="space-y-1.5 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5 font-mono text-[11px] leading-tight text-[#A1A1AA]">
+      <div className="flex items-center gap-2">
+        <span className={`h-2 w-2 shrink-0 rounded-full ${engineDot}`} aria-hidden="true" />
+        <span className={isOnline ? "text-[#FAFAFA]" : "text-[#FDE68A]"}>
+          {engineLabel}
+        </span>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className={`h-2 w-2 shrink-0 rounded-full ${r2Dot}`} aria-hidden="true" />
+        <span className={isR2Synced ? "text-[#FAFAFA]" : "text-[#A1A1AA]"}>
+          {r2Label}
+        </span>
+      </div>
     </div>
   );
 }
@@ -90,6 +111,11 @@ function ShellInner({ children }: { children: ReactNode }) {
   const displayName = profile.github_username || "developer";
   const initials = displayName.slice(0, 2).toUpperCase();
   const tierLabel = profile.tier.toUpperCase();
+  const isOwnerAdmin = profile.github_username === "Sam-CodesAI";
+
+  const navItems = isOwnerAdmin
+    ? [...NAV_ITEMS, { href: "/admin", label: "Admin", icon: Shield } as const]
+    : [...NAV_ITEMS];
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between p-4">
@@ -120,7 +146,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         </div>
 
         <nav aria-label="Dashboard navigation" className="space-y-1">
-          {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
+          {navItems.map(({ href, label, icon: Icon }) => {
             const active =
               href === "/dashboard"
                 ? pathname === "/dashboard"
@@ -133,7 +159,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 aria-current={active ? "page" : undefined}
                 className={`flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
                   active
-                    ? "border border-[#F59E0B]/30 bg-[#F59E0B]/10 text-[#F59E0B]"
+                    ? "border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
                     : "border border-transparent text-[#A1A1AA] hover:bg-[#18181C] hover:text-[#FAFAFA]"
                 }`}
               >
@@ -146,7 +172,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       </div>
 
       <div className="space-y-2 pt-4 border-t border-[#27272A]">
-        <EngineStatusIndicator />
+        <EngineStatusCard />
         <a
           href="https://sutradb-playground.onrender.com"
           target="_blank"
@@ -210,7 +236,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
             <span
               className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold tracking-wider ${
-                tierLabel === "PRO"
+                tierLabel === "PRO" || tierLabel === "SCALE"
                   ? "border-[#F59E0B]/40 bg-[#F59E0B]/15 text-[#F59E0B]"
                   : "border-[#27272A] bg-[#111114] text-[#FAFAFA]"
               }`}

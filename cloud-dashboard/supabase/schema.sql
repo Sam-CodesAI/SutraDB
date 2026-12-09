@@ -155,3 +155,16 @@ create policy "Users can submit own upgrade requests"
   on public.upgrade_requests
   for insert
   with check (auth.uid() = user_id);
+
+drop policy if exists "Admin owner can view all upgrade requests" on public.upgrade_requests;
+create policy "Admin owner can view all upgrade requests"
+  on public.upgrade_requests
+  for select
+  using (
+    exists (
+      select 1
+      from public.profiles p
+      where p.id = auth.uid()
+        and p.github_username = 'Sam-CodesAI'
+    )
+  );

@@ -1,0 +1,41 @@
+import { Suspense, type ReactNode } from "react";
+import { redirect } from "next/navigation";
+import { DashboardShell } from "@/components/DashboardShell";
+import { isAdminProfile } from "@/lib/admin";
+import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { getSutraPublicUrl } from "@/lib/sutradb";
+
+function AdminShellSkeleton() {
+  return (
+    <div className="min-h-screen bg-[#09090B] p-8 animate-pulse">
+      <div className="max-w-6xl mx-auto space-y-4">
+        <div className="h-8 w-56 rounded bg-[#111114]" />
+        <div className="h-32 rounded-lg border border-[#27272A] bg-[#111114]" />
+      </div>
+    </div>
+  );
+}
+
+async function OwnerAdminGate({ children }: { children: ReactNode }) {
+  const auth = await getAuthenticatedProfile();
+  if (!auth) {
+    redirect("/login");
+  }
+  if (!isAdminProfile(auth.profile)) {
+    redirect("/dashboard");
+  }
+
+  return (
+    <DashboardShell profile={auth.profile} sutraPublicUrl={getSutraPublicUrl()}>
+      {children}
+    </DashboardShell>
+  );
+}
+
+export default function AdminLayout({ children }: { children: ReactNode }) {
+  return (
+    <Suspense fallback={<AdminShellSkeleton />}>
+      <OwnerAdminGate>{children}</OwnerAdminGate>
+    </Suspense>
+  );
+}

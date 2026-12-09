@@ -1,49 +1,190 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   Calendar,
+  CheckCircle2,
   Clock,
+  Code2,
   Eye,
   EyeOff,
   FlaskConical,
+  LayoutGrid,
   Loader2,
   Play,
+  Sparkles,
 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
-import type { QueryLabUpstreamBody, TimeDecayCurve } from "@/lib/types";
+import type {
+  QueryLabResultItem,
+  QueryLabUpstreamBody,
+  TimeDecayCurve,
+} from "@/lib/types";
 
 type DateOperator = "$gte" | "$gt" | "$lte" | "$lt";
+type ResponseViewMode = "cards" | "json";
+
+function normalizeModalityPct(val: number | null, maxVal: number): number {
+  if (val === null || !Number.isFinite(val)) return 0;
+  if (maxVal <= 0) return val > 0 ? 100 : 0;
+  return Math.max(0, Math.min(100, (val / maxVal) * 100));
+}
+
+function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
+  if (results.length === 0) {
+    return (
+      <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center text-xs text-[#A1A1AA]">
+        <p className="font-mono text-[#FAFAFA]">0 matching documents</p>
+        <p className="mt-1 max-w-sm">
+          Try relaxing your ISO-8601 date filter, adjusting your text query, or seeding
+          the 5 sample documents first.
+        </p>
+      </div>
+    );
+  }
+
+  const maxDense = results.reduce(
+    (m, r) => (typeof r.dense_score === "number" ? Math.max(m, r.dense_score) : m),
+    0,
+  );
+  const maxBm25 = results.reduce(
+    (m, r) => (typeof r.bm25_score === "number" ? Math.max(m, r.bm25_score) : m),
+    0,
+  );
+
+  return (
+    <div className="space-y-3">
+      {results.map((hit, idx) => {
+        const densePct = normalizeModalityPct(hit.dense_score, maxDense);
+        const bm25Pct = normalizeModalityPct(hit.bm25_score, maxBm25);
+        const metaEntries = Object.entries(hit.metadata ?? {});
+
+        return (
+          <article
+            key={`${hit.id}-${idx}`}
+            className={`rounded-md border bg-[#111114] p-4 space-y-3 ${
+              idx === 0 ? "border-[#F59E0B]/40" : "border-[#27272A]"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="inline-flex h-5 items-center rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 font-mono-tabular text-[11px] font-semibold text-[#F59E0B]">
+                  #{idx + 1}
+                </span>
+                <code className="truncate font-mono text-xs font-semibold text-[#FAFAFA]">
+                  {hit.id}
+                </code>
+              </div>
+
+              <div className="flex items-center gap-1.5 rounded border border-[#27272A] bg-[#09090B] px-2 py-0.5 font-mono-tabular text-xs">
+                <span className="text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                  RRF
+                </span>
+                <span className="font-semibold text-[#F59E0B]">
+                  {Number(hit.score).toFixed(4)}
+                </span>
+              </div>
+            </div>
+
+            {hit.text && (
+              <p className="text-xs leading-relaxed text-[#FAFAFA]">{hit.text}</p>
+            )}
+
+            {/* Dense vs BM25 Visual Score Bars */}
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 rounded border border-[#27272A] bg-[#09090B] p-2.5">
+              <div>
+                <div className="flex items-center justify-between font-mono-tabular text-[11px]">
+                  <span className="text-[#A1A1AA]">Dense Score</span>
+                  <span className="text-[#FAFAFA]">
+                    {typeof hit.dense_score === "number"
+                      ? hit.dense_score.toFixed(4)
+                      : "N/A"}
+                  </span>
+                </div>
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#18181C]">
+                  <div
+                    className="h-full bg-[#F59E0B]"
+                    style={{ width: `${densePct}%` }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between font-mono-tabular text-[11px]">
+                  <span className="text-[#A1A1AA]">BM25 Score</span>
+                  <span className="text-[#FAFAFA]">
+                    {typeof hit.bm25_score === "number"
+                      ? hit.bm25_score.toFixed(4)
+                      : "N/A"}
+                  </span>
+                </div>
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#18181C]">
+                  <div
+                    className="h-full bg-[#22C55E]"
+                    style={{ width: `${bm25Pct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {metaEntries.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {metaEntries.map(([k, v]) => (
+                  <span
+                    key={k}
+                    className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2 py-0.5 font-mono text-[10px] text-[#A1A1AA]"
+                  >
+                    <span className="text-[#F59E0B]">{k}:</span>
+                    <span className="text-[#FAFAFA]">
+                      {typeof v === "string" ? v : JSON.stringify(v)}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </article>
+        );
+      })}
+    </div>
+  );
+}
 
 export function QueryLabClient() {
-  const { profile } = useDashboard();
+  const { profile, refreshUsage } = useDashboard();
+  const searchParams = useSearchParams();
+  const initialSuffix = searchParams.get("collection")?.trim() || "docs";
 
   // Memory-only key state: never persisted to localStorage, cookies, or Supabase
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
 
-  const [collectionSuffix, setCollectionSuffix] = useState("docs");
-  const [queryText, setQueryText] = useState("hybrid vector search crash recovery");
+  const [collectionSuffix, setCollectionSuffix] = useState(initialSuffix);
+  const [queryText, setQueryText] = useState("hybrid time decay rrf quantization");
   const [vectorEnabled, setVectorEnabled] = useState(false);
   const [vectorJson, setVectorJson] = useState("[0.9, 0.1, 0.0, 0.0]");
   const [topK, setTopK] = useState(5);
   const [hybrid, setHybrid] = useState(true);
 
   const [timeDecayEnabled, setTimeDecayEnabled] = useState(true);
-  const [decayField, setDecayField] = useState("published_at");
+  const [decayField, setDecayField] = useState("created_at");
   const [decayScaleSeconds, setDecayScaleSeconds] = useState(86400);
   const [decayCurve, setDecayCurve] = useState<TimeDecayCurve>("exponential");
   const [decayWeight, setDecayWeight] = useState(0.65);
 
   const [dateFilterEnabled, setDateFilterEnabled] = useState(false);
-  const [dateField, setDateField] = useState("published_at");
+  const [dateField, setDateField] = useState("created_at");
   const [dateOp, setDateOp] = useState<DateOperator>("$gte");
   const [dateIso, setDateIso] = useState("2026-01-01T00:00:00Z");
 
+  const [seeding, setSeeding] = useState(false);
+  const [seedMessage, setSeedMessage] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [clientError, setClientError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<ResponseViewMode>("cards");
+
   const [responseState, setResponseState] = useState<{
     status: number;
     collection: string;
@@ -52,6 +193,52 @@ export function QueryLabClient() {
   } | null>(null);
 
   const fullCollectionPreview = `${profile.tenant_namespace}_${collectionSuffix.trim() || "docs"}`;
+
+  const handleSeedSamples = async () => {
+    setClientError(null);
+    setSeedMessage(null);
+    if (!apiKey.trim()) {
+      setClientError("Paste your sk_sutra_... key above first to seed sample docs.");
+      return;
+    }
+
+    setSeeding(true);
+    try {
+      const res = await fetch("/api/query-lab/seed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey: apiKey.trim(),
+          collectionSuffix: collectionSuffix.trim() || "docs",
+        }),
+      });
+      const data = (await res.json()) as {
+        collection?: string;
+        inserted?: number;
+        total_count?: number;
+        query_vector?: number[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setClientError(data.error || `Failed to seed docs (HTTP ${res.status})`);
+        return;
+      }
+      if (Array.isArray(data.query_vector) && data.query_vector.length > 0) {
+        setVectorJson(JSON.stringify(data.query_vector));
+        setVectorEnabled(true);
+      }
+      setSeedMessage(
+        `Seeded ${data.inserted ?? 5} sample docs into ${data.collection ?? fullCollectionPreview} (128d + created_at timestamps).`,
+      );
+      void refreshUsage();
+    } catch (err) {
+      setClientError(
+        err instanceof Error ? err.message : "Failed to seed sample documents.",
+      );
+    } finally {
+      setSeeding(false);
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -135,6 +322,9 @@ export function QueryLabClient() {
         requestId,
         body,
       });
+      if (res.ok) {
+        void refreshUsage();
+      }
     } catch (err) {
       setClientError(
         err instanceof Error ? err.message : "Failed to run Query Lab request.",
@@ -159,8 +349,8 @@ export function QueryLabClient() {
           Query Lab
         </h1>
         <p className="mt-1 text-sm text-[#A1A1AA]">
-          Test Hybrid RRF, Time-Decay ranking, and ISO-8601 date filters live via server
-          proxy. Your pasted secret stays in browser memory only.
+          Seed sample documents in one click and test Hybrid RRF, Time-Decay ranking, and
+          ISO-8601 date filters live. Your pasted secret stays in browser memory only.
         </p>
       </div>
 
@@ -170,8 +360,8 @@ export function QueryLabClient() {
           onSubmit={handleSubmit}
           className="xl:col-span-6 space-y-5 rounded-lg border border-[#27272A] bg-[#111114] p-5"
         >
-          {/* Ephemeral API Key */}
-          <div>
+          {/* Ephemeral API Key + 1-Click Seed */}
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor="query-lab-api-key"
@@ -183,7 +373,7 @@ export function QueryLabClient() {
                 Memory-only · Never saved
               </span>
             </div>
-            <div className="mt-1.5 flex items-center gap-2">
+            <div className="flex items-center gap-2">
               <input
                 id="query-lab-api-key"
                 type={showKey ? "text" : "password"}
@@ -207,6 +397,34 @@ export function QueryLabClient() {
                 )}
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => void handleSeedSamples()}
+              disabled={seeding || running}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs font-semibold text-[#F59E0B] transition-colors hover:bg-[#F59E0B]/20 disabled:opacity-50 cursor-pointer"
+            >
+              {seeding ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {seeding
+                  ? `Creating & Seeding ${fullCollectionPreview}...`
+                  : "Create & Seed 5 Sample Docs"}
+              </span>
+            </button>
+
+            {seedMessage && (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 p-2.5 text-xs text-[#86EFAC]"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22C55E] mt-0.5" aria-hidden="true" />
+                <span>{seedMessage}</span>
+              </div>
+            )}
           </div>
 
           {/* Prefixed Collection Input */}
@@ -487,7 +705,7 @@ export function QueryLabClient() {
 
           <button
             type="submit"
-            disabled={running}
+            disabled={running || seeding}
             className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2.5 text-sm font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
           >
             {running ? (
@@ -516,6 +734,41 @@ export function QueryLabClient() {
 
             {responseState && (
               <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="tablist"
+                  aria-label="Response view mode"
+                  className="inline-flex rounded-md border border-[#27272A] bg-[#09090B] p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "cards"}
+                    onClick={() => setViewMode("cards")}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                      viewMode === "cards"
+                        ? "bg-[#F59E0B] text-[#09090B] font-semibold"
+                        : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                    }`}
+                  >
+                    <LayoutGrid className="h-3 w-3" aria-hidden="true" />
+                    <span>Cards</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "json"}
+                    onClick={() => setViewMode("json")}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                      viewMode === "json"
+                        ? "bg-[#F59E0B] text-[#09090B] font-semibold"
+                        : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                    }`}
+                  >
+                    <Code2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Raw JSON</span>
+                  </button>
+                </div>
+
                 <span
                   className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[11px] font-semibold ${
                     responseState.status >= 200 && responseState.status < 300
@@ -549,27 +802,24 @@ export function QueryLabClient() {
                   </div>
                 )}
 
-                <CopyButton
-                  value={formattedJson}
-                  ariaLabel="Copy JSON response"
-                />
+                <CopyButton value={formattedJson} ariaLabel="Copy JSON response" />
               </div>
             )}
           </div>
 
-          <div className="flex-1 bg-[#09090B] p-5 min-h-[380px] overflow-auto">
+          <div className="flex-1 bg-[#09090B] p-5 min-h-[420px] overflow-auto">
             {!responseState ? (
-              <div className="flex h-full min-h-[340px] flex-col items-center justify-center text-center text-xs text-[#A1A1AA]">
+              <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center text-xs text-[#A1A1AA]">
                 <FlaskConical className="h-7 w-7 text-[#27272A]" aria-hidden="true" />
                 <p className="mt-3 font-mono text-[#FAFAFA]">Ready for live query execution</p>
                 <p className="mt-1 max-w-sm">
-                  Requests forward via <code className="text-[#F59E0B]">/api/query-lab</code> to{" "}
-                  <code className="text-[#F59E0B]">
-                    /collections/{fullCollectionPreview}/query
-                  </code>
-                  .
+                  Paste your <code className="text-[#F59E0B]">sk_sutra_...</code> key,
+                  click <strong>Create & Seed 5 Sample Docs</strong>, and execute hybrid
+                  ranking.
                 </p>
               </div>
+            ) : viewMode === "cards" && Array.isArray(responseState.body.results) ? (
+              <ResultScoreCards results={responseState.body.results} />
             ) : (
               <pre className="font-mono text-xs leading-relaxed text-[#FAFAFA]">
                 <code>{formattedJson}</code>

@@ -5,6 +5,10 @@ import Link from "next/link";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Circle,
+  Clock,
   Database,
   HardDrive,
   RefreshCw,
@@ -31,7 +35,7 @@ function QuotaProgressBar({
   const isDanger = pct >= 90;
 
   return (
-    <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
+    <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5 transition-colors hover:border-[#F59E0B]/30">
       <div className="flex items-center justify-between gap-2">
         <span className="text-sm font-medium text-[#FAFAFA]">{label}</span>
         <span
@@ -84,7 +88,7 @@ function OverviewSkeleton() {
         <div className="h-28 rounded-lg border border-[#27272A] bg-[#111114]" />
         <div className="h-28 rounded-lg border border-[#27272A] bg-[#111114]" />
       </div>
-      <div className="h-60 rounded-lg border border-[#27272A] bg-[#111114]" />
+      <div className="h-64 rounded-lg border border-[#27272A] bg-[#111114]" />
     </div>
   );
 }
@@ -98,21 +102,39 @@ export function OverviewClient() {
 
   const snippets: Record<QuickstartTab, string> = {
     python: `from sutradb import SutraClient
+
 db = SutraClient("${sutraPublicUrl}", api_key="sk_sutra_your_key")
-db.create_collection("${sampleCollection}", dimension=4)
-db.insert("${sampleCollection}", [{"id": "d1", "vector": [0.9, 0.1, 0.0, 0.0], "text": "SutraDB cloud"}])
-hits = db.query("${sampleCollection}", vector=[0.9, 0.1, 0.0, 0.0], text="cloud", top_k=5)`,
+db.create_collection("${sampleCollection}", dimension=4, metric="cosine")
+db.insert("${sampleCollection}", [
+    {"id": "d1", "vector": [0.92, 0.08, 0.0, 0.0], "text": "Rust BQ-HNSW hybrid search"},
+    {"id": "d2", "vector": [0.10, 0.90, 0.0, 0.0], "text": "Cloudflare R2 WAL snapshot sync"},
+])
+hits = db.query("${sampleCollection}", vector=[0.92, 0.08, 0.0, 0.0], text="hybrid search", top_k=5)`,
 
     node: `import { SutraClient } from "sutradb-core";
-const db = new SutraClient({ baseUrl: "${sutraPublicUrl}", apiKey: "sk_sutra_your_key" });
-await db.createCollection("${sampleCollection}", 4);
-await db.insert("${sampleCollection}", [{ id: "d1", vector: [0.9, 0.1, 0.0, 0.0], text: "SutraDB cloud" }]);
-const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0], text: "cloud", topK: 5 });`,
 
-    curl: `curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/query" \\
-  -H "Authorization: Bearer sk_sutra_your_key" \\
-  -H "Content-Type: application/json" \\
-  -d '{"text":"cloud","top_k":5,"hybrid":true,"time_decay":{"field":"published_at","scale_seconds":86400,"curve":"exponential","weight":0.5}}'`,
+const db = new SutraClient({ baseUrl: "${sutraPublicUrl}", apiKey: "sk_sutra_your_key" });
+await db.createCollection("${sampleCollection}", 4, { metric: "cosine" });
+await db.insert("${sampleCollection}", [
+  { id: "d1", vector: [0.92, 0.08, 0.0, 0.0], text: "Rust BQ-HNSW hybrid search" },
+  { id: "d2", vector: [0.10, 0.90, 0.0, 0.0], text: "Cloudflare R2 WAL snapshot sync" },
+]);
+const hits = await db.query("${sampleCollection}", { vector: [0.92, 0.08, 0.0, 0.0], text: "hybrid search", topK: 5 });`,
+
+    curl: `# 1. Create collection
+curl -sS -X POST "${sutraPublicUrl}/collections" \\
+  -H "Authorization: Bearer sk_sutra_your_key" -H "Content-Type: application/json" \\
+  -d '{"name":"${sampleCollection}","dimension":4,"metric":"cosine","enable_wal":true}'
+
+# 2. Insert 2 documents
+curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/insert" \\
+  -H "Authorization: Bearer sk_sutra_your_key" -H "Content-Type: application/json" \\
+  -d '{"documents":[{"id":"d1","vector":[0.92,0.08,0,0],"text":"Rust BQ-HNSW hybrid search"},{"id":"d2","vector":[0.1,0.9,0,0],"text":"Cloudflare R2 WAL snapshot sync"}]}'
+
+# 3. Hybrid query
+curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/query" \\
+  -H "Authorization: Bearer sk_sutra_your_key" -H "Content-Type: application/json" \\
+  -d '{"vector":[0.92,0.08,0,0],"text":"hybrid search","top_k":5,"hybrid":true}'`,
   };
 
   const tabs: Array<{ id: QuickstartTab; label: string }> = [
@@ -142,11 +164,34 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
   const maxQps = usageData?.profile.max_qps ?? profile.max_qps;
   const diskMb = ((usageData?.usage.disk_bytes ?? 0) / (1024 * 1024)).toFixed(2);
   const queriesTotal = usageData?.usage.queries_total ?? 0;
+  const activeKeysCount = usageData?.active_keys_count ?? 0;
   const r2Collections = usageData?.r2_collections ?? [];
   const latestR2Lsn = r2Collections.reduce(
     (max, item) => Math.max(max, item.r2_synced_lsn),
     0,
   );
+
+  const onboardingSteps = [
+    {
+      label: "Mint your first API key",
+      done: activeKeysCount >= 1,
+      href: "/dashboard/keys",
+      cta: "Go to API Keys",
+    },
+    {
+      label: "Create a collection",
+      done: colCount >= 1,
+      href: "/dashboard/collections",
+      cta: "Create Collection",
+    },
+    {
+      label: "Run your first hybrid query",
+      done: queriesTotal >= 1,
+      href: "/dashboard/playground",
+      cta: "Open Query Lab",
+    },
+  ];
+  const completedSteps = onboardingSteps.filter((s) => s.done).length;
 
   return (
     <div className="space-y-6">
@@ -185,24 +230,49 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
 
       {usageError && (
         <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-xs text-[#FCA5A5]"
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 p-4 text-xs text-[#FDE68A]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
-          <span>{usageError}</span>
+          <div className="flex items-start gap-2.5">
+            <Clock className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5" aria-hidden="true" />
+            <span>{usageError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshUsage()}
+            className="shrink-0 rounded border border-[#F59E0B]/50 px-2.5 py-1 font-medium text-[#F59E0B] hover:bg-[#F59E0B]/15 cursor-pointer"
+          >
+            Refresh
+          </button>
         </div>
       )}
 
       {usageData && !usageData.engine_online && (
         <div
           role="status"
-          className="flex items-start gap-2.5 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 p-4 text-xs text-[#FDE68A]"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-3 text-xs text-[#FDE68A]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5" aria-hidden="true" />
-          <span>
-            SutraDB engine telemetry unavailable ({usageData.engine_error || "unreachable"}).
-            Showing zeroed tenant metrics until engine connectivity resumes.
-          </span>
+          <div className="flex items-start gap-2.5">
+            <Clock className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5" aria-hidden="true" />
+            <span>
+              <strong>Engine Standby:</strong>{" "}
+              {usageData.engine_standby && !usageData.engine_error
+                ? "Connect your SutraDB VPS (`SUTRADB_ADMIN_KEY`) in Vercel to unlock live tenant metrics and R2 sync telemetry."
+                : `SutraDB engine is currently unreachable (${usageData.engine_error || "standby"}). Metrics will sync once connected.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshUsage()}
+            disabled={usageLoading}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#09090B]/60 px-2.5 py-1 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/15 cursor-pointer"
+          >
+            <RefreshCw
+              className={`h-3 w-3 ${usageLoading ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
+            <span>Refresh</span>
+          </button>
         </div>
       )}
 
@@ -228,7 +298,7 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
 
           {/* KPI Cards */}
           <section aria-label="Usage KPIs" className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
+            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5 transition-colors hover:border-[#F59E0B]/30">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Queries Executed</span>
                 <Activity className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -241,7 +311,7 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
               </p>
             </div>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
+            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5 transition-colors hover:border-[#F59E0B]/30">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Storage Used</span>
                 <Database className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -254,12 +324,14 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
               </p>
             </div>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
+            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5 transition-colors hover:border-[#F59E0B]/30">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>R2 Sync Status</span>
                 <HardDrive
                   className={`h-4 w-4 ${
-                    usageData?.r2_enabled ? "text-[#22C55E]" : "text-[#A1A1AA]"
+                    usageData?.engine_online && usageData.r2_enabled
+                      ? "text-[#22C55E]"
+                      : "text-[#F59E0B]"
                   }`}
                   aria-hidden="true"
                 />
@@ -267,17 +339,15 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
               <div className="mt-2 flex items-center gap-2 font-mono-tabular text-lg font-semibold text-[#FAFAFA]">
                 <span
                   className={`h-2.5 w-2.5 rounded-full ${
-                    usageData?.engine_online
-                      ? usageData.r2_enabled
-                        ? "bg-[#22C55E]"
-                        : "bg-[#F59E0B]"
-                      : "bg-[#EF4444]"
+                    usageData?.engine_online && usageData.r2_enabled
+                      ? "bg-[#22C55E]"
+                      : "bg-[#F59E0B]"
                   }`}
                   aria-hidden="true"
                 />
                 <span>
                   {!usageData?.engine_online
-                    ? "Offline"
+                    ? "Pending"
                     : usageData.r2_enabled
                       ? "Synced"
                       : "Local Only"}
@@ -291,17 +361,84 @@ const hits = await db.query("${sampleCollection}", { vector: [0.9, 0.1, 0.0, 0.0
             </div>
           </section>
 
-          {/* 5-Line Quickstart */}
+          {/* Compact 3-Step Onboarding Checklist (shown when docs === 0) */}
+          {docsCount === 0 && (
+            <section
+              aria-label="Getting started checklist"
+              className="rounded-lg border border-[#F59E0B]/40 bg-[#111114] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#FAFAFA]">
+                    Launch your namespace in 3 steps
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#A1A1AA]">
+                    Complete setup to verify hybrid vector retrieval and R2 persistence.
+                  </p>
+                </div>
+                <span className="rounded border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-2 py-0.5 font-mono-tabular text-xs font-semibold text-[#F59E0B]">
+                  {completedSteps} / 3 complete
+                </span>
+              </div>
+
+              <ol className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+                {onboardingSteps.map((step, idx) => (
+                  <li
+                    key={step.label}
+                    className={`flex flex-col justify-between rounded-md border p-3.5 ${
+                      step.done
+                        ? "border-[#22C55E]/30 bg-[#22C55E]/5"
+                        : "border-[#27272A] bg-[#09090B]"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {step.done ? (
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-[#22C55E] mt-0.5"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Circle
+                          className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div>
+                        <span className="font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                          Step {idx + 1}
+                        </span>
+                        <div className="text-xs font-medium text-[#FAFAFA]">
+                          {step.label}
+                        </div>
+                      </div>
+                    </div>
+
+                    {!step.done && (
+                      <Link
+                        href={step.href}
+                        className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-[#F59E0B] hover:text-[#D97706]"
+                      >
+                        <span>{step.cta}</span>
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Link>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+
+          {/* Full End-to-End Quickstart */}
           <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#27272A] px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <Terminal className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
                 <h2 className="text-sm font-semibold text-[#FAFAFA]">
-                  5-Line Quickstart
+                  End-to-End Quickstart (Create → Insert 2 Docs → Query)
                 </h2>
                 <span className="hidden sm:inline font-mono text-xs text-[#A1A1AA]">
-                  Prefix:{" "}
-                  <code className="text-[#F59E0B]">{profile.tenant_namespace}_</code>
+                  Collection:{" "}
+                  <code className="text-[#F59E0B]">{sampleCollection}</code>
                 </span>
               </div>
 

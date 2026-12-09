@@ -18,7 +18,7 @@ import type { ApiKeyRow } from "@/lib/types";
 const HOBBY_MAX_ACTIVE = 2;
 
 export function KeysClient() {
-  const { profile } = useDashboard();
+  const { profile, refreshUsage } = useDashboard();
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -111,6 +111,7 @@ export function KeysClient() {
       setKeys((prev) => [data.key!, ...prev]);
       setMintedSecret(data.api_key);
       setSavedChecked(false);
+      void refreshUsage();
     } catch (err) {
       setCreateError(
         err instanceof Error ? err.message : "Failed to mint API key.",
@@ -134,6 +135,7 @@ export function KeysClient() {
       }
       setKeys((prev) => prev.map((row) => (row.id === id ? data.key! : row)));
       setConfirmRevokeId(null);
+      void refreshUsage();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to revoke API key.");
     } finally {

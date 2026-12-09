@@ -32,7 +32,7 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const { profile } = auth;
+  const { supabase, user, profile } = auth;
   const zeroUsage: TenantUsageSnapshot = {
     tenant_namespace: profile.tenant_namespace,
     collections: 0,
@@ -42,12 +42,43 @@ export async function GET() {
     resident_collections: 0,
   };
 
+  const countActiveKeysPromise = supabase
+    .from("api_keys")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", user.id)
+    .is("revoked_at", null);
+
+  let adminKey = "";
   try {
-    const { adminKey } = getSutraServerConfig();
-    const upstream = await fetchSutraJson("/admin/usage", {
-      method: "GET",
-      bearerToken: adminKey,
-    });
+    adminKey = getSutraServerConfig().adminKey;
+  } catch {
+    const { count: keyCount } = await countActiveKeysPromise;
+    const payload: DashboardUsageResponse = {
+      profile: {
+        tenant_namespace: profile.tenant_namespace,
+        tier: profile.tier,
+        max_docs: profile.max_docs,
+        max_collections: profile.max_collections,
+        max_qps: profile.max_qps,
+      },
+      usage: zeroUsage,
+      active_keys_count: keyCount ?? 0,
+      r2_enabled: false,
+      r2_collections: [],
+      engine_online: false,
+      engine_standby: true,
+    };
+    return NextResponse.json(payload, { status: 200 });
+  }
+
+  try {
+    const [{ count: keyCount }, upstream] = await Promise.all([
+      countActiveKeysPromise,
+      fetchSutraJson("/admin/usage", {
+        method: "GET",
+        bearerToken: adminKey,
+      }),
+    ]);
 
     if (upstream.status !== 200 || typeof upstream.data !== "object" || upstream.data === null) {
       const errBody = upstream.data as UpstreamUsageBody | null;
@@ -60,9 +91,11 @@ export async function GET() {
           max_qps: profile.max_qps,
         },
         usage: zeroUsage,
+        active_keys_count: keyCount ?? 0,
         r2_enabled: false,
         r2_collections: [],
         engine_online: false,
+        engine_standby: true,
         engine_error: errBody?.error || `Engine returned HTTP ${upstream.status}`,
       };
       return NextResponse.json(payload, { status: 200 });
@@ -106,13 +139,16 @@ export async function GET() {
         max_qps: profile.max_qps,
       },
       usage,
+      active_keys_count: keyCount ?? 0,
       r2_enabled: Boolean(body.r2_enabled),
       r2_collections: r2Collections,
       engine_online: true,
+      engine_standby: false,
     };
 
     return NextResponse.json(payload, { status: 200 });
   } catch (err) {
+    const { count: keyCount } = await countActiveKeysPromise;
     const message = err instanceof Error ? err.message : "Failed to reach SutraDB engine";
     const payload: DashboardUsageResponse = {
       profile: {
@@ -123,9 +159,11 @@ export async function GET() {
         max_qps: profile.max_qps,
       },
       usage: zeroUsage,
+      active_keys_count: keyCount ?? 0,
       r2_enabled: false,
       r2_collections: [],
       engine_online: false,
+      engine_standby: true,
       engine_error: message,
     };
     return NextResponse.json(payload, { status: 200 });
