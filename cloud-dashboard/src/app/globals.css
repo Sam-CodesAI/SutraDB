@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #09090B;
+  --bg-surface: #111114;
+  --bg-surface-hover: #18181C;
+  --border-hairline: #27272A;
+  --text-primary: #FAFAFA;
+  --text-muted: #A1A1AA;
+  --accent-amber: #F59E0B;
+  --accent-amber-hover: #D97706;
+  --status-healthy: #22C55E;
+  --status-danger: #EF4444;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-border: var(--border-hairline);
+  --color-foreground: var(--text-primary);
+  --color-muted: var(--text-muted);
+  --color-amber-accent: var(--accent-amber);
+  --color-amber-accent-hover: var(--accent-amber-hover);
+  --color-healthy: var(--status-healthy);
+  --color-danger: var(--status-danger);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+html,
+body {
+  background-color: #09090B;
+  color: #FAFAFA;
+  font-family: var(--font-sans);
+}
+
+*:focus-visible {
+  outline: 2px solid #F59E0B;
+  outline-offset: 2px;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
