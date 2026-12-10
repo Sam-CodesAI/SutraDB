@@ -15,9 +15,27 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "SutraDB Cloud — Managed Hybrid Vector Engine",
+  metadataBase: new URL("https://sutradb-cloud.vercel.app"),
+  title: {
+    default: "SutraDB Cloud — Hybrid Vector + BM25 Search at 32× Less RAM",
+    template: "%s · SutraDB Cloud",
+  },
   description:
-    "Deploy isolated hybrid vector namespaces powered by BQ-HNSW 32x RAM compression, 0.18ms Roaring-filtered search, Time-Decay RRF, and Cloudflare R2 durability.",
+    "Managed Rust hybrid vector + BM25 database with 0.18ms RoaringBitmap filtering, Time-Decay RRF, 32× BQ-HNSW compression, and Cloudflare R2 durability.",
+  openGraph: {
+    title: "SutraDB Cloud — Hybrid Vector + BM25 Search at 32× Less RAM",
+    description:
+      "Provision an isolated namespace in seconds. Sub-millisecond filtered hybrid search backed by Rust SIMD and Cloudflare R2 WAL durability.",
+    url: "https://sutradb-cloud.vercel.app",
+    siteName: "SutraDB Cloud",
+    type: "website",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "SutraDB Cloud — Hybrid Vector + BM25 Search at 32× Less RAM",
+    description:
+      "0.18ms 1%-filtered hybrid retrieval, Time-Decay RRF, and Cloudflare R2 durability.",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Blocks,
-  Database,
+  BookOpen,
   FlaskConical,
   KeyRound,
   Layers,
@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { DashboardProvider, useDashboard } from "@/components/DashboardContext";
+import { SutraLogo } from "@/components/SutraLogo";
 import { createClient } from "@/lib/supabase/client";
 import type { Profile } from "@/lib/types";
 
@@ -125,9 +126,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             href="/dashboard"
             className="flex items-center gap-2.5 text-[#FAFAFA] hover:opacity-90"
           >
-            <div className="flex h-8 w-8 items-center justify-center rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]">
-              <Database className="h-4 w-4" aria-hidden="true" />
-            </div>
+            <SutraLogo size={32} />
             <div className="leading-tight">
               <div className="text-sm font-semibold tracking-tight">SutraDB</div>
               <div className="font-mono text-[10px] uppercase tracking-wider text-[#F59E0B]">
@@ -173,6 +172,14 @@ function ShellInner({ children }: { children: ReactNode }) {
 
       <div className="space-y-2 pt-4 border-t border-[#27272A]">
         <EngineStatusCard />
+        <Link
+          href="/docs"
+          onClick={() => setMobileOpen(false)}
+          className="flex items-center gap-2 rounded-md px-3 py-1.5 text-xs text-[#A1A1AA] hover:text-[#F59E0B] transition-colors"
+        >
+          <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>Documentation</span>
+        </Link>
         <a
           href="https://sutradb-playground.onrender.com"
           target="_blank"

@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { useDashboard } from "@/components/DashboardContext";
+import { SutraLoader } from "@/components/SutraLogo";
 import type { CollectionsListResponse, CollectionSummary } from "@/lib/types";
 
 const DIMENSION_PRESETS = [128, 384, 768, 1536] as const;
@@ -174,9 +175,9 @@ export function CollectionsClient() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 shrink-0">
           <span
-            className={`rounded-md border px-2.5 py-1.5 font-mono-tabular text-xs ${
+            className={`rounded-md border px-2.5 py-1.5 font-mono-tabular text-xs whitespace-nowrap shrink-0 ${
               atLimit
                 ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#FCA5A5]"
                 : "border-[#27272A] bg-[#111114] text-[#A1A1AA]"
@@ -189,7 +190,7 @@ export function CollectionsClient() {
             type="button"
             onClick={() => void refreshCollections()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-3 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-3 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[#F59E0B]" : "text-[#A1A1AA]"}`}
@@ -202,7 +203,7 @@ export function CollectionsClient() {
             type="button"
             onClick={() => setModalOpen(true)}
             disabled={atLimit || !engineOnline || loading}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>Create Collection</span>
@@ -246,10 +247,8 @@ export function CollectionsClient() {
 
       <div className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
         {loading ? (
-          <div className="p-6 space-y-3 animate-pulse">
-            <div className="h-8 rounded bg-[#18181C]" />
-            <div className="h-12 rounded bg-[#18181C]" />
-            <div className="h-12 rounded bg-[#18181C]" />
+          <div className="flex items-center justify-center p-10">
+            <SutraLoader size="sm" label="Loading collections..." />
           </div>
         ) : collections.length === 0 ? (
           <div className="p-10 text-center">

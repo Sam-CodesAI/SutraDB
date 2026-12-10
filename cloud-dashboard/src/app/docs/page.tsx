@@ -1,0 +1,497 @@
+import Link from "next/link";
+import { ArrowRight, BookOpen, ExternalLink, Terminal } from "lucide-react";
+import { CopyButton } from "@/components/CopyButton";
+import { SutraLogo } from "@/components/SutraLogo";
+
+export const metadata = {
+  title: "Documentation",
+  description:
+    "SutraDB Cloud v6.2 developer documentation: Python, Node.js, and REST quickstarts, Time-Decay RRF, ISO-8601 filters, and AI Agent SKILL.md template.",
+};
+
+const INSTALL_CMD = `# Python SDK (PyPI)
+pip install sutradb-core==6.2.0
+
+# Node.js / TypeScript SDK (npm)
+npm install sutradb-core@6.2.0
+
+# Rust Core (crates.io)
+cargo add sutradb-core`;
+
+const QUICKSTART_PYTHON = `from sutradb import SutraClient
+
+db = SutraClient("https://api.sutradb.dev", api_key="sk_sutra_your_key")
+
+db.create_collection("t_9f1a_docs", dimension=4, metric="cosine", enable_wal=True)
+
+db.insert("t_9f1a_docs", [
+    {
+        "id": "doc_1",
+        "vector": [0.92, 0.08, 0.0, 0.0],
+        "text": "32x BQ-HNSW vector compression in Rust",
+        "metadata": {"category": "storage", "published_at": "2026-04-01T10:00:00Z"},
+    },
+    {
+        "id": "doc_2",
+        "vector": [0.10, 0.90, 0.0, 0.0],
+        "text": "Cloudflare R2 WAL snapshot durability",
+        "metadata": {"category": "durability", "published_at": "2026-03-15T08:30:00Z"},
+    },
+])
+
+hits = db.query(
+    "t_9f1a_docs",
+    vector=[0.90, 0.10, 0.0, 0.0],
+    text="BQ-HNSW durability",
+    top_k=5,
+    hybrid=True,
+)`;
+
+const QUICKSTART_NODE = `import { SutraClient } from "sutradb-core";
+
+const db = new SutraClient({
+  baseUrl: "https://api.sutradb.dev",
+  apiKey: "sk_sutra_your_key",
+});
+
+await db.createCollection("t_9f1a_docs", 4, { metric: "cosine", enableWal: true });
+
+await db.insert("t_9f1a_docs", [
+  {
+    id: "doc_1",
+    vector: [0.92, 0.08, 0.0, 0.0],
+    text: "32x BQ-HNSW vector compression in Rust",
+    metadata: { category: "storage", published_at: "2026-04-01T10:00:00Z" },
+  },
+]);
+
+const hits = await db.query("t_9f1a_docs", {
+  vector: [0.9, 0.1, 0.0, 0.0],
+  text: "BQ-HNSW compression",
+  topK: 5,
+  hybrid: true,
+});`;
+
+const TIME_DECAY_PYTHON = `hits = db.query(
+    "t_9f1a_docs",
+    vector=[0.90, 0.10, 0.0, 0.0],
+    text="agent memory retrieval",
+    top_k=10,
+    hybrid=True,
+    alpha=0.65,
+    rrf_constant=60,
+    time_decay={
+        "field": "published_at",
+        "scale_seconds": 86400,
+        "curve": "exponential",  # "exponential" | "linear" | "gaussian"
+        "weight": 0.35,
+    },
+)`;
+
+const FILTER_JSON = `{
+  "$and": [
+    { "category": { "$in": ["storage", "search"] } },
+    { "published_at": { "$gte": "2026-03-01T00:00:00Z", "$lt": "2026-05-01T00:00:00Z" } },
+    { "snowflake_id": { "$gt": 9007199254740995 } },
+    { "tag": { "$ne": "deprecated" } }
+  ]
+}`;
+
+const REST_CURL = `# Always authenticate with Authorization: Bearer <sk_sutra_...>
+
+# 1. Create a WAL-backed collection under your tenant_namespace prefix
+curl -sS -X POST "https://api.sutradb.dev/collections" \\
+  -H "Authorization: Bearer sk_sutra_your_key" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "name": "t_9f1a_docs",
+    "dimension": 4,
+    "metric": "cosine",
+    "enable_wal": true
+  }'
+
+# 2. Insert documents (/insert, /documents, or /upsert)
+curl -sS -X POST "https://api.sutradb.dev/collections/t_9f1a_docs/insert" \\
+  -H "Authorization: Bearer sk_sutra_your_key" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "documents": [
+      {
+        "id": "doc_1",
+        "vector": [0.92, 0.08, 0.0, 0.0],
+        "text": "Pre-filtered hybrid search in Rust",
+        "metadata": {"published_at": "2026-04-01T10:00:00Z", "env": "prod"}
+      }
+    ]
+  }'
+
+# 3. Run Hybrid Query with ISO-8601 filter & Time-Decay RRF
+curl -sS -X POST "https://api.sutradb.dev/collections/t_9f1a_docs/query" \\
+  -H "Authorization: Bearer sk_sutra_your_key" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "vector": [0.92, 0.08, 0.0, 0.0],
+    "text": "hybrid search",
+    "top_k": 5,
+    "hybrid": true,
+    "filter": {"published_at": {"$gte": "2026-03-01T00:00:00Z"}},
+    "time_decay": {
+      "field": "published_at",
+      "scale_seconds": 86400,
+      "curve": "exponential",
+      "weight": 0.35
+    }
+  }'`;
+
+const SKILL_MD_TEMPLATE = `---
+name: sutradb-cloud
+description: Integrate and query SutraDB Cloud (v6.2) collections via Python, Node.js, or REST HTTP.
+---
+
+# SutraDB Cloud Usage Rules
+
+1. **Authentication Header:**
+   - Send \`Authorization: Bearer $SUTRADB_API_KEY\` on all HTTP requests.
+   - Never send both \`Authorization\` and \`X-API-Key\` headers on the same call.
+2. **Tenant Collection Prefixing:**
+   - Every collection created or queried with a tenant API key must use the tenant prefix: \`<tenant_namespace>_<collection_name>\`.
+   - Cross-namespace writes or reads return HTTP \`403 Forbidden\`.
+3. **Hybrid Search & Time-Decay:**
+   - Default \`POST /collections/{name}/query\` omits \`use_ann\` (or sets \`None\`) so SutraDB auto-routes to HNSW when indexed.
+   - Pass \`time_decay: { "field": "created_at", "scale_seconds": 86400, "curve": "exponential", "weight": 0.35 }\` for recency-aware agent memory.
+4. **Metadata Filters (Strict Validation):**
+   - Supported operators: \`$eq\`, \`$ne\`, \`$gt\`, \`$gte\`, \`$lt\`, \`$lte\`, \`$in\`, \`$nin\`, \`$contains\`, \`$all\`, \`$size\`, \`$exists\`, \`$regex\`, \`$geo_within\`, \`$geo_box\`, \`$and\`, \`$or\`, \`$not\` (max nesting depth 32).
+   - ISO-8601 dates and 64-bit integers are indexed in range B-trees without f64 precision loss.
+   - Any unknown \`$\`-prefixed operator returns HTTP \`400 Bad Request\`.
+5. **Quota Handling:**
+   - On HTTP \`429 Too Many Requests\`, honor the \`Retry-After\` header with exponential backoff.`;
+
+const SECTIONS = [
+  { id: "quickstart", label: "Quickstart (5 Minutes)" },
+  { id: "hybrid-time-decay", label: "Hybrid Search & Time-Decay RRF" },
+  { id: "filters", label: "Metadata & ISO-8601 Date Filters" },
+  { id: "rest-api", label: "REST API Reference" },
+  { id: "agent-skill", label: "AI Agent Skill (SKILL.md)" },
+] as const;
+
+const FILTER_OPERATORS = [
+  { op: "$eq / $ne", desc: "Exact match or inequality across strings, booleans, ints, floats, dates" },
+  { op: "$gt / $gte / $lt / $lte", desc: "64-bit i64 & RFC 3339 / ISO-8601 date range comparisons via B-Tree" },
+  { op: "$in / $nin", desc: "Set membership against scalar or array metadata fields" },
+  { op: "$contains / $all / $size", desc: "Array containment, subset matching, and exact array length checks" },
+  { op: "$exists / $regex", desc: "Field presence check and bounded-length regex pattern matching" },
+  { op: "$geo_within / $geo_box", desc: "Radius haversine & bounding-box geospatial predicates" },
+  { op: "$and / $or / $not", desc: "Boolean AST combinators up to max nesting depth 32" },
+];
+
+function CodeCard({
+  title,
+  code,
+  ariaLabel,
+}: {
+  title: string;
+  code: string;
+  ariaLabel: string;
+}) {
+  return (
+    <div className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+      <div className="flex items-center justify-between border-b border-[#27272A] bg-[#0D0D10] px-4 py-2">
+        <div className="flex items-center gap-2 font-mono text-xs text-[#A1A1AA]">
+          <Terminal className="h-3.5 w-3.5 text-[#F59E0B]" aria-hidden="true" />
+          <span>{title}</span>
+        </div>
+        <CopyButton value={code} label="Copy" ariaLabel={ariaLabel} className="py-1 px-2 text-[11px]" />
+      </div>
+      <pre className="overflow-x-auto p-4 font-mono text-xs leading-relaxed text-[#FAFAFA]">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+export default function DocsPage() {
+  return (
+    <div className="min-h-screen bg-[#09090B] text-[#FAFAFA] flex flex-col">
+      {/* Sticky Top Navbar */}
+      <header className="sticky top-0 z-40 border-b border-[#27272A] bg-[#09090B]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
+          <div className="flex items-center gap-6">
+            <Link href="/" className="flex items-center gap-2.5 shrink-0 hover:opacity-95">
+              <SutraLogo size={32} />
+              <span className="text-sm font-semibold tracking-tight text-[#FAFAFA]">
+                SutraDB Cloud
+              </span>
+            </Link>
+            <span className="hidden sm:inline-flex items-center gap-1.5 rounded border border-[#27272A] bg-[#111114] px-2 py-0.5 font-mono text-[11px] text-[#F59E0B]">
+              <BookOpen className="h-3 w-3" aria-hidden="true" />
+              <span>Docs v6.2</span>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <a
+              href="https://sutradb-playground.onrender.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hidden sm:inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#F59E0B] whitespace-nowrap"
+            >
+              <span>Live Playground</span>
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </a>
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] whitespace-nowrap shrink-0"
+            >
+              Dashboard
+            </Link>
+            <Link
+              href="/login"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] whitespace-nowrap shrink-0"
+            >
+              <span>Start Free</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        </div>
+      </header>
+
+      <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-10 sm:px-6 lg:py-12">
+        <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
+          {/* Sticky Left Section Navigation */}
+          <aside className="lg:col-span-3">
+            <div className="lg:sticky lg:top-24 space-y-6">
+              <div>
+                <p className="font-mono text-[11px] uppercase tracking-wider text-[#F59E0B]">
+                  Documentation
+                </p>
+                <nav aria-label="Documentation sections" className="mt-3 space-y-1">
+                  {SECTIONS.map((sec) => (
+                    <a
+                      key={sec.id}
+                      href={`#${sec.id}`}
+                      className="block rounded-md border border-transparent px-3 py-2 text-xs font-medium text-[#A1A1AA] transition-colors hover:border-[#27272A] hover:bg-[#111114] hover:text-[#FAFAFA]"
+                    >
+                      {sec.label}
+                    </a>
+                  ))}
+                </nav>
+              </div>
+
+              <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-2">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-[#FAFAFA]">
+                  Engine Endpoint
+                </div>
+                <p className="font-mono text-[11px] text-[#F59E0B] break-all">
+                  Authorization: Bearer sk_sutra_...
+                </p>
+                <p className="text-[11px] leading-relaxed text-[#A1A1AA]">
+                  All tenant keys enforce prefix isolation and token-bucket rate limits (HTTP 429).
+                </p>
+              </div>
+            </div>
+          </aside>
+
+          {/* Main Documentation Body */}
+          <main className="lg:col-span-9 space-y-14 min-w-0">
+            <div className="border-b border-[#27272A] pb-6">
+              <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">
+                SutraDB Cloud v6.2 Developer Guide
+              </p>
+              <h1 className="mt-2 text-3xl font-semibold tracking-tight text-[#FAFAFA]">
+                Build with SutraDB Cloud
+              </h1>
+              <p className="mt-2 text-sm text-[#A1A1AA] max-w-2xl">
+                Connect in minutes using Python, Node.js, or standard REST HTTP. Built on mmap LSM
+                storage, BQ-HNSW vector compression, BM25 WAND, and Cloudflare R2 backups.
+              </p>
+            </div>
+
+            {/* 1. Quickstart */}
+            <section id="quickstart" className="scroll-mt-24 space-y-5">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">01 / QUICKSTART</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  Quickstart (5 Minutes)
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  Install the official v6.2 SDKs from PyPI, npm, or crates.io, create a WAL-backed
+                  collection prefixed with your <code className="font-mono text-[#F59E0B]">tenant_namespace</code>, insert documents, and run a hybrid query.
+                </p>
+              </div>
+
+              <CodeCard
+                title="Install SDK Packages"
+                code={INSTALL_CMD}
+                ariaLabel="Copy SDK installation commands"
+              />
+              <CodeCard
+                title="Python (sutradb-core==6.2.0)"
+                code={QUICKSTART_PYTHON}
+                ariaLabel="Copy Python quickstart snippet"
+              />
+              <CodeCard
+                title="Node.js / TypeScript (sutradb-core@6.2.0)"
+                code={QUICKSTART_NODE}
+                ariaLabel="Copy Node.js quickstart snippet"
+              />
+            </section>
+
+            {/* 2. Hybrid Search & Time-Decay RRF */}
+            <section id="hybrid-time-decay" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">02 / RANKING</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  Hybrid Search & Time-Decay RRF
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  Combine dense similarity (<code className="font-mono">vector</code>) and BM25
+                  lexical matching (<code className="font-mono">text</code>) using Reciprocal Rank
+                  Fusion (<code className="font-mono">rrf_constant</code>,{" "}
+                  <code className="font-mono">alpha</code>). Add optional{" "}
+                  <code className="font-mono text-[#F59E0B]">time_decay</code> to boost fresh
+                  records using <code className="font-mono">exponential</code>,{" "}
+                  <code className="font-mono">linear</code>, or{" "}
+                  <code className="font-mono">gaussian</code> curves.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+                <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+                  <div className="font-mono font-semibold text-[#F59E0B]">scale_seconds</div>
+                  <p className="mt-1 text-[#A1A1AA]">
+                    Half-life / characteristic window in seconds (e.g.{" "}
+                    <code className="font-mono text-[#FAFAFA]">86400</code> for 24h decay).
+                  </p>
+                </div>
+                <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+                  <div className="font-mono font-semibold text-[#F59E0B]">weight</div>
+                  <p className="mt-1 text-[#A1A1AA]">
+                    Blends score via{" "}
+                    <code className="font-mono text-[#FAFAFA]">
+                      fused * (1 - w + w * decay)
+                    </code>
+                    .
+                  </p>
+                </div>
+                <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+                  <div className="font-mono font-semibold text-[#F59E0B]">missing field</div>
+                  <p className="mt-1 text-[#A1A1AA]">
+                    Documents missing or unparseable on <code className="font-mono">field</code>{" "}
+                    receive a neutral <code className="font-mono text-[#FAFAFA]">0.5</code> factor.
+                  </p>
+                </div>
+              </div>
+
+              <CodeCard
+                title="Hybrid + Time-Decay Query (Python)"
+                code={TIME_DECAY_PYTHON}
+                ariaLabel="Copy Time-Decay RRF Python example"
+              />
+            </section>
+
+            {/* 3. Metadata & ISO-8601 Date Filters */}
+            <section id="filters" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">03 / FILTERING</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  Metadata & ISO-8601 Date Filters
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  SutraDB indexes metadata into RoaringBitmaps and 64-bit sortable B-trees—preserving
+                  full <code className="font-mono">i64</code> precision above 2<sup>53</sup> and natively
+                  comparing RFC 3339 / ISO-8601 date strings (<code className="font-mono">YYYY-MM-DD</code>,{" "}
+                  <code className="font-mono">...Z</code>, or <code className="font-mono">±HH:MM</code>).
+                  Unrecognized <code className="font-mono">$</code> operators reject immediately
+                  with HTTP <code className="font-mono text-[#FAFAFA]">400 Bad Request</code>.
+                </p>
+              </div>
+
+              <div className="overflow-x-auto rounded-lg border border-[#27272A] bg-[#111114]">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#27272A] bg-[#0D0D10] text-[#A1A1AA]">
+                      <th className="px-4 py-2.5 font-medium">Operators</th>
+                      <th className="px-4 py-2.5 font-medium">Behavior</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#27272A]">
+                    {FILTER_OPERATORS.map((row) => (
+                      <tr key={row.op}>
+                        <td className="px-4 py-2.5 font-mono text-[#F59E0B] whitespace-nowrap">
+                          {row.op}
+                        </td>
+                        <td className="px-4 py-2.5 text-[#A1A1AA]">{row.desc}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <CodeCard
+                title="Compound ISO-8601 + i64 Filter AST"
+                code={FILTER_JSON}
+                ariaLabel="Copy compound filter JSON example"
+              />
+            </section>
+
+            {/* 4. REST API Reference */}
+            <section id="rest-api" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">04 / HTTP API</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">REST API Reference</h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  Send <code className="font-mono text-[#F59E0B]">Authorization: Bearer &lt;key&gt;</code>{" "}
+                  on every call. Responses include <code className="font-mono">X-Request-Id</code>{" "}
+                  for tracing and structured RFC 7807 error details on invalid filters (400),
+                  cross-tenant violations (403), or QPS spikes (429 with{" "}
+                  <code className="font-mono">Retry-After</code>).
+                </p>
+              </div>
+
+              <CodeCard
+                title="cURL End-to-End Flow (/collections, /insert, /query)"
+                code={REST_CURL}
+                ariaLabel="Copy REST cURL workflow"
+              />
+            </section>
+
+            {/* 5. AI Agent Skill (SKILL.md) */}
+            <section id="agent-skill" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">05 / AI CODING AGENTS</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  AI Agent Skill (<code className="font-mono text-[#F59E0B]">SKILL.md</code>)
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  Drop this Markdown skill into Cursor rules, Claude Code, or Antigravity so your
+                  coding assistant always generates accurate SutraDB v6.2 payloads and headers.
+                </p>
+              </div>
+
+              <CodeCard
+                title="SKILL.md (Cursor / Claude Code / Antigravity)"
+                code={SKILL_MD_TEMPLATE}
+                ariaLabel="Copy AI agent SKILL.md template"
+              />
+            </section>
+          </main>
+        </div>
+      </div>
+
+      <footer className="border-t border-[#27272A] py-6 text-center text-xs text-[#71717A]">
+        <span>© 2026 SutraDB · </span>
+        <Link href="/privacy" className="hover:text-[#F59E0B]">
+          Privacy Policy
+        </Link>
+        <span> · </span>
+        <Link href="/terms" className="hover:text-[#F59E0B]">
+          Terms of Service
+        </Link>
+        <span> · </span>
+        <Link href="/" className="hover:text-[#F59E0B]">
+          Home
+        </Link>
+      </footer>
+    </div>
+  );
+}

@@ -3,8 +3,9 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { AlertTriangle, ArrowLeft, Database, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ShieldCheck } from "lucide-react";
 import { GitHubSignInButton } from "@/components/GitHubSignInButton";
+import { SutraLogo } from "@/components/SutraLogo";
 
 export function LoginCard() {
   const searchParams = useSearchParams();
@@ -21,9 +22,7 @@ export function LoginCard() {
   return (
     <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-6 sm:p-8">
       <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]">
-          <Database className="h-5 w-5" aria-hidden="true" />
-        </div>
+        <SutraLogo size={40} />
         <div>
           <h1 className="text-lg font-semibold text-[#FAFAFA]">Sign in to SutraDB Cloud</h1>
           <p className="text-xs text-[#A1A1AA]">

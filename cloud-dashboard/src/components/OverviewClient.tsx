@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
+import { SutraLoader } from "@/components/SutraLogo";
 
 type QuickstartTab = "python" | "node" | "curl";
 
@@ -78,17 +79,20 @@ function QuotaProgressBar({
 
 function OverviewSkeleton() {
   return (
-    <div className="space-y-6 animate-pulse" aria-label="Loading dashboard metrics">
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+    <div className="space-y-6" aria-label="Loading dashboard metrics">
+      <div className="flex items-center justify-center rounded-lg border border-[#27272A] bg-[#111114] py-8">
+        <SutraLoader size="md" label="Loading workspace metrics..." />
+      </div>
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 animate-pulse">
         <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
         <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
       </div>
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 animate-pulse">
         <div className="h-28 rounded-lg border border-[#27272A] bg-[#111114]" />
         <div className="h-28 rounded-lg border border-[#27272A] bg-[#111114]" />
         <div className="h-28 rounded-lg border border-[#27272A] bg-[#111114]" />
       </div>
-      <div className="h-64 rounded-lg border border-[#27272A] bg-[#111114]" />
+      <div className="h-64 rounded-lg border border-[#27272A] bg-[#111114] animate-pulse" />
     </div>
   );
 }
@@ -206,12 +210,12 @@ curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/query" \\
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void refreshUsage()}
             disabled={usageLoading}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${usageLoading ? "animate-spin text-[#F59E0B]" : "text-[#A1A1AA]"}`}
@@ -221,7 +225,7 @@ curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/query" \\
           </button>
           <Link
             href="/dashboard/keys"
-            className="inline-flex items-center rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] transition-colors"
+            className="inline-flex items-center rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] transition-colors whitespace-nowrap shrink-0"
           >
             Manage Keys
           </Link>

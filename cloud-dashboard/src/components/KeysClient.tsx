@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
+import { SutraLoader } from "@/components/SutraLogo";
 import type { ApiKeyRow } from "@/lib/types";
 
 const HOBBY_MAX_ACTIVE = 2;
@@ -157,10 +158,10 @@ export function KeysClient() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 shrink-0">
           {profile.tier === "hobby" && (
             <span
-              className={`rounded-md border px-2.5 py-1.5 font-mono-tabular text-xs ${
+              className={`rounded-md border px-2.5 py-1.5 font-mono-tabular text-xs whitespace-nowrap shrink-0 ${
                 atHobbyCap
                   ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#FCA5A5]"
                   : "border-[#27272A] bg-[#111114] text-[#A1A1AA]"
@@ -174,7 +175,7 @@ export function KeysClient() {
             type="button"
             onClick={() => setModalOpen(true)}
             disabled={atHobbyCap || loading}
-            className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>Create API Key</span>
@@ -209,10 +210,8 @@ export function KeysClient() {
 
       <div className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
         {loading ? (
-          <div className="p-6 space-y-3 animate-pulse">
-            <div className="h-8 rounded bg-[#18181C]" />
-            <div className="h-12 rounded bg-[#18181C]" />
-            <div className="h-12 rounded bg-[#18181C]" />
+          <div className="flex items-center justify-center p-10">
+            <SutraLoader size="sm" label="Loading API keys..." />
           </div>
         ) : keys.length === 0 ? (
           <div className="p-10 text-center">

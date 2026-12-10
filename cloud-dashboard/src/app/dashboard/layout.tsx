@@ -1,6 +1,7 @@
 import { Suspense, type ReactNode } from "react";
 import { redirect } from "next/navigation";
 import { DashboardShell } from "@/components/DashboardShell";
+import { SutraLoader } from "@/components/SutraLogo";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { getSutraPublicUrl } from "@/lib/sutradb";
 
@@ -21,11 +22,9 @@ function DashboardShellSkeleton() {
           <div className="h-6 w-40 rounded bg-[#111114]" />
           <div className="h-7 w-32 rounded bg-[#111114]" />
         </header>
-        <main className="p-6 max-w-6xl w-full mx-auto space-y-4 animate-pulse">
-          <div className="h-8 w-48 rounded bg-[#111114]" />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="h-28 rounded-lg bg-[#111114] border border-[#27272A]" />
-            <div className="h-28 rounded-lg bg-[#111114] border border-[#27272A]" />
+        <main className="p-6 max-w-6xl w-full mx-auto space-y-4">
+          <div className="flex min-h-[45vh] items-center justify-center rounded-lg border border-[#27272A] bg-[#111114]/70">
+            <SutraLoader size="md" label="Loading SutraDB Cloud workspace..." />
           </div>
         </main>
       </div>

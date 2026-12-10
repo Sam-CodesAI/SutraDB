@@ -34,6 +34,7 @@ body {
   background-color: #09090B;
   color: #FAFAFA;
   font-family: var(--font-sans);
+  scroll-behavior: smooth;
 }
 
 *:focus-visible {
@@ -44,4 +45,53 @@ body {
 .font-mono-tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes sutra-thread-flow {
+  0% {
+    stroke-dashoffset: 36;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sutra-node-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+}
+
+.sutra-thread-pulse {
+  animation: sutra-thread-flow 1.35s linear infinite;
+}
+
+.sutra-node-seq-1 {
+  transform-origin: 12.5px 27.5px;
+  animation: sutra-node-pulse 1.5s ease-in-out infinite 0s;
+}
+
+.sutra-node-seq-2 {
+  transform-origin: 20px 20px;
+  animation: sutra-node-pulse 1.5s ease-in-out infinite 0.35s;
+}
+
+.sutra-node-seq-3 {
+  transform-origin: 27.5px 12.5px;
+  animation: sutra-node-pulse 1.5s ease-in-out infinite 0.7s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sutra-thread-pulse,
+  .sutra-node-seq-1,
+  .sutra-node-seq-2,
+  .sutra-node-seq-3 {
+    animation: none;
+  }
 }
