@@ -37,6 +37,9 @@ async function AuthenticatedDashboardGate({ children }: { children: ReactNode })
   if (!auth) {
     redirect("/login");
   }
+  if (!auth.profile.onboarding_completed) {
+    redirect("/onboarding");
+  }
 
   return (
     <DashboardShell profile={auth.profile} sutraPublicUrl={getSutraPublicUrl()}>

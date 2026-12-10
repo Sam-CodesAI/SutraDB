@@ -3,6 +3,7 @@
 import { Blocks, Bot, Code2, Cpu, Sparkles, Terminal } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
+import { buildAgentSkillMarkdown } from "@/lib/agentSkill";
 
 interface RecipeCard {
   id: string;
@@ -19,6 +20,20 @@ export function IntegrationsClient() {
   const colName = `${profile.tenant_namespace}_docs`;
 
   const recipes: RecipeCard[] = [
+    {
+      id: "agent-skill-md",
+      title: "AI Agent Skill (SKILL.md — Cursor / Claude Code / Windsurf / Antigravity)",
+      subtitle:
+        "Drop this markdown file into your coding agent so it uses exact SutraDB v6.2 headers, Workspace ID prefixes, and filter operators.",
+      badge: "Copy AI Agent Skill",
+      badgeTone: "amber",
+      icon: Bot,
+      code: buildAgentSkillMarkdown({
+        publicUrl: sutraPublicUrl,
+        tenantNamespace: profile.tenant_namespace,
+        collectionSuffix: "docs",
+      }),
+    },
     {
       id: "python-sdk",
       title: "Python SDK (sutradb-core==6.2.0)",

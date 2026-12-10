@@ -1,5 +1,5 @@
 -- SutraDB Cloud Control Plane Schema (Supabase / PostgreSQL)
--- Run in the Supabase SQL Editor after enabling GitHub OAuth under Authentication -> Providers.
+-- Safe idempotent migration for new installs and existing deployments.
 
 create extension if not exists pgcrypto;
 
@@ -13,8 +13,55 @@ create table if not exists public.profiles (
   max_docs int not null default 50000,
   max_collections int not null default 3,
   max_qps int not null default 10,
+  first_name text,
+  last_name text,
+  workspace_name text,
+  use_case text,
+  secondary_email text,
+  theme_preference text not null default 'dark',
+  onboarding_completed boolean not null default false,
   created_at timestamptz not null default now()
 );
+
+-- Backward-compatible column migrations for existing databases
+alter table public.profiles add column if not exists first_name text;
+alter table public.profiles add column if not exists last_name text;
+alter table public.profiles add column if not exists workspace_name text;
+alter table public.profiles add column if not exists use_case text;
+alter table public.profiles add column if not exists secondary_email text;
+alter table public.profiles add column if not exists theme_preference text not null default 'dark';
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'profiles_theme_preference_check'
+      and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles
+      add constraint profiles_theme_preference_check
+      check (theme_preference in ('dark', 'light', 'system'));
+  end if;
+end
+$$;
+
+-- Existing users before Batch 2 are treated as onboarded; all new sign-ups start with false.
+do $$
+begin
+  if not exists (
+    select 1
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'profiles'
+      and column_name = 'onboarding_completed'
+  ) then
+    alter table public.profiles
+      add column onboarding_completed boolean not null default false;
+    update public.profiles set onboarding_completed = true;
+  end if;
+end
+$$;
 
 -- 2. API key metadata only (raw secrets are returned once by sutradb-server and never stored)
 create table if not exists public.api_keys (
@@ -23,9 +70,27 @@ create table if not exists public.api_keys (
   sutra_key_id text not null unique,
   key_prefix text not null,
   name text not null,
+  role text not null default 'admin',
   revoked_at timestamptz,
   created_at timestamptz not null default now()
 );
+
+alter table public.api_keys add column if not exists role text not null default 'admin';
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'api_keys_role_check'
+      and conrelid = 'public.api_keys'::regclass
+  ) then
+    alter table public.api_keys
+      add constraint api_keys_role_check
+      check (role in ('read', 'admin'));
+  end if;
+end
+$$;
 
 create index if not exists api_keys_user_created_idx
   on public.api_keys (user_id, created_at desc);
@@ -43,7 +108,42 @@ create table if not exists public.upgrade_requests (
 create index if not exists upgrade_requests_user_created_idx
   on public.upgrade_requests (user_id, created_at desc);
 
--- 4. Auto-provision tenant profile on OAuth sign-up
+-- 4. Slug generator helper for clean slug-xxxx workspace IDs
+create or replace function public.generate_workspace_slug(p_seed text, p_user_id uuid)
+returns text
+language plpgsql
+as $$
+declare
+  v_slug text;
+  v_suffix text;
+  v_candidate text;
+  v_attempt int := 0;
+begin
+  v_slug := lower(regexp_replace(coalesce(p_seed, ''), '[^a-z0-9]+', '-', 'g'));
+  v_slug := trim(both '-' from v_slug);
+  v_slug := trim(trailing '-' from left(v_slug, 24));
+  if length(v_slug) < 3 then
+    v_slug := rpad(coalesce(nullif(v_slug, ''), 'ws'), 3, 'x');
+  end if;
+
+  loop
+    if v_attempt = 0 then
+      v_suffix := substr(replace(p_user_id::text, '-', ''), 1, 4);
+    else
+      v_suffix := substr(replace(gen_random_uuid()::text, '-', ''), 1, 4);
+    end if;
+    v_candidate := v_slug || '-' || v_suffix;
+    exit when not exists (
+      select 1 from public.profiles where tenant_namespace = v_candidate
+    ) or v_attempt >= 10;
+    v_attempt := v_attempt + 1;
+  end loop;
+
+  return v_candidate;
+end;
+$$;
+
+-- 5. Auto-provision tenant profile on OAuth or Email sign-up
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
@@ -52,7 +152,11 @@ set search_path = public
 as $$
 declare
   v_username text;
+  v_full_name text;
+  v_first_name text;
+  v_last_name text;
   v_avatar text;
+  v_seed text;
   v_namespace text;
 begin
   v_username := coalesce(
@@ -61,28 +165,50 @@ begin
     new.raw_user_meta_data ->> 'name',
     split_part(coalesce(new.email, ''), '@', 1)
   );
-  v_avatar := new.raw_user_meta_data ->> 'avatar_url';
-  v_namespace := 't_' || substr(replace(new.id::text, '-', ''), 1, 10);
+  v_full_name := trim(coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name', ''));
+  if v_full_name <> '' then
+    v_first_name := split_part(v_full_name, ' ', 1);
+    if position(' ' in v_full_name) > 0 then
+      v_last_name := trim(substr(v_full_name, position(' ' in v_full_name) + 1));
+    end if;
+  end if;
+
+  v_avatar := coalesce(
+    new.raw_user_meta_data ->> 'avatar_url',
+    new.raw_user_meta_data ->> 'picture'
+  );
+  v_seed := coalesce(nullif(v_username, ''), split_part(coalesce(new.email, ''), '@', 1), 'workspace');
+  v_namespace := public.generate_workspace_slug(v_seed, new.id);
 
   insert into public.profiles (
     id,
     github_username,
     avatar_url,
+    first_name,
+    last_name,
+    workspace_name,
     tenant_namespace,
     tier,
     max_docs,
     max_collections,
-    max_qps
+    max_qps,
+    theme_preference,
+    onboarding_completed
   )
   values (
     new.id,
     nullif(v_username, ''),
     nullif(v_avatar, ''),
+    nullif(v_first_name, ''),
+    nullif(v_last_name, ''),
+    coalesce(nullif(v_username, '') || '''s Workspace', 'Personal Workspace'),
     v_namespace,
     'hobby',
     50000,
     3,
-    10
+    10,
+    'dark',
+    false
   )
   on conflict (id) do nothing;
 
@@ -95,7 +221,48 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- 5. Strict Row-Level Security (RLS)
+-- 6. Guard profile updates: block quota/tier escalation & lock tenant_namespace once onboarded or keys exist
+create or replace function public.guard_profile_update()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  -- Allow privileged SQL editor / service_role migrations while protecting end-user sessions
+  if auth.uid() is not null then
+    if new.tier is distinct from old.tier
+      or new.max_docs is distinct from old.max_docs
+      or new.max_collections is distinct from old.max_collections
+      or new.max_qps is distinct from old.max_qps then
+      raise exception 'Cannot modify tier or quota fields directly.';
+    end if;
+
+    if new.tenant_namespace is distinct from old.tenant_namespace then
+      if old.onboarding_completed then
+        raise exception 'Workspace ID cannot be modified after onboarding is completed.';
+      end if;
+
+      if new.tenant_namespace !~ '^[a-z0-9][a-z0-9-]{2,28}-[a-z0-9]{4}$' then
+        raise exception 'Workspace ID must match slug-xxxx format (3-29 lowercase alphanumeric/hyphen chars plus -xxxx suffix).';
+      end if;
+
+      if exists (select 1 from public.api_keys where user_id = old.id) then
+        raise exception 'Workspace ID cannot be changed once API keys have been created.';
+      end if;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists protect_profile_fields on public.profiles;
+create trigger protect_profile_fields
+  before update on public.profiles
+  for each row execute function public.guard_profile_update();
+
+-- 7. Strict Row-Level Security (RLS)
 alter table public.profiles enable row level security;
 alter table public.api_keys enable row level security;
 alter table public.upgrade_requests enable row level security;

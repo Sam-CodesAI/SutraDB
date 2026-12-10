@@ -3,6 +3,8 @@ import type { SupabaseClient, User } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import type { Profile } from "@/lib/types";
 
+export const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9-]{2,28}-[a-z0-9]{4}$/;
+
 export function getSupabasePublicConfig(): { url: string; anonKey: string } | null {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
@@ -47,8 +49,57 @@ export interface AuthProfileResult {
   profile: Profile;
 }
 
-export function deriveTenantNamespace(userId: string): string {
-  return `t_${userId.replace(/-/g, "").slice(0, 10)}`;
+export function deriveSlugNamespace(seed: string | null | undefined, userId: string): string {
+  const rawSlug = (seed || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24)
+    .replace(/-+$/g, "");
+  const cleanSlug = rawSlug.length >= 3 ? rawSlug : `${rawSlug || "ws"}000`.slice(0, 3);
+  const suffix = userId.replace(/-/g, "").toLowerCase().slice(0, 4) || "0000";
+  return `${cleanSlug}-${suffix}`;
+}
+
+export function extractUserSeedProfile(user: User): {
+  username: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  avatarUrl: string | null;
+  workspaceName: string;
+  tenantNamespace: string;
+} {
+  const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
+  const username =
+    (typeof meta.user_name === "string" && meta.user_name) ||
+    (typeof meta.preferred_username === "string" && meta.preferred_username) ||
+    (typeof meta.name === "string" && meta.name) ||
+    (user.email ? user.email.split("@")[0] : null);
+
+  const fullNameRaw =
+    (typeof meta.full_name === "string" && meta.full_name.trim()) ||
+    (typeof meta.name === "string" && meta.name.trim()) ||
+    "";
+  const parts = fullNameRaw ? fullNameRaw.split(/\s+/) : [];
+  const firstName = parts[0] || null;
+  const lastName = parts.length > 1 ? parts.slice(1).join(" ") : null;
+
+  const avatarUrl =
+    (typeof meta.avatar_url === "string" && meta.avatar_url) ||
+    (typeof meta.picture === "string" && meta.picture) ||
+    null;
+
+  const tenantNamespace = deriveSlugNamespace(username, user.id);
+  const workspaceName = username ? `${username}'s Workspace` : "Personal Workspace";
+
+  return {
+    username,
+    firstName,
+    lastName,
+    avatarUrl,
+    workspaceName,
+    tenantNamespace,
+  };
 }
 
 export async function getAuthenticatedProfile(): Promise<AuthProfileResult | null> {
@@ -77,29 +128,34 @@ export async function getAuthenticatedProfile(): Promise<AuthProfileResult | nul
     return {
       supabase,
       user,
-      profile: existingProfile as Profile,
+      profile: {
+        ...(existingProfile as Profile),
+        theme_preference:
+          (existingProfile as Partial<Profile>).theme_preference || "dark",
+        onboarding_completed:
+          typeof (existingProfile as Partial<Profile>).onboarding_completed === "boolean"
+            ? Boolean((existingProfile as Partial<Profile>).onboarding_completed)
+            : true,
+      },
     };
   }
 
   // Fallback self-heal if trigger ran before schema update or profile row was omitted
   if (!profileError) {
-    const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
-    const githubUsername =
-      (typeof meta.user_name === "string" && meta.user_name) ||
-      (typeof meta.preferred_username === "string" && meta.preferred_username) ||
-      (typeof meta.name === "string" && meta.name) ||
-      (user.email ? user.email.split("@")[0] : null);
-    const avatarUrl = typeof meta.avatar_url === "string" ? meta.avatar_url : null;
-    const tenantNamespace = deriveTenantNamespace(user.id);
+    const seed = extractUserSeedProfile(user);
 
     const { data: insertedProfile } = await supabase
       .from("profiles")
       .upsert(
         {
           id: user.id,
-          github_username: githubUsername,
-          avatar_url: avatarUrl,
-          tenant_namespace: tenantNamespace,
+          github_username: seed.username,
+          avatar_url: seed.avatarUrl,
+          first_name: seed.firstName,
+          last_name: seed.lastName,
+          workspace_name: seed.workspaceName,
+          tenant_namespace: seed.tenantNamespace,
+          onboarding_completed: false,
         },
         { onConflict: "id" },
       )

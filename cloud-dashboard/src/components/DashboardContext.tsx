@@ -8,10 +8,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useTheme } from "@/components/ThemeProvider";
 import type { DashboardUsageResponse, Profile } from "@/lib/types";
 
 interface DashboardContextValue {
   profile: Profile;
+  updateProfileLocal: (patch: Partial<Profile>) => void;
   sutraPublicUrl: string;
   usageData: DashboardUsageResponse | null;
   usageLoading: boolean;
@@ -22,7 +24,7 @@ interface DashboardContextValue {
 const DashboardContext = createContext<DashboardContextValue | null>(null);
 
 export function DashboardProvider({
-  profile,
+  profile: initialProfile,
   sutraPublicUrl,
   children,
 }: {
@@ -30,9 +32,19 @@ export function DashboardProvider({
   sutraPublicUrl: string;
   children: ReactNode;
 }) {
+  const { syncFromProfile } = useTheme();
+  const [profile, setProfile] = useState<Profile>(initialProfile);
   const [usageData, setUsageData] = useState<DashboardUsageResponse | null>(null);
   const [usageLoading, setUsageLoading] = useState<boolean>(true);
   const [usageError, setUsageError] = useState<string | null>(null);
+
+  useEffect(() => {
+    syncFromProfile(initialProfile.theme_preference);
+  }, [initialProfile.theme_preference, syncFromProfile]);
+
+  const updateProfileLocal = useCallback((patch: Partial<Profile>) => {
+    setProfile((prev) => ({ ...prev, ...patch }));
+  }, []);
 
   const loadUsage = useCallback(async () => {
     const res = await fetch("/api/usage", {
@@ -87,6 +99,7 @@ export function DashboardProvider({
     <DashboardContext.Provider
       value={{
         profile,
+        updateProfileLocal,
         sutraPublicUrl,
         usageData,
         usageLoading,
@@ -102,7 +115,7 @@ export function DashboardProvider({
 export function useDashboard(): DashboardContextValue {
   const ctx = useContext(DashboardContext);
   if (!ctx) {
-    throw new Error("useDashboard must be used within a DashboardProvider.");
+    throw new Error("useDashboard must be used within DashboardProvider");
   }
   return ctx;
 }

@@ -2,8 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
+  Bot,
+  Check,
   KeyRound,
   Loader2,
   Plus,
@@ -14,27 +17,35 @@ import {
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
-import type { ApiKeyRow } from "@/lib/types";
+import { useToast } from "@/components/ToastProvider";
+import { buildAgentSkillMarkdown } from "@/lib/agentSkill";
+import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
 const HOBBY_MAX_ACTIVE = 2;
 
 export function KeysClient() {
-  const { profile, refreshUsage } = useDashboard();
+  const { profile, sutraPublicUrl, refreshUsage } = useDashboard();
+  const { toast, countdownToast } = useToast();
+  const searchParams = useSearchParams();
+
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   // Create Modal State
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modalOpen, setModalOpen] = useState(() => searchParams.get("create") === "1");
   const [keyName, setKeyName] = useState("");
+  const [keyRole, setKeyRole] = useState<ApiKeyRole>("admin");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [mintedSecret, setMintedSecret] = useState<string | null>(null);
+  const [mintedRole, setMintedRole] = useState<ApiKeyRole>("admin");
+  const [skillCopied, setSkillCopied] = useState(false);
   const [savedChecked, setSavedChecked] = useState(false);
 
-  // Revoke State
+  // Revoke + 5s Undo State
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [pendingRevokeIds, setPendingRevokeIds] = useState<string[]>([]);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -69,8 +80,10 @@ export function KeysClient() {
     if (mintedSecret && !savedChecked) return;
     setModalOpen(false);
     setKeyName("");
+    setKeyRole("admin");
     setCreateError(null);
     setMintedSecret(null);
+    setSkillCopied(false);
     setSavedChecked(false);
   }, [mintedSecret, savedChecked]);
 
@@ -98,7 +111,10 @@ export function KeysClient() {
       const res = await fetch("/api/keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: keyName.trim() || "Production Key" }),
+        body: JSON.stringify({
+          name: keyName.trim() || "Production Key",
+          role: keyRole,
+        }),
       });
       const data = (await res.json()) as {
         key?: ApiKeyRow;
@@ -111,7 +127,14 @@ export function KeysClient() {
       }
       setKeys((prev) => [data.key!, ...prev]);
       setMintedSecret(data.api_key);
+      setMintedRole(keyRole);
+      setSkillCopied(false);
       setSavedChecked(false);
+      toast({
+        variant: "success",
+        title: "API Key created",
+        description: `${data.key.name} (${keyRole === "read" ? "Read-Only" : "Full Access"})`,
+      });
       void refreshUsage();
     } catch (err) {
       setCreateError(
@@ -122,26 +145,73 @@ export function KeysClient() {
     }
   };
 
-  const handleRevoke = async (id: string) => {
-    setRevokingId(id);
-    setError(null);
+  const handleCopyAgentSkill = async () => {
+    if (!mintedSecret) return;
+    const skillText = buildAgentSkillMarkdown({
+      publicUrl: sutraPublicUrl,
+      tenantNamespace: profile.tenant_namespace,
+      role: mintedRole,
+      apiKey: mintedSecret,
+    });
     try {
-      const res = await fetch(`/api/keys/${encodeURIComponent(id)}`, {
-        method: "DELETE",
+      await navigator.clipboard.writeText(skillText);
+      setSkillCopied(true);
+      toast({
+        variant: "success",
+        title: "AI Agent Skill copied",
+        description: "Paste SKILL.md into Cursor, Claude Code, Windsurf, or Antigravity.",
       });
-      const data = (await res.json()) as { key?: ApiKeyRow; error?: string };
-      if (!res.ok || !data.key) {
-        setError(data.error || `Failed to revoke key (HTTP ${res.status})`);
-        return;
-      }
-      setKeys((prev) => prev.map((row) => (row.id === id ? data.key! : row)));
-      setConfirmRevokeId(null);
-      void refreshUsage();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to revoke API key.");
-    } finally {
-      setRevokingId(null);
+      setTimeout(() => setSkillCopied(false), 2000);
+    } catch {
+      toast({ variant: "error", title: "Failed to copy SKILL.md to clipboard." });
     }
+  };
+
+  const scheduleRevoke = (row: ApiKeyRow) => {
+    setConfirmRevokeId(null);
+    setError(null);
+    setPendingRevokeIds((prev) => (prev.includes(row.id) ? prev : [...prev, row.id]));
+
+    countdownToast({
+      title: `Revoking '${row.name}'`,
+      description: `Prefix ${row.key_prefix}... will stop authenticating requests.`,
+      durationSeconds: 5,
+      onUndo: () => {
+        setPendingRevokeIds((prev) => prev.filter((id) => id !== row.id));
+        toast({
+          variant: "info",
+          title: "Revocation cancelled",
+          description: `Kept '${row.name}' active.`,
+        });
+      },
+      onCommit: async () => {
+        try {
+          const res = await fetch(`/api/keys/${encodeURIComponent(row.id)}`, {
+            method: "DELETE",
+          });
+          const data = (await res.json()) as { key?: ApiKeyRow; error?: string };
+          if (!res.ok || !data.key) {
+            const msg = data.error || `Failed to revoke key (HTTP ${res.status})`;
+            setError(msg);
+            toast({ variant: "error", title: "Revocation failed", description: msg });
+            return;
+          }
+          setKeys((prev) => prev.map((item) => (item.id === row.id ? data.key! : item)));
+          toast({
+            variant: "success",
+            title: "API Key revoked",
+            description: `${row.name} (${row.key_prefix})`,
+          });
+          void refreshUsage();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed to revoke API key.";
+          setError(msg);
+          toast({ variant: "error", title: "Revocation failed", description: msg });
+        } finally {
+          setPendingRevokeIds((prev) => prev.filter((id) => id !== row.id));
+        }
+      },
+    });
   };
 
   return (
@@ -237,6 +307,7 @@ export function KeysClient() {
               <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
                 <tr>
                   <th className="px-5 py-3 font-medium">Name</th>
+                  <th className="px-5 py-3 font-medium">Scope</th>
                   <th className="px-5 py-3 font-medium">Prefix</th>
                   <th className="px-5 py-3 font-medium">Status</th>
                   <th className="px-5 py-3 font-medium">Created</th>
@@ -247,12 +318,27 @@ export function KeysClient() {
                 {keys.map((key) => {
                   const isRevoked = key.revoked_at !== null;
                   const confirming = confirmRevokeId === key.id;
-                  const revoking = revokingId === key.id;
+                  const pendingRevoke = pendingRevokeIds.includes(key.id);
+                  const roleLabel = key.role === "read" ? "Read-Only" : "Full Access";
 
                   return (
-                    <tr key={key.id} className="hover:bg-[#18181C]/60">
+                    <tr
+                      key={key.id}
+                      className={`hover:bg-[#18181C]/60 ${pendingRevoke ? "opacity-50" : ""}`}
+                    >
                       <td className="px-5 py-3.5 font-medium text-[#FAFAFA]">
                         {key.name}
+                      </td>
+                      <td className="px-5 py-3.5">
+                        <span
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap ${
+                            key.role === "read"
+                              ? "border-[#27272A] bg-[#09090B] text-[#A1A1AA]"
+                              : "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
+                          }`}
+                        >
+                          {roleLabel}
+                        </span>
                       </td>
                       <td className="px-5 py-3.5 font-mono text-[#F59E0B]">
                         {key.key_prefix}
@@ -282,23 +368,22 @@ export function KeysClient() {
                       <td className="px-5 py-3.5 text-right">
                         {isRevoked ? (
                           <span className="font-mono text-[11px] text-[#A1A1AA]">—</span>
+                        ) : pendingRevoke ? (
+                          <span className="font-mono text-[11px] text-[#F59E0B]">
+                            Revoking in 5s...
+                          </span>
                         ) : confirming ? (
                           <div className="inline-flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => void handleRevoke(key.id)}
-                              disabled={revoking}
-                              className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] disabled:opacity-60 cursor-pointer"
+                              onClick={() => scheduleRevoke(key)}
+                              className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] cursor-pointer"
                             >
-                              {revoking ? (
-                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                              ) : null}
-                              <span>{revoking ? "Revoking..." : "Confirm"}</span>
+                              <span>Confirm</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmRevokeId(null)}
-                              disabled={revoking}
                               className="rounded border border-[#27272A] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
                             >
                               Cancel
@@ -379,6 +464,42 @@ export function KeysClient() {
                   </p>
                 </div>
 
+                <div>
+                  <span className="block text-xs font-medium text-[#A1A1AA]">
+                    Access Scope
+                  </span>
+                  <div className="mt-1.5 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setKeyRole("admin")}
+                      className={`rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                        keyRole === "admin"
+                          ? "border-[#F59E0B] bg-[#F59E0B]/15"
+                          : "border-[#27272A] bg-[#09090B] hover:border-[#3F3F46]"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[#FAFAFA]">Full Access</div>
+                      <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                        Create, insert, query & delete inside workspace
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKeyRole("read")}
+                      className={`rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                        keyRole === "read"
+                          ? "border-[#F59E0B] bg-[#F59E0B]/15"
+                          : "border-[#27272A] bg-[#09090B] hover:border-[#3F3F46]"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[#FAFAFA]">Read-Only</div>
+                      <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                        Query & read docs only (no writes/drops)
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
                 {createError && (
                   <div
                     role="alert"
@@ -438,7 +559,20 @@ export function KeysClient() {
                   <span>I&apos;ve saved this key securely</span>
                 </label>
 
-                <div className="flex justify-end pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAgentSkill()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 cursor-pointer"
+                  >
+                    {skillCopied ? (
+                      <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                    ) : (
+                      <Bot className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{skillCopied ? "Copied SKILL.md" : "Copy AI Agent Skill"}</span>
+                  </button>
+
                   <button
                     type="button"
                     disabled={!savedChecked}

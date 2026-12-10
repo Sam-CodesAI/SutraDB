@@ -1,4 +1,6 @@
 export type TierName = "hobby" | "pro" | "scale";
+export type ThemePreference = "dark" | "light" | "system";
+export type ApiKeyRole = "read" | "admin";
 
 export interface Profile {
   id: string;
@@ -9,6 +11,13 @@ export interface Profile {
   max_docs: number;
   max_collections: number;
   max_qps: number;
+  first_name: string | null;
+  last_name: string | null;
+  workspace_name: string | null;
+  use_case: string | null;
+  secondary_email: string | null;
+  theme_preference: ThemePreference;
+  onboarding_completed: boolean;
   created_at: string;
 }
 
@@ -18,6 +27,7 @@ export interface ApiKeyRow {
   sutra_key_id: string;
   key_prefix: string;
   name: string;
+  role?: ApiKeyRole;
   revoked_at: string | null;
   created_at: string;
 }
@@ -146,4 +156,29 @@ export interface QueryLabUpstreamBody {
   error?: string;
   detail?: string;
   [key: string]: unknown;
+}
+
+export interface CollectionDetailResponse {
+  collection: CollectionSummary & {
+    r2_enabled: boolean;
+    generation: number;
+    r2_synced_lsn: number;
+    r2_last_sync_ts: number;
+  };
+  engine_online: boolean;
+  engine_standby: boolean;
+  engine_error?: string;
+}
+
+export interface QueryHistoryEntry {
+  id: string;
+  timestamp: string;
+  method: "POST";
+  collection: string;
+  collectionSuffix: string;
+  status: number;
+  latency_ms: number | null;
+  request_id: string | null;
+  payload: Record<string, unknown>;
+  response: QueryLabUpstreamBody;
 }

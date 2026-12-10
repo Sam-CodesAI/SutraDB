@@ -17,6 +17,13 @@ import { CopyButton } from "@/components/CopyButton";
 import { LandingFaq } from "@/components/LandingFaq";
 import { SutraLogo } from "@/components/SutraLogo";
 
+export const metadata = {
+  openGraph: {
+    url: "https://sutradb-cloud.vercel.app",
+    images: ["/opengraph-image"],
+  },
+};
+
 const HERO_QUICKSTART = `from sutradb import SutraClient
 
 db = SutraClient(

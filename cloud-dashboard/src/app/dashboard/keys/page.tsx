@@ -1,5 +1,17 @@
+import { Suspense } from "react";
 import { KeysClient } from "@/components/KeysClient";
+import { SutraLoader } from "@/components/SutraLogo";
 
-export default function ApiKeysPage() {
-  return <KeysClient />;
+export default function KeysPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-[40vh] items-center justify-center rounded-lg border border-[#27272A] bg-[#111114]">
+          <SutraLoader size="md" label="Loading API keys..." />
+        </div>
+      }
+    >
+      <KeysClient />
+    </Suspense>
+  );
 }

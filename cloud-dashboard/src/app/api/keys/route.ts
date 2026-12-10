@@ -1,9 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
-import type { ApiKeyRow } from "@/lib/types";
+import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
 const HOBBY_MAX_ACTIVE_KEYS = 2;
+const ALLOWED_ROLES = new Set<ApiKeyRole>(["read", "admin"]);
 
 interface CreateKeyUpstreamBody {
   api_key?: string;
@@ -41,9 +42,9 @@ export async function POST(request: NextRequest) {
 
   const { supabase, user, profile } = auth;
 
-  let body: { name?: unknown } = {};
+  let body: { name?: unknown; role?: unknown } = {};
   try {
-    body = (await request.json()) as { name?: unknown };
+    body = (await request.json()) as { name?: unknown; role?: unknown };
   } catch {
     body = {};
   }
@@ -56,6 +57,17 @@ export async function POST(request: NextRequest) {
     );
   }
   const keyName = rawName || "Default API Key";
+
+  let keyRole: ApiKeyRole = "admin";
+  if (body.role !== undefined && body.role !== null) {
+    if (typeof body.role !== "string" || !ALLOWED_ROLES.has(body.role as ApiKeyRole)) {
+      return NextResponse.json(
+        { error: "Invalid key role: expected 'read' or 'admin'." },
+        { status: 400 },
+      );
+    }
+    keyRole = body.role as ApiKeyRole;
+  }
 
   const { count, error: countError } = await supabase
     .from("api_keys")
@@ -93,7 +105,7 @@ export async function POST(request: NextRequest) {
       method: "POST",
       bearerToken: sutraConfig.adminKey,
       body: {
-        role: "admin",
+        role: keyRole,
         tenant_namespace: profile.tenant_namespace,
         prefixes: [`${profile.tenant_namespace}_`],
         max_qps: profile.max_qps,
@@ -139,6 +151,7 @@ export async function POST(request: NextRequest) {
       sutra_key_id: minted.key_id,
       key_prefix: minted.key_prefix,
       name: keyName,
+      role: keyRole,
     })
     .select("*")
     .single();

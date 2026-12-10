@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   Clock,
@@ -10,11 +11,13 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Settings2,
   Trash2,
   X,
 } from "lucide-react";
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
+import { useToast } from "@/components/ToastProvider";
 import type { CollectionsListResponse, CollectionSummary } from "@/lib/types";
 
 const DIMENSION_PRESETS = [128, 384, 768, 1536] as const;
@@ -22,6 +25,15 @@ const METRIC_OPTIONS = ["cosine", "dot", "euclidean"] as const;
 
 export function CollectionsClient() {
   const { profile, refreshUsage } = useDashboard();
+  const { toast, countdownToast } = useToast();
+  const searchParams = useSearchParams();
+
+  const initialDimParam = Number(searchParams.get("dim"));
+  const initialDim = DIMENSION_PRESETS.includes(
+    initialDimParam as (typeof DIMENSION_PRESETS)[number],
+  )
+    ? initialDimParam
+    : 128;
 
   const [collections, setCollections] = useState<CollectionSummary[]>([]);
   const [engineOnline, setEngineOnline] = useState<boolean>(true);
@@ -31,16 +43,16 @@ export function CollectionsClient() {
   const [error, setError] = useState<string | null>(null);
 
   // Create Collection Modal State
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modalOpen, setModalOpen] = useState(() => searchParams.get("create") === "1");
   const [suffix, setSuffix] = useState("docs");
-  const [dimension, setDimension] = useState<number>(128);
+  const [dimension, setDimension] = useState<number>(initialDim);
   const [metric, setMetric] = useState<(typeof METRIC_OPTIONS)[number]>("cosine");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // 2-step delete state
+  // 2-step delete + 5s undo state
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
-  const [deletingName, setDeletingName] = useState<string | null>(null);
+  const [pendingDeleteNames, setPendingDeleteNames] = useState<string[]>([]);
 
   const suffixInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -128,6 +140,11 @@ export function CollectionsClient() {
       }
       setModalOpen(false);
       setSuffix("docs");
+      toast({
+        variant: "success",
+        title: "Collection created",
+        description: `${profile.tenant_namespace}_${suffix.trim()} (${dimension}d · ${metric})`,
+      });
       await Promise.all([refreshCollections(), refreshUsage()]);
     } catch (err) {
       setCreateError(
@@ -138,26 +155,51 @@ export function CollectionsClient() {
     }
   };
 
-  const handleDelete = async (fullName: string) => {
-    setDeletingName(fullName);
+  const scheduleDelete = (fullName: string) => {
+    setConfirmDeleteName(null);
     setError(null);
-    try {
-      const res = await fetch(`/api/collections/${encodeURIComponent(fullName)}`, {
-        method: "DELETE",
-      });
-      const data = (await res.json()) as { error?: string };
-      if (!res.ok) {
-        setError(data.error || `Failed to delete collection (HTTP ${res.status})`);
-        return;
-      }
-      setCollections((prev) => prev.filter((c) => c.name !== fullName));
-      setConfirmDeleteName(null);
-      void refreshUsage();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete collection.");
-    } finally {
-      setDeletingName(null);
-    }
+    setPendingDeleteNames((prev) => (prev.includes(fullName) ? prev : [...prev, fullName]));
+
+    countdownToast({
+      title: `Deleting '${fullName}'`,
+      description: "Collection and its WAL/segment files will be dropped.",
+      durationSeconds: 5,
+      onUndo: () => {
+        setPendingDeleteNames((prev) => prev.filter((n) => n !== fullName));
+        toast({
+          variant: "info",
+          title: "Deletion cancelled",
+          description: `Kept '${fullName}' intact.`,
+        });
+      },
+      onCommit: async () => {
+        try {
+          const res = await fetch(`/api/collections/${encodeURIComponent(fullName)}`, {
+            method: "DELETE",
+          });
+          const data = (await res.json()) as { error?: string };
+          if (!res.ok) {
+            const msg = data.error || `Failed to delete collection (HTTP ${res.status})`;
+            setError(msg);
+            toast({ variant: "error", title: "Delete failed", description: msg });
+            return;
+          }
+          setCollections((prev) => prev.filter((c) => c.name !== fullName));
+          toast({
+            variant: "success",
+            title: "Collection deleted",
+            description: fullName,
+          });
+          void refreshUsage();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed to delete collection.";
+          setError(msg);
+          toast({ variant: "error", title: "Delete failed", description: msg });
+        } finally {
+          setPendingDeleteNames((prev) => prev.filter((n) => n !== fullName));
+        }
+      },
+    });
   };
 
   const atLimit = collections.length >= profile.max_collections;
@@ -289,14 +331,24 @@ export function CollectionsClient() {
               <tbody className="divide-y divide-[#27272A]">
                 {collections.map((col) => {
                   const confirming = confirmDeleteName === col.name;
-                  const deleting = deletingName === col.name;
+                  const pendingDelete = pendingDeleteNames.includes(col.name);
                   const suffixName = col.name.startsWith(`${profile.tenant_namespace}_`)
                     ? col.name.slice(`${profile.tenant_namespace}_`.length)
                     : col.name;
 
                   return (
-                    <tr key={col.name} className="hover:bg-[#18181C]/60">
-                      <td className="px-5 py-3.5 font-mono text-[#FAFAFA]">{col.name}</td>
+                    <tr
+                      key={col.name}
+                      className={`hover:bg-[#18181C]/60 ${pendingDelete ? "opacity-50" : ""}`}
+                    >
+                      <td className="px-5 py-3.5 font-mono text-[#FAFAFA]">
+                        <Link
+                          href={`/dashboard/collections/${encodeURIComponent(col.name)}`}
+                          className="text-[#FAFAFA] hover:text-[#F59E0B] underline-offset-4 hover:underline"
+                        >
+                          {col.name}
+                        </Link>
+                      </td>
                       <td className="px-5 py-3.5 font-mono-tabular text-[#FAFAFA]">
                         {col.count.toLocaleString()}
                       </td>
@@ -322,6 +374,14 @@ export function CollectionsClient() {
                       <td className="px-5 py-3.5 text-right">
                         <div className="inline-flex items-center gap-2">
                           <Link
+                            href={`/dashboard/collections/${encodeURIComponent(col.name)}`}
+                            className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[11px] font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 hover:text-[#F59E0B]"
+                          >
+                            <Settings2 className="h-3 w-3" aria-hidden="true" />
+                            <span>Settings</span>
+                          </Link>
+
+                          <Link
                             href={`/dashboard/playground?collection=${encodeURIComponent(suffixName)}`}
                             className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[11px] font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 hover:text-[#F59E0B]"
                           >
@@ -329,23 +389,22 @@ export function CollectionsClient() {
                             <span>Query</span>
                           </Link>
 
-                          {confirming ? (
+                          {pendingDelete ? (
+                            <span className="font-mono text-[11px] text-[#F59E0B]">
+                              Deleting in 5s...
+                            </span>
+                          ) : confirming ? (
                             <>
                               <button
                                 type="button"
-                                onClick={() => void handleDelete(col.name)}
-                                disabled={deleting}
-                                className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] disabled:opacity-60 cursor-pointer"
+                                onClick={() => scheduleDelete(col.name)}
+                                className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] cursor-pointer"
                               >
-                                {deleting && (
-                                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                                )}
-                                <span>{deleting ? "Deleting..." : "Confirm Delete"}</span>
+                                <span>Confirm Delete</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteName(null)}
-                                disabled={deleting}
                                 className="rounded border border-[#27272A] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
                               >
                                 Cancel

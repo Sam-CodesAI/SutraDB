@@ -194,15 +194,15 @@ function CodeCard({
   ariaLabel: string;
 }) {
   return (
-    <div className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
-      <div className="flex items-center justify-between border-b border-[#27272A] bg-[#0D0D10] px-4 py-2">
-        <div className="flex items-center gap-2 font-mono text-xs text-[#A1A1AA]">
-          <Terminal className="h-3.5 w-3.5 text-[#F59E0B]" aria-hidden="true" />
-          <span>{title}</span>
+    <div className="w-full max-w-full min-w-0 rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b border-[#27272A] bg-[#0D0D10] px-4 py-2">
+        <div className="flex items-center gap-2 font-mono text-xs text-[#A1A1AA] min-w-0 truncate">
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+          <span className="truncate">{title}</span>
         </div>
-        <CopyButton value={code} label="Copy" ariaLabel={ariaLabel} className="py-1 px-2 text-[11px]" />
+        <CopyButton value={code} label="Copy" ariaLabel={ariaLabel} className="py-1 px-2 text-[11px] shrink-0" />
       </div>
-      <pre className="overflow-x-auto p-4 font-mono text-xs leading-relaxed text-[#FAFAFA]">
+      <pre className="w-full max-w-full overflow-x-auto p-4 font-mono text-xs leading-relaxed text-[#FAFAFA]">
         <code>{code}</code>
       </pre>
     </div>
@@ -281,9 +281,11 @@ export default function DocsPage() {
                 <div className="font-mono text-[11px] uppercase tracking-wider text-[#FAFAFA]">
                   Engine Endpoint
                 </div>
-                <p className="font-mono text-[11px] text-[#F59E0B] break-all">
-                  Authorization: Bearer sk_sutra_...
-                </p>
+                <div className="w-full max-w-full overflow-x-auto rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5">
+                  <code className="block font-mono text-[11px] text-[#F59E0B] whitespace-nowrap">
+                    Authorization: Bearer sk_sutra_...
+                  </code>
+                </div>
                 <p className="text-[11px] leading-relaxed text-[#A1A1AA]">
                   All tenant keys enforce prefix isolation and token-bucket rate limits (HTTP 429).
                 </p>
@@ -292,7 +294,7 @@ export default function DocsPage() {
           </aside>
 
           {/* Main Documentation Body */}
-          <main className="lg:col-span-9 space-y-14 min-w-0">
+          <main className="lg:col-span-9 space-y-14 min-w-0 max-w-full">
             <div className="border-b border-[#27272A] pb-6">
               <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">
                 SutraDB Cloud v6.2 Developer Guide

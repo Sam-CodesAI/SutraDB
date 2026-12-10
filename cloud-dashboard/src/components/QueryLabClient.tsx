@@ -1,28 +1,111 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useState, useSyncExternalStore, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Code2,
   Eye,
   EyeOff,
   FlaskConical,
+  History,
   LayoutGrid,
   Loader2,
   Play,
+  RotateCw,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
+import { useToast } from "@/components/ToastProvider";
 import type {
+  QueryHistoryEntry,
   QueryLabResultItem,
   QueryLabUpstreamBody,
   TimeDecayCurve,
 } from "@/lib/types";
+
+const HISTORY_EVENT = "sutra-query-history-change";
+const EMPTY_HISTORY: QueryHistoryEntry[] = [];
+let cachedHistoryKey = "";
+let cachedHistoryRaw: string | null = null;
+let cachedHistoryList: QueryHistoryEntry[] = EMPTY_HISTORY;
+
+function getHistorySnapshot(storageKey: string): QueryHistoryEntry[] {
+  if (typeof window === "undefined") return EMPTY_HISTORY;
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (storageKey === cachedHistoryKey && raw === cachedHistoryRaw) {
+      return cachedHistoryList;
+    }
+    cachedHistoryKey = storageKey;
+    cachedHistoryRaw = raw;
+    if (!raw) {
+      cachedHistoryList = EMPTY_HISTORY;
+      return EMPTY_HISTORY;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    cachedHistoryList = Array.isArray(parsed)
+      ? (parsed.slice(0, 15) as QueryHistoryEntry[])
+      : EMPTY_HISTORY;
+    return cachedHistoryList;
+  } catch {
+    return EMPTY_HISTORY;
+  }
+}
+
+function subscribeHistory(callback: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const onStorage = (e: StorageEvent) => {
+    if (e.key?.startsWith("sutra-query-history:")) callback();
+  };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener(HISTORY_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener(HISTORY_EVENT, callback);
+  };
+}
+
+function appendHistoryEntry(
+  storageKey: string,
+  partial: Omit<QueryHistoryEntry, "id" | "timestamp">,
+) {
+  try {
+    const entry: QueryHistoryEntry = {
+      ...partial,
+      id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    const current = getHistorySnapshot(storageKey);
+    const next = [entry, ...current].slice(0, 15);
+    const serialized = JSON.stringify(next);
+    window.localStorage.setItem(storageKey, serialized);
+    cachedHistoryKey = storageKey;
+    cachedHistoryRaw = serialized;
+    cachedHistoryList = next;
+    window.dispatchEvent(new Event(HISTORY_EVENT));
+  } catch {
+    // Ignore localStorage quota/write failures
+  }
+}
+
+function clearHistoryEntries(storageKey: string) {
+  try {
+    window.localStorage.removeItem(storageKey);
+    cachedHistoryKey = storageKey;
+    cachedHistoryRaw = null;
+    cachedHistoryList = EMPTY_HISTORY;
+    window.dispatchEvent(new Event(HISTORY_EVENT));
+  } catch {
+    // Ignore localStorage write failures
+  }
+}
 
 type DateOperator = "$gte" | "$gt" | "$lte" | "$lt";
 type ResponseViewMode = "cards" | "json";
@@ -154,8 +237,17 @@ function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
 
 export function QueryLabClient() {
   const { profile, refreshUsage } = useDashboard();
+  const { toast } = useToast();
   const searchParams = useSearchParams();
   const initialSuffix = searchParams.get("collection")?.trim() || "docs";
+  const historyStorageKey = `sutra-query-history:${profile.tenant_namespace}`;
+  const history = useSyncExternalStore(
+    subscribeHistory,
+    () => getHistorySnapshot(historyStorageKey),
+    () => EMPTY_HISTORY,
+  );
+  const [historyOpen, setHistoryOpen] = useState(true);
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
 
   // Memory-only key state: never persisted to localStorage, cookies, or Supabase
   const [apiKey, setApiKey] = useState("");
@@ -240,6 +332,86 @@ export function QueryLabClient() {
     }
   };
 
+  const executeQueryPayload = async (
+    sanitizedPayload: Record<string, unknown>,
+    suffixUsed: string,
+    keySecret: string,
+  ) => {
+    setRunning(true);
+    setClientError(null);
+    const fullColName = `${profile.tenant_namespace}_${suffixUsed.trim() || "docs"}`;
+    try {
+      const res = await fetch("/api/query-lab", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...sanitizedPayload,
+          apiKey: keySecret,
+        }),
+      });
+
+      const requestId = res.headers.get("X-Request-Id");
+      const collection = res.headers.get("X-Sutra-Collection") || fullColName;
+      const body = (await res.json()) as QueryLabUpstreamBody;
+
+      setResponseState({
+        status: res.status,
+        collection,
+        requestId,
+        body,
+      });
+
+      appendHistoryEntry(historyStorageKey, {
+        method: "POST",
+        collection,
+        collectionSuffix: suffixUsed.trim() || "docs",
+        status: res.status,
+        latency_ms:
+          typeof body.latency_micros === "number"
+            ? Number((body.latency_micros / 1000).toFixed(2))
+            : null,
+        request_id: requestId,
+        payload: sanitizedPayload,
+        response: body,
+      });
+
+      if (res.ok) {
+        void refreshUsage();
+      }
+    } catch (err) {
+      setClientError(
+        err instanceof Error ? err.message : "Failed to run Query Lab request.",
+      );
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleRerunHistory = async (entry: QueryHistoryEntry) => {
+    setCollectionSuffix(entry.collectionSuffix);
+    if (typeof entry.payload.text === "string") setQueryText(entry.payload.text);
+    if (typeof entry.payload.top_k === "number") setTopK(entry.payload.top_k);
+    if (typeof entry.payload.hybrid === "boolean") setHybrid(entry.payload.hybrid);
+    if (Array.isArray(entry.payload.vector)) {
+      setVectorEnabled(true);
+      setVectorJson(JSON.stringify(entry.payload.vector));
+    } else {
+      setVectorEnabled(false);
+    }
+
+    if (!apiKey.trim()) {
+      setClientError("Paste your sk_sutra_... session key above to re-run this request.");
+      toast({
+        variant: "warning",
+        title: "Session key needed",
+        description: "Loaded query parameters — paste your API key and click Run Query.",
+      });
+      return;
+    }
+
+    await executeQueryPayload(entry.payload, entry.collectionSuffix, apiKey.trim());
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setClientError(null);
@@ -268,8 +440,7 @@ export function QueryLabClient() {
       }
     }
 
-    const payload: Record<string, unknown> = {
-      apiKey: apiKey.trim(),
+    const sanitizedPayload: Record<string, unknown> = {
       collectionSuffix: collectionSuffix.trim(),
       text: queryText,
       top_k: topK,
@@ -277,11 +448,11 @@ export function QueryLabClient() {
     };
 
     if (parsedVector) {
-      payload.vector = parsedVector;
+      sanitizedPayload.vector = parsedVector;
     }
 
     if (timeDecayEnabled) {
-      payload.time_decay = {
+      sanitizedPayload.time_decay = {
         field: decayField.trim(),
         scale_seconds: Number(decayScaleSeconds),
         curve: decayCurve,
@@ -296,42 +467,14 @@ export function QueryLabClient() {
         setClientError("Provide both ISO-8601 filter field name and timestamp value.");
         return;
       }
-      payload.filter = {
+      sanitizedPayload.filter = {
         [f]: {
           [dateOp]: v,
         },
       };
     }
 
-    setRunning(true);
-    try {
-      const res = await fetch("/api/query-lab", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      const requestId = res.headers.get("X-Request-Id");
-      const collection =
-        res.headers.get("X-Sutra-Collection") || fullCollectionPreview;
-      const body = (await res.json()) as QueryLabUpstreamBody;
-
-      setResponseState({
-        status: res.status,
-        collection,
-        requestId,
-        body,
-      });
-      if (res.ok) {
-        void refreshUsage();
-      }
-    } catch (err) {
-      setClientError(
-        err instanceof Error ? err.message : "Failed to run Query Lab request.",
-      );
-    } finally {
-      setRunning(false);
-    }
+    await executeQueryPayload(sanitizedPayload, collectionSuffix, apiKey.trim());
   };
 
   const formattedJson = responseState
@@ -828,6 +971,129 @@ export function QueryLabClient() {
           </div>
         </section>
       </div>
+
+      {/* Recent Activity / Request Inspector */}
+      <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#27272A] px-5 py-3.5">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((prev) => !prev)}
+            className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#FAFAFA] cursor-pointer"
+          >
+            <History className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+            <span>Recent Activity ({history.length} / 15)</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 text-[#A1A1AA] transition-transform ${
+                historyOpen ? "rotate-180" : ""
+              }`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {history.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                clearHistoryEntries(historyStorageKey);
+                setInspectedId(null);
+              }}
+              className="inline-flex items-center gap-1 rounded border border-[#27272A] px-2.5 py-1 text-[11px] text-[#A1A1AA] hover:border-[#EF4444]/40 hover:text-[#EF4444] cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+              <span>Clear history</span>
+            </button>
+          )}
+        </div>
+
+        {historyOpen && (
+          <div className="divide-y divide-[#27272A]">
+            {history.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[#A1A1AA]">
+                Executed queries appear here for 1-click payload inspection and re-runs (secrets
+                are never saved).
+              </div>
+            ) : (
+              history.map((entry) => {
+                const isInspected = inspectedId === entry.id;
+                const ok = entry.status >= 200 && entry.status < 300;
+                return (
+                  <div key={entry.id} className="bg-[#09090B]/50">
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                        <span
+                          className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10px] font-semibold ${
+                            ok
+                              ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]"
+                              : "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444]"
+                          }`}
+                        >
+                          {entry.method} {entry.status}
+                        </span>
+                        <code className="truncate font-mono text-[#FAFAFA]">
+                          {entry.collection}
+                        </code>
+                        {entry.latency_ms !== null && (
+                          <span className="font-mono-tabular text-[11px] text-[#F59E0B]">
+                            {entry.latency_ms} ms
+                          </span>
+                        )}
+                        {entry.request_id && (
+                          <span className="hidden sm:inline font-mono text-[10px] text-[#A1A1AA]">
+                            req:{entry.request_id.slice(0, 8)}
+                          </span>
+                        )}
+                        <span className="font-mono text-[10px] text-[#71717A]">
+                          {new Date(entry.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setInspectedId(isInspected ? null : entry.id)}
+                          className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1 text-[11px] font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 cursor-pointer"
+                        >
+                          {isInspected ? "Hide" : "Inspect"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={running}
+                          onClick={() => void handleRerunHistory(entry)}
+                          className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2.5 py-1 text-[11px] font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] disabled:opacity-50 cursor-pointer"
+                        >
+                          <RotateCw className="h-3 w-3" aria-hidden="true" />
+                          <span>Re-run</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {isInspected && (
+                      <div className="grid grid-cols-1 gap-4 border-t border-[#27272A] bg-[#09090B] p-4 lg:grid-cols-2">
+                        <div>
+                          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                            Request Payload (sanitized)
+                          </div>
+                          <pre className="max-h-56 overflow-auto rounded border border-[#27272A] bg-[#111114] p-3 font-mono text-[11px] text-[#FAFAFA]">
+                            <code>{JSON.stringify(entry.payload, null, 2)}</code>
+                          </pre>
+                        </div>
+                        <div>
+                          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                            Response Body
+                          </div>
+                          <pre className="max-h-56 overflow-auto rounded border border-[#27272A] bg-[#111114] p-3 font-mono text-[11px] text-[#FAFAFA]">
+                            <code>{JSON.stringify(entry.response, null, 2)}</code>
+                          </pre>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
