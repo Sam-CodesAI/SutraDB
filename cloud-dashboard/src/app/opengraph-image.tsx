@@ -25,22 +25,32 @@ export default function OpenGraphImage() {
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: "18px" }}>
-          <svg width="56" height="56" viewBox="0 0 40 40" fill="none">
-            <path
-              d="M18.6 2.8 C19.45 2.3 20.55 2.3 21.4 2.8 L34.2 10.2 C35.05 10.7 35.5 11.6 35.5 12.6 L35.5 27.4 C35.5 28.4 35.05 29.3 34.2 29.8 L21.4 37.2 C20.55 37.7 19.45 37.7 18.6 37.2 L5.8 29.8 C4.95 29.3 4.5 28.4 4.5 27.4 L4.5 12.6 C4.5 11.6 4.95 10.7 5.8 10.2 Z"
+          <svg width="56" height="60" viewBox="68 42 100 108" fill="none">
+            <polygon
+              points="118,50 158,73 158,119 118,142 78,119 78,73"
               fill="#111114"
               stroke="#27272A"
               strokeWidth="1.5"
+              strokeLinejoin="round"
             />
             <path
-              d="M 12.5 27.5 C 12.5 17, 27.5 23, 27.5 12.5"
+              d="M 140 72 L 106 72 C 92 72 92 96 108 96 L 128 96 C 144 96 144 120 130 120 L 96 120"
+              fill="none"
               stroke="#F59E0B"
-              strokeWidth="2.6"
+              strokeWidth="6.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M 108 96 L 128 96"
+              fill="none"
+              stroke="#FDE68A"
+              strokeWidth="2"
               strokeLinecap="round"
             />
-            <circle cx="20" cy="20" r="3.4" fill="#F59E0B" />
-            <circle cx="27.5" cy="12.5" r="3.1" fill="#09090B" stroke="#F59E0B" strokeWidth="2" />
-            <circle cx="12.5" cy="27.5" r="3.1" fill="#09090B" stroke="#F59E0B" strokeWidth="2" />
+            <circle cx="140" cy="72" r="5.5" fill="#09090B" stroke="#F59E0B" strokeWidth="2.5" />
+            <circle cx="118" cy="96" r="6.5" fill="#F59E0B" stroke="#09090B" strokeWidth="2" />
+            <circle cx="96" cy="120" r="5.5" fill="#09090B" stroke="#F59E0B" strokeWidth="2.5" />
           </svg>
           <div style={{ display: "flex", flexDirection: "column" }}>
             <span style={{ fontSize: "28px", fontWeight: 700, letterSpacing: "-0.02em" }}>

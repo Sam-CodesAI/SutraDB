@@ -125,7 +125,7 @@ html.light .text-\[\#FCA5A5\] {
 
 @keyframes sutra-thread-flow {
   0% {
-    stroke-dashoffset: 36;
+    stroke-dashoffset: 166;
   }
   100% {
     stroke-dashoffset: 0;
@@ -198,17 +198,17 @@ html.light .text-\[\#FCA5A5\] {
 }
 
 .sutra-node-seq-1 {
-  transform-origin: 12.5px 27.5px;
+  transform-origin: 140px 72px;
   animation: sutra-node-pulse 1.5s ease-in-out infinite 0s;
 }
 
 .sutra-node-seq-2 {
-  transform-origin: 20px 20px;
+  transform-origin: 118px 96px;
   animation: sutra-node-pulse 1.5s ease-in-out infinite 0.35s;
 }
 
 .sutra-node-seq-3 {
-  transform-origin: 27.5px 12.5px;
+  transform-origin: 96px 120px;
   animation: sutra-node-pulse 1.5s ease-in-out infinite 0.7s;
 }
 
