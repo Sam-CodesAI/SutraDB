@@ -1,0 +1,52 @@
+# SutraDB Cloud Multi-Tenant Engine + R2 Durability (Render Free Web Service)
+# Multi-stage build compiling standalone Rust sutradb-server (--features cloud-r2)
+
+# ── Stage 1: Rust builder ────────────────────────────────────────────────────
+FROM rust:1-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY proto/ proto/
+COPY src/ src/
+
+# Compile standalone HTTP bridge + gRPC binary with Cloudflare R2 durability
+# (without Python/PyO3 bindings)
+RUN cargo build --release --no-default-features --features cloud-r2 --bin sutradb-server && \
+    strip /build/target/release/sutradb-server
+
+# ── Stage 2: Minimal runtime ─────────────────────────────────────────────────
+FROM debian:bookworm-slim AS runner
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -g 10001 nonroot && \
+    useradd -u 10001 -g nonroot -s /usr/sbin/nologin -m nonroot && \
+    mkdir -p /tmp/sutra-data /app && \
+    chown -R nonroot:nonroot /tmp/sutra-data /app
+
+WORKDIR /app
+
+COPY --from=builder /build/target/release/sutradb-server /usr/local/bin/sutradb-server
+RUN chmod 0755 /usr/local/bin/sutradb-server
+
+USER 10001:10001
+
+ENV PORT=8765 \
+    SUTRA_DATA_DIR=/tmp/sutra-data
+
+EXPOSE 8765
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-8765}/health" >/dev/null || exit 1
+
+CMD ["sh", "-c", "mkdir -p \"${SUTRA_DATA_DIR:-/tmp/sutra-data}\" && exec sutradb-server --host 127.0.0.1 --port 50051 --http-bridge-addr \"0.0.0.0:${PORT:-8765}\" --data-dir \"${SUTRA_DATA_DIR:-/tmp/sutra-data}\""]
