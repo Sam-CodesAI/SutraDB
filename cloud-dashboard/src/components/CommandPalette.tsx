@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Blocks,
@@ -53,13 +53,30 @@ export function CommandPalette({
 
   const isOwnerAdmin = profile.github_username === "Sam-CodesAI";
 
+  const handleClose = useCallback(() => {
+    setQuery("");
+    setSelectedIndex(0);
+    onClose();
+  }, [onClose]);
+
   useEffect(() => {
     if (!open) return;
     const frame = requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-    return () => cancelAnimationFrame(frame);
-  }, [open]);
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        handleClose();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [open, handleClose]);
 
   const persistTheme = async (next: ThemePreference, label: string) => {
     setTheme(next);
@@ -259,12 +276,14 @@ export function CommandPalette({
       aria-label="Command palette"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
-          setQuery("");
-          onClose();
+          handleClose();
         }
       }}
     >
-      <div className="w-full max-w-lg overflow-hidden rounded-lg border border-[#F59E0B]/40 bg-[#111114] shadow-2xl shadow-black/70">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg overflow-hidden rounded-lg border border-[#F59E0B]/40 bg-[#111114] shadow-2xl shadow-black/70"
+      >
         <div className="flex items-center gap-3 border-b border-[#27272A] px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
           <input
@@ -278,8 +297,8 @@ export function CommandPalette({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
-                setQuery("");
-                onClose();
+                e.stopPropagation();
+                handleClose();
                 return;
               }
               if (e.key === "ArrowDown" && filtered.length > 0) {
@@ -301,9 +320,14 @@ export function CommandPalette({
             placeholder="Jump to page, copy Workspace ID, switch theme..."
             className="w-full bg-transparent text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:outline-none"
           />
-          <kbd className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA]">
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close command palette"
+            className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] hover:border-[#F59E0B]/40 hover:text-[#FAFAFA] transition-colors cursor-pointer shrink-0"
+          >
             ESC
-          </kbd>
+          </button>
         </div>
 
         <div className="max-h-80 overflow-y-auto p-2">
