@@ -36,9 +36,11 @@ fn now_epoch_s() -> u64 {
         .unwrap_or(0)
 }
 
-fn env_flag_true(key: &str) -> bool {
-    std::env::var(key)
-        .ok()
+fn env_flag_true_with<F>(lookup: &F, key: &str) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(key)
         .map(|s| {
             matches!(
                 s.trim().to_ascii_lowercase().as_str(),
@@ -46,6 +48,28 @@ fn env_flag_true(key: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn parse_optional_env_flag_with<F>(lookup: &F, key: &str) -> Result<Option<bool>, R2Error>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(key) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(R2Error::Config(format!(
+            "Invalid boolean value '{}' for {}",
+            raw.trim(),
+            key
+        ))),
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -161,6 +185,7 @@ pub struct R2Config {
     pub region: String,
     pub auto_restore: bool,
     pub sync_interval_secs: u64,
+    pub conditional_writes: bool,
 }
 
 impl R2Config {
@@ -176,10 +201,17 @@ impl R2Config {
     }
 
     pub fn from_env() -> Result<Option<Self>, R2Error> {
-        let raw_endpoint = std::env::var("SUTRA_R2_ENDPOINT").unwrap_or_default();
-        let raw_bucket = std::env::var("SUTRA_R2_BUCKET").unwrap_or_default();
-        let raw_key = std::env::var("SUTRA_R2_ACCESS_KEY_ID").unwrap_or_default();
-        let raw_secret = std::env::var("SUTRA_R2_SECRET_ACCESS_KEY").unwrap_or_default();
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    pub(crate) fn from_env_with<F>(lookup: F) -> Result<Option<Self>, R2Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw_endpoint = lookup("SUTRA_R2_ENDPOINT").unwrap_or_default();
+        let raw_bucket = lookup("SUTRA_R2_BUCKET").unwrap_or_default();
+        let raw_key = lookup("SUTRA_R2_ACCESS_KEY_ID").unwrap_or_default();
+        let raw_secret = lookup("SUTRA_R2_SECRET_ACCESS_KEY").unwrap_or_default();
 
         if raw_endpoint.trim().is_empty()
             || raw_bucket.trim().is_empty()
@@ -210,22 +242,24 @@ impl R2Config {
         let origin = format!("{}://{}", scheme, host_header);
 
         let bucket = raw_bucket.trim().trim_matches('/').to_string();
-        let prefix = std::env::var("SUTRA_R2_PREFIX")
+        let prefix = lookup("SUTRA_R2_PREFIX")
             .unwrap_or_default()
             .trim()
             .trim_matches('/')
             .to_string();
-        let region = std::env::var("SUTRA_R2_REGION")
-            .ok()
+        let region = lookup("SUTRA_R2_REGION")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_REGION.to_string());
-        let auto_restore = env_flag_true("SUTRA_R2_AUTO_RESTORE");
-        let sync_interval_secs = std::env::var("SUTRA_R2_SYNC_INTERVAL_SECS")
-            .ok()
+        let auto_restore = env_flag_true_with(&lookup, "SUTRA_R2_AUTO_RESTORE");
+        let sync_interval_secs = lookup("SUTRA_R2_SYNC_INTERVAL_SECS")
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_SYNC_INTERVAL_SECS);
+        let default_conditional = !endpoint_trimmed.to_ascii_lowercase().contains("backblazeb2.com");
+        let conditional_writes =
+            parse_optional_env_flag_with(&lookup, "SUTRA_R2_CONDITIONAL_WRITES")?
+                .unwrap_or(default_conditional);
 
         Ok(Some(Self {
             origin,
@@ -238,6 +272,7 @@ impl R2Config {
             region,
             auto_restore,
             sync_interval_secs,
+            conditional_writes,
         }))
     }
 
@@ -618,13 +653,13 @@ impl R2Client {
         Ok(Some((bytes.to_vec(), etag)))
     }
 
-    pub async fn put_object(
+    async fn send_put_once(
         &self,
         key: &str,
-        body: Vec<u8>,
+        body: &[u8],
         content_type: &str,
-        condition: PutCondition,
-    ) -> Result<String, R2Error> {
+        condition: &PutCondition,
+    ) -> Result<reqwest::Response, R2Error> {
         let uri = self.build_object_canonical_uri(Some(key));
         let mut extra = HeaderMap::new();
         if let Ok(ct) = HeaderValue::from_str(content_type) {
@@ -636,13 +671,41 @@ impl R2Client {
                 extra.insert("if-none-match", HeaderValue::from_static("*"));
             }
             PutCondition::IfMatch(etag) => {
-                let hdr = HeaderValue::from_str(&etag)
+                let hdr = HeaderValue::from_str(etag)
                     .map_err(|e| R2Error::Config(format!("Invalid ETag '{}': {}", etag, e)))?;
                 extra.insert("if-match", hdr);
             }
         }
-        let req = self.sign_and_build(Method::PUT, &uri, &[], &body, extra)?;
-        let resp = req.send().await.map_err(|e| R2Error::Network(e.to_string()))?;
+        let req = self.sign_and_build(Method::PUT, &uri, &[], body, extra)?;
+        req.send().await.map_err(|e| R2Error::Network(e.to_string()))
+    }
+
+    pub async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        condition: PutCondition,
+    ) -> Result<String, R2Error> {
+        let effective_condition = if self.config.conditional_writes {
+            condition
+        } else {
+            PutCondition::None
+        };
+
+        let mut resp = self
+            .send_put_once(key, &body, content_type, &effective_condition)
+            .await?;
+
+        // Backblaze B2 and similar S3 gateways reject conditional PutObject headers with 501.
+        if resp.status() == StatusCode::NOT_IMPLEMENTED
+            && !matches!(effective_condition, PutCondition::None)
+        {
+            resp = self
+                .send_put_once(key, &body, content_type, &PutCondition::None)
+                .await?;
+        }
+
         let status = resp.status();
         if status == StatusCode::PRECONDITION_FAILED {
             let body_txt = resp.text().await.unwrap_or_default();
@@ -1384,5 +1447,320 @@ pub fn refresh_collection_r2_ack(
     if !removed_gc_ids.is_empty() {
         m.pending_gc_segments
             .retain(|g| !removed_gc_ids.contains(&g.segment_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn base_env<'a>(endpoint: &'a str, extra: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key: &str| {
+            for &(k, v) in extra {
+                if k == key {
+                    return Some(v.to_string());
+                }
+            }
+            match key {
+                "SUTRA_R2_ENDPOINT" => Some(endpoint.to_string()),
+                "SUTRA_R2_BUCKET" => Some("test-bucket".to_string()),
+                "SUTRA_R2_ACCESS_KEY_ID" => Some("test-ak".to_string()),
+                "SUTRA_R2_SECRET_ACCESS_KEY" => Some("test-sk".to_string()),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+    }
+
+    fn spawn_mock_s3(
+        responses: Vec<(u16, Vec<(String, String)>, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<RecordedRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{}", port);
+
+        let handle = std::thread::spawn(move || {
+            let mut recorded = Vec::with_capacity(responses.len());
+            for (status, resp_headers, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut tmp).expect("read headers");
+                    assert!(n > 0, "unexpected EOF reading request headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+
+                let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+                let mut lines = head_str.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+
+                let content_len: usize = headers
+                    .get("content-length")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+
+                recorded.push(RecordedRequest {
+                    method,
+                    path,
+                    headers,
+                });
+
+                let reason = match status {
+                    200 => "OK",
+                    412 => "Precondition Failed",
+                    501 => "Not Implemented",
+                    _ => "Error",
+                };
+                let mut raw_resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    status,
+                    reason,
+                    body.len()
+                );
+                for (hk, hv) in resp_headers {
+                    raw_resp.push_str(&format!("{}: {}\r\n", hk, hv));
+                }
+                raw_resp.push_str("\r\n");
+                stream.write_all(raw_resp.as_bytes()).expect("write headers");
+                if !body.is_empty() {
+                    stream.write_all(&body).expect("write body");
+                }
+                let _ = stream.flush();
+            }
+            recorded
+        });
+
+        (origin, handle)
+    }
+
+    fn client_for(origin: &str, conditional_writes: bool) -> Arc<R2Client> {
+        let host_header = origin.strip_prefix("http://").unwrap().to_string();
+        R2Client::new(R2Config {
+            origin: origin.to_string(),
+            host_header,
+            base_path: String::new(),
+            bucket: "test-bucket".to_string(),
+            access_key_id: "test-ak".to_string(),
+            secret_access_key: "test-sk".to_string(),
+            prefix: "prod".to_string(),
+            region: "auto".to_string(),
+            auto_restore: false,
+            sync_interval_secs: 5,
+            conditional_writes,
+        })
+        .expect("build R2Client")
+    }
+
+    #[test]
+    fn test_conditional_writes_defaults_and_overrides() {
+        let r2_cfg = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[],
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(r2_cfg.conditional_writes);
+
+        let b2_cfg = R2Config::from_env_with(base_env(
+            "https://s3.us-west-004.backblazeb2.com",
+            &[],
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!b2_cfg.conditional_writes);
+
+        let b2_upper_cfg = R2Config::from_env_with(base_env(
+            "https://S3.US-EAST-005.BACKBLAZEB2.COM/",
+            &[("SUTRA_R2_CONDITIONAL_WRITES", "")],
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!b2_upper_cfg.conditional_writes);
+
+        let b2_override_true = R2Config::from_env_with(base_env(
+            "https://s3.us-west-004.backblazeb2.com",
+            &[("SUTRA_R2_CONDITIONAL_WRITES", "true")],
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(b2_override_true.conditional_writes);
+
+        let r2_override_false = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[("SUTRA_R2_CONDITIONAL_WRITES", "false")],
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!r2_override_false.conditional_writes);
+
+        let invalid = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[("SUTRA_R2_CONDITIONAL_WRITES", "invalid")],
+        ));
+        assert!(matches!(invalid, Err(R2Error::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn test_put_object_skips_conditional_headers_when_disabled() {
+        let (origin, server) = spawn_mock_s3(vec![
+            (200, vec![("ETag".into(), "\"etag-1\"".into())], Vec::new()),
+            (200, vec![("ETag".into(), "\"etag-2\"".into())], Vec::new()),
+        ]);
+        let client = client_for(&origin, false);
+
+        let etag1 = client
+            .put_object(
+                "prod/demo/MANIFEST.json",
+                b"{}".to_vec(),
+                "application/json",
+                PutCondition::IfNoneMatchStar,
+            )
+            .await
+            .expect("put IfNoneMatchStar with conditional_writes=false");
+        assert_eq!(etag1, "\"etag-1\"");
+
+        let etag2 = client
+            .put_object(
+                "prod/demo/MANIFEST.json",
+                b"{}".to_vec(),
+                "application/json",
+                PutCondition::IfMatch("\"etag-1\"".into()),
+            )
+            .await
+            .expect("put IfMatch with conditional_writes=false");
+        assert_eq!(etag2, "\"etag-2\"");
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        for req in &reqs {
+            assert_eq!(req.method, "PUT");
+            assert_eq!(req.path, "/test-bucket/prod/demo/MANIFEST.json");
+            assert!(!req.headers.contains_key("if-none-match"));
+            assert!(!req.headers.contains_key("if-match"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_put_object_retries_without_conditional_headers_on_501() {
+        let (origin, server) = spawn_mock_s3(vec![
+            (
+                501,
+                Vec::new(),
+                b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
+            ),
+            (200, vec![("ETag".into(), "\"etag-retry-1\"".into())], Vec::new()),
+            (
+                501,
+                Vec::new(),
+                b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
+            ),
+            (200, vec![("ETag".into(), "\"etag-retry-2\"".into())], Vec::new()),
+        ]);
+        let client = client_for(&origin, true);
+
+        let etag1 = client
+            .put_object(
+                "prod/demo/MANIFEST.json",
+                b"{}".to_vec(),
+                "application/json",
+                PutCondition::IfNoneMatchStar,
+            )
+            .await
+            .expect("retry after 501 for IfNoneMatchStar");
+        assert_eq!(etag1, "\"etag-retry-1\"");
+
+        let etag2 = client
+            .put_object(
+                "prod/demo/MANIFEST.json",
+                b"{}".to_vec(),
+                "application/json",
+                PutCondition::IfMatch("\"etag-retry-1\"".into()),
+            )
+            .await
+            .expect("retry after 501 for IfMatch");
+        assert_eq!(etag2, "\"etag-retry-2\"");
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].headers.get("if-none-match").map(String::as_str), Some("*"));
+        assert!(!reqs[1].headers.contains_key("if-none-match"));
+        assert!(!reqs[1].headers.contains_key("if-match"));
+        assert_eq!(
+            reqs[2].headers.get("if-match").map(String::as_str),
+            Some("\"etag-retry-1\"")
+        );
+        assert!(!reqs[3].headers.contains_key("if-none-match"));
+        assert!(!reqs[3].headers.contains_key("if-match"));
+    }
+
+    #[tokio::test]
+    async fn test_put_object_keeps_strict_cas_on_412_and_avoids_loop_on_unconditional_501() {
+        let (origin, server) = spawn_mock_s3(vec![
+            (412, Vec::new(), b"PreconditionFailed".to_vec()),
+            (501, Vec::new(), b"NotImplemented".to_vec()),
+        ]);
+        let client = client_for(&origin, true);
+
+        let err_412 = client
+            .put_object(
+                "prod/demo/MANIFEST.json",
+                b"{}".to_vec(),
+                "application/json",
+                PutCondition::IfMatch("\"stale\"".into()),
+            )
+            .await
+            .expect_err("412 must fail without unconditional retry");
+        assert!(matches!(err_412, R2Error::PreconditionFailed(_)));
+
+        let err_501 = client
+            .put_object(
+                "prod/demo/MANIFEST.json",
+                b"{}".to_vec(),
+                "application/json",
+                PutCondition::None,
+            )
+            .await
+            .expect_err("PutCondition::None should not retry 501");
+        assert!(matches!(err_501, R2Error::Http { status: 501, .. }));
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].path, "/test-bucket/prod/demo/MANIFEST.json");
+        assert_eq!(reqs[0].headers.get("if-match").map(String::as_str), Some("\"stale\""));
+        assert!(!reqs[1].headers.contains_key("if-match"));
+        assert!(!reqs[1].headers.contains_key("if-none-match"));
     }
 }
