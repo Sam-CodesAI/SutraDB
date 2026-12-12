@@ -763,17 +763,8 @@ impl AuthRegistry {
                 match std::fs::read(kf) {
                     Ok(bytes) => match serde_json::from_slice::<PersistedKeysFile>(&bytes) {
                         Ok(parsed) => {
-                            let mut seen: HashMap<String, ApiKeyPolicy> = initial
-                                .policies
-                                .into_iter()
-                                .map(|p| (p.key_id.clone(), p))
-                                .collect();
-                            for p in parsed.keys {
-                                seen.entry(p.key_id.clone()).or_insert(p);
-                            }
-                            let mut merged: Vec<ApiKeyPolicy> = seen.into_values().collect();
-                            merged.sort_by(|a, b| a.key_id.cmp(&b.key_id));
-                            initial.policies = merged;
+                            initial.policies =
+                                Self::merge_policies(initial.policies, parsed.keys);
                         }
                         Err(e) => {
                             eprintln!(
@@ -799,6 +790,51 @@ impl AuthRegistry {
             fail_closed: AtomicBool::new(false),
             keys_file,
         }
+    }
+
+    pub fn keys_file_path(&self) -> Option<&Path> {
+        self.keys_file.as_deref()
+    }
+
+    fn merge_policies(base: Vec<ApiKeyPolicy>, loaded: Vec<ApiKeyPolicy>) -> Vec<ApiKeyPolicy> {
+        let mut seen: HashMap<String, ApiKeyPolicy> =
+            base.into_iter().map(|p| (p.key_id.clone(), p)).collect();
+        for p in loaded {
+            seen.entry(p.key_id.clone()).or_insert(p);
+        }
+        let mut merged: Vec<ApiKeyPolicy> = seen.into_values().collect();
+        merged.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        merged
+    }
+
+    fn serialize_dynamic_keys(policies: &[ApiKeyPolicy]) -> Result<Vec<u8>, SutraError> {
+        let persisted = PersistedKeysFile {
+            version: 1,
+            keys: policies
+                .iter()
+                .filter(|p| !p.from_env_source)
+                .cloned()
+                .collect(),
+        };
+        serde_json::to_vec_pretty(&persisted).map_err(|e| SutraError::Serialization(e.to_string()))
+    }
+
+    fn write_keys_file_atomic(kf: &Path, payload: &[u8]) -> Result<(), SutraError> {
+        if let Some(parent) = kf.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        atomic_write_with(kf, 4096, |writer| {
+            writer.write_all(payload)?;
+            Ok(())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(kf, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     pub fn set_fail_closed(&self, enabled: bool) {
@@ -903,26 +939,39 @@ impl AuthRegistry {
         let Some(ref kf) = self.keys_file else {
             return Ok(());
         };
-        let persisted = PersistedKeysFile {
-            version: 1,
-            keys: policies
-                .iter()
-                .filter(|p| !p.from_env_source)
-                .cloned()
-                .collect(),
+        let payload = Self::serialize_dynamic_keys(policies)?;
+        Self::write_keys_file_atomic(kf, &payload)
+    }
+
+    pub fn export_persisted_keys_bytes(&self) -> Result<Vec<u8>, SutraError> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| SutraError::Lock("Auth registry read lock poisoned".into()))?;
+        Self::serialize_dynamic_keys(&cfg.policies)
+    }
+
+    /// Restores `<data_dir>/keys.json` from validated remote bytes if it does not already exist locally,
+    /// and merges the restored dynamic key policies into the active in-memory registry.
+    pub fn restore_keys_from_bytes_if_missing(&self, bytes: &[u8]) -> Result<usize, SutraError> {
+        let parsed = serde_json::from_slice::<PersistedKeysFile>(bytes)
+            .map_err(|e| SutraError::Serialization(format!("Invalid remote keys.json: {}", e)))?;
+        let Some(ref kf) = self.keys_file else {
+            return Ok(0);
         };
-        let payload = serde_json::to_vec_pretty(&persisted)
-            .map_err(|e| SutraError::Serialization(e.to_string()))?;
-        atomic_write_with(kf, 4096, |writer| {
-            writer.write_all(&payload)?;
-            Ok(())
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(kf, std::fs::Permissions::from_mode(0o600));
+        let mut cfg = self
+            .config
+            .write()
+            .map_err(|_| SutraError::Lock("Auth registry write lock poisoned".into()))?;
+        if kf.exists() {
+            return Ok(0);
         }
-        Ok(())
+        let restored_count = parsed.keys.len();
+        let canonical = Self::serialize_dynamic_keys(&parsed.keys)?;
+        Self::write_keys_file_atomic(kf, &canonical)?;
+        let base = std::mem::take(&mut cfg.policies);
+        cfg.policies = Self::merge_policies(base, parsed.keys);
+        Ok(restored_count)
     }
 
     pub fn create_key(&self, spec: CreateKeySpec) -> Result<(String, PublicKeyView), SutraError> {
@@ -1049,5 +1098,74 @@ mod tests {
         assert!(!dbg.contains(secret));
         assert!(!dbg.contains(&hex_encode(&pol.key_hash)));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn restore_keys_from_bytes_if_missing_writes_file_merges_and_respects_existing() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let admin_pol = ApiKeyPolicy::from_secret(
+            "sk_sutra_admin_env_secret_token_999999",
+            CreateKeySpec {
+                role: Role::Admin,
+                collections: None,
+                prefixes: None,
+                tenant_namespace: None,
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+            },
+            true,
+        );
+        let base_cfg = AuthConfig {
+            policies: vec![admin_pol],
+        };
+
+        let reg1 = AuthRegistry::new(base_cfg.clone(), Some(dir1.path()));
+        let (tenant_secret, tenant_view) = reg1
+            .create_key(CreateKeySpec {
+                role: Role::Admin,
+                collections: None,
+                prefixes: Some(vec!["t_demo_".into()]),
+                tenant_namespace: Some("t_demo".into()),
+                max_qps: Some(20),
+                max_docs: Some(1000),
+                max_collections: Some(5),
+                expires_at: None,
+            })
+            .unwrap();
+        let exported = reg1.export_persisted_keys_bytes().unwrap();
+
+        // Corrupt bytes must fail without creating keys.json
+        let dir2 = tempfile::tempdir().unwrap();
+        let reg2 = AuthRegistry::new(base_cfg.clone(), Some(dir2.path()));
+        assert!(reg2.restore_keys_from_bytes_if_missing(b"not-json").is_err());
+        assert!(!dir2.path().join("keys.json").exists());
+
+        // Valid remote bytes restore disk keys.json and load key into memory alongside env admin
+        let restored = reg2.restore_keys_from_bytes_if_missing(&exported).unwrap();
+        assert_eq!(restored, 1);
+        assert!(dir2.path().join("keys.json").is_file());
+        let keys = reg2.list_keys();
+        assert!(keys.iter().any(|k| k.key_id == tenant_view.key_id));
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("authorization".into(), format!("Bearer {}", tenant_secret));
+        let authed = reg2
+            .authorize_http(&hdrs, Role::Read, Some("t_demo_docs"))
+            .unwrap();
+        assert_eq!(
+            authed.and_then(|p| p.tenant_namespace).as_deref(),
+            Some("t_demo")
+        );
+
+        // Must NOT overwrite existing local keys.json
+        let empty_remote = br#"{"version":1,"keys":[]}"#;
+        let second_restore = reg2.restore_keys_from_bytes_if_missing(empty_remote).unwrap();
+        assert_eq!(second_restore, 0);
+        assert!(reg2
+            .list_keys()
+            .iter()
+            .any(|k| k.key_id == tenant_view.key_id));
     }
 }

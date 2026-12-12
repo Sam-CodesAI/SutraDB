@@ -16,7 +16,7 @@ use tonic::Status;
 use crate::collection::NativeCollection;
 use crate::distance::Metric;
 use crate::error::SutraError;
-use crate::grpc::auth::ApiKeyPolicy;
+use crate::grpc::auth::{ApiKeyPolicy, AuthRegistry};
 use crate::grpc::metrics::MetricsRegistry;
 #[cfg(feature = "cloud-r2")]
 use crate::storage::r2_sync::{
@@ -510,6 +510,10 @@ pub struct CollectionPool {
     r2: Option<Arc<R2Client>>,
     #[cfg(feature = "cloud-r2")]
     r2_sync_notify: Arc<Notify>,
+    #[cfg(feature = "cloud-r2")]
+    r2_keys_sync_lock: AsyncMutex<()>,
+    #[cfg(feature = "cloud-r2")]
+    r2_keys_dirty: AtomicBool,
 }
 
 impl CollectionPool {
@@ -534,6 +538,48 @@ impl CollectionPool {
         metrics: Arc<MetricsRegistry>,
         max_resident_collections: usize,
         idle_ttl_secs: u64,
+    ) -> Arc<Self> {
+        #[cfg(feature = "cloud-r2")]
+        let r2 = match R2Client::from_env() {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("[SutraDB] Warning: R2 configuration error: {}", e);
+                None
+            }
+        };
+        Self::with_limits_inner(
+            default_data_dir,
+            metrics,
+            max_resident_collections,
+            idle_ttl_secs,
+            #[cfg(feature = "cloud-r2")]
+            r2,
+        )
+    }
+
+    #[cfg(all(test, feature = "cloud-r2"))]
+    pub(crate) fn with_limits_and_r2(
+        default_data_dir: Option<PathBuf>,
+        metrics: Arc<MetricsRegistry>,
+        max_resident_collections: usize,
+        idle_ttl_secs: u64,
+        r2: Option<Arc<R2Client>>,
+    ) -> Arc<Self> {
+        Self::with_limits_inner(
+            default_data_dir,
+            metrics,
+            max_resident_collections,
+            idle_ttl_secs,
+            r2,
+        )
+    }
+
+    fn with_limits_inner(
+        default_data_dir: Option<PathBuf>,
+        metrics: Arc<MetricsRegistry>,
+        max_resident_collections: usize,
+        idle_ttl_secs: u64,
+        #[cfg(feature = "cloud-r2")] r2: Option<Arc<R2Client>>,
     ) -> Arc<Self> {
         let mut catalog = HashMap::new();
         if let Some(ref dir) = default_data_dir {
@@ -573,15 +619,6 @@ impl CollectionPool {
             }
         }
 
-        #[cfg(feature = "cloud-r2")]
-        let r2 = match R2Client::from_env() {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!("[SutraDB] Warning: R2 configuration error: {}", e);
-                None
-            }
-        };
-
         Arc::new(Self {
             catalog: RwLock::new(catalog),
             resident: StdMutex::new(ResidentState::new()),
@@ -598,6 +635,10 @@ impl CollectionPool {
             r2,
             #[cfg(feature = "cloud-r2")]
             r2_sync_notify: Arc::new(Notify::new()),
+            #[cfg(feature = "cloud-r2")]
+            r2_keys_sync_lock: AsyncMutex::new(()),
+            #[cfg(feature = "cloud-r2")]
+            r2_keys_dirty: AtomicBool::new(false),
         })
     }
 
@@ -616,6 +657,78 @@ impl CollectionPool {
         #[cfg(feature = "cloud-r2")]
         if self.r2.is_some() {
             self.r2_sync_notify.notify_one();
+        }
+    }
+
+    pub async fn sync_keys_to_r2(&self, auth: &AuthRegistry) -> Result<bool, String> {
+        #[cfg(feature = "cloud-r2")]
+        {
+            let Some(ref r2) = self.r2 else {
+                return Ok(false);
+            };
+            if auth.keys_file_path().is_none() {
+                return Ok(false);
+            }
+            self.r2_keys_dirty.store(true, Ordering::Release);
+            let _guard = self.r2_keys_sync_lock.lock().await;
+            let payload = auth
+                .export_persisted_keys_bytes()
+                .map_err(|e| e.to_string())?;
+            match r2.sync_keys_bytes(payload).await {
+                Ok(()) => {
+                    self.r2_keys_dirty.store(false, Ordering::Release);
+                    Ok(true)
+                }
+                Err(e) => {
+                    self.notify_r2_sync();
+                    Err(e.to_string())
+                }
+            }
+        }
+        #[cfg(not(feature = "cloud-r2"))]
+        {
+            let _ = auth;
+            Ok(false)
+        }
+    }
+
+    pub async fn restore_r2_keys_if_missing(&self, auth: &AuthRegistry) -> usize {
+        #[cfg(feature = "cloud-r2")]
+        {
+            let Some(ref r2) = self.r2 else {
+                return 0;
+            };
+            if !r2.config().auto_restore {
+                return 0;
+            }
+            let Some(keys_path) = auth.keys_file_path() else {
+                return 0;
+            };
+            if keys_path.exists() {
+                return 0;
+            }
+            match r2.fetch_keys_bytes().await {
+                Ok(Some(bytes)) => match auth.restore_keys_from_bytes_if_missing(&bytes) {
+                    Ok(restored) => restored,
+                    Err(e) => {
+                        eprintln!(
+                            "[SutraDB] Warning: R2 keys.json restore validation failed: {}",
+                            e
+                        );
+                        0
+                    }
+                },
+                Ok(None) => 0,
+                Err(e) => {
+                    eprintln!("[SutraDB] Warning: R2 __meta/keys.json fetch failed: {}", e);
+                    0
+                }
+            }
+        }
+        #[cfg(not(feature = "cloud-r2"))]
+        {
+            let _ = auth;
+            0
         }
     }
 
@@ -1462,7 +1575,16 @@ impl CollectionPool {
     #[cfg(feature = "cloud-r2")]
     pub fn spawn_r2_sync_worker(
         self: &Arc<Self>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        self.spawn_r2_sync_worker_with_auth(shutdown, None);
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub fn spawn_r2_sync_worker_with_auth(
+        self: &Arc<Self>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
+        auth: Option<Arc<AuthRegistry>>,
     ) {
         let Some(ref r2) = self.r2 else {
             return;
@@ -1496,6 +1618,16 @@ impl CollectionPool {
                     break;
                 }
 
+                let mut any_error = false;
+                if pool.r2_keys_dirty.load(Ordering::Acquire) {
+                    if let Some(ref auth_reg) = auth {
+                        if let Err(e) = pool.sync_keys_to_r2(auth_reg).await {
+                            eprintln!("[SutraDB] Warning: R2 __meta/keys.json retry failed: {}", e);
+                            any_error = true;
+                        }
+                    }
+                }
+
                 let names_dirs: Vec<(String, PathBuf)> = {
                     let cat = pool.catalog.read().await;
                     cat.iter()
@@ -1504,7 +1636,6 @@ impl CollectionPool {
                         .collect()
                 };
 
-                let mut any_error = false;
                 for (col_name, storage_dir) in names_dirs {
                     if *shutdown.borrow() {
                         break;

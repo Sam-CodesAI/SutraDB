@@ -101,6 +101,32 @@ impl SutraGrpcService {
     pub fn with_auth(default_data_dir: Option<PathBuf>, auth: AuthConfig) -> Self {
         let metrics = Arc::new(MetricsRegistry::new());
         let pool = CollectionPool::from_env(default_data_dir.clone(), Arc::clone(&metrics));
+        Self::from_parts(default_data_dir, auth, metrics, pool)
+    }
+
+    #[cfg(all(test, feature = "cloud-r2"))]
+    pub(crate) fn with_auth_and_r2(
+        default_data_dir: Option<PathBuf>,
+        auth: AuthConfig,
+        r2: Option<Arc<crate::storage::r2_sync::R2Client>>,
+    ) -> Self {
+        let metrics = Arc::new(MetricsRegistry::new());
+        let pool = CollectionPool::with_limits_and_r2(
+            default_data_dir.clone(),
+            Arc::clone(&metrics),
+            crate::grpc::pool::DEFAULT_MAX_RESIDENT_COLLECTIONS,
+            crate::grpc::pool::DEFAULT_IDLE_TTL_SECS,
+            r2,
+        );
+        Self::from_parts(default_data_dir, auth, metrics, pool)
+    }
+
+    fn from_parts(
+        default_data_dir: Option<PathBuf>,
+        auth: AuthConfig,
+        metrics: Arc<MetricsRegistry>,
+        pool: Arc<CollectionPool>,
+    ) -> Self {
         let auth_registry = Arc::new(AuthRegistry::new(auth, default_data_dir.as_deref()));
         Self {
             pool,
@@ -172,12 +198,24 @@ impl SutraGrpcService {
     }
 
     pub async fn hydrate_r2_catalog_if_empty(&self) -> usize {
+        let restored_keys = self.pool.restore_r2_keys_if_missing(&self.auth).await;
+        if restored_keys > 0 {
+            println!(
+                "[SutraDB] Restored {} API key(s) from R2 __meta/keys.json",
+                restored_keys
+            );
+        }
         self.pool.hydrate_r2_catalog_if_empty().await
+    }
+
+    pub async fn sync_keys_to_r2(&self) -> Result<bool, String> {
+        self.pool.sync_keys_to_r2(&self.auth).await
     }
 
     pub fn spawn_r2_sync_worker(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         #[cfg(feature = "cloud-r2")]
-        self.pool.spawn_r2_sync_worker(shutdown);
+        self.pool
+            .spawn_r2_sync_worker_with_auth(shutdown, Some(Arc::clone(&self.auth)));
         #[cfg(not(feature = "cloud-r2"))]
         let _ = shutdown;
     }

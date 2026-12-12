@@ -320,6 +320,21 @@ impl R2Config {
     }
 
     #[inline]
+    pub fn meta_key(&self, file_name: &str) -> String {
+        let clean = file_name.trim_start_matches('/');
+        if self.prefix.is_empty() {
+            format!("__meta/{}", clean)
+        } else {
+            format!("{}/__meta/{}", self.prefix, clean)
+        }
+    }
+
+    #[inline]
+    pub fn keys_meta_key(&self) -> String {
+        self.meta_key("keys.json")
+    }
+
+    #[inline]
     pub fn root_list_prefix(&self) -> String {
         if self.prefix.is_empty() {
             String::new()
@@ -729,6 +744,19 @@ impl R2Client {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         Ok(etag)
+    }
+
+    pub async fn sync_keys_bytes(&self, payload: Vec<u8>) -> Result<(), R2Error> {
+        let key = self.config.keys_meta_key();
+        let _ = self
+            .put_object(&key, payload, "application/json", PutCondition::None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_keys_bytes(&self) -> Result<Option<Vec<u8>>, R2Error> {
+        let key = self.config.keys_meta_key();
+        Ok(self.get_object(&key).await?.map(|(bytes, _)| bytes))
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<(), R2Error> {
@@ -1480,8 +1508,10 @@ mod tests {
         headers: HashMap<String, String>,
     }
 
+    type MockS3Response = (u16, Vec<(String, String)>, Vec<u8>);
+
     fn spawn_mock_s3(
-        responses: Vec<(u16, Vec<(String, String)>, Vec<u8>)>,
+        responses: Vec<MockS3Response>,
     ) -> (String, std::thread::JoinHandle<Vec<RecordedRequest>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
         let port = listener.local_addr().unwrap().port();
@@ -1762,5 +1792,51 @@ mod tests {
         assert_eq!(reqs[0].headers.get("if-match").map(String::as_str), Some("\"stale\""));
         assert!(!reqs[1].headers.contains_key("if-match"));
         assert!(!reqs[1].headers.contains_key("if-none-match"));
+    }
+
+    #[tokio::test]
+    async fn test_meta_keys_key_layout_and_sync_fetch() {
+        let with_prefix = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[("SUTRA_R2_PREFIX", "cluster-a")],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(with_prefix.keys_meta_key(), "cluster-a/__meta/keys.json");
+
+        let no_prefix = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[("SUTRA_R2_PREFIX", "")],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(no_prefix.keys_meta_key(), "__meta/keys.json");
+
+        let sample_payload = br#"{"version":1,"keys":[]}"#.to_vec();
+        let (origin, server) = spawn_mock_s3(vec![
+            (200, vec![("ETag".into(), "\"k1\"".into())], Vec::new()),
+            (200, vec![("ETag".into(), "\"k1\"".into())], sample_payload.clone()),
+        ]);
+        let client = client_for(&origin, true);
+        assert_eq!(client.config().keys_meta_key(), "prod/__meta/keys.json");
+
+        client
+            .sync_keys_bytes(sample_payload.clone())
+            .await
+            .expect("sync_keys_bytes should upload to __meta/keys.json");
+        let fetched = client
+            .fetch_keys_bytes()
+            .await
+            .expect("fetch_keys_bytes should succeed");
+        assert_eq!(fetched.as_deref(), Some(sample_payload.as_slice()));
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path, "/test-bucket/prod/__meta/keys.json");
+        assert!(!reqs[0].headers.contains_key("if-none-match"));
+        assert!(!reqs[0].headers.contains_key("if-match"));
+        assert_eq!(reqs[1].method, "GET");
+        assert_eq!(reqs[1].path, "/test-bucket/prod/__meta/keys.json");
     }
 }

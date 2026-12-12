@@ -1507,22 +1507,30 @@ async fn route_request(
                 expires_at,
             };
             match service.auth_registry().create_key(spec) {
-                Ok((raw_secret, view)) => HttpResponse::json(
-                    201,
-                    &serde_json::json!({
-                        "api_key": raw_secret,
-                        "key_id": view.key_id,
-                        "key_prefix": view.key_prefix,
-                        "role": view.role,
-                        "collections": view.collections,
-                        "prefixes": view.prefixes,
-                        "tenant_namespace": view.tenant_namespace,
-                        "max_qps": view.max_qps,
-                        "max_docs": view.max_docs,
-                        "max_collections": view.max_collections,
-                        "expires_at": view.expires_at,
-                    }),
-                ),
+                Ok((raw_secret, view)) => {
+                    if let Err(e) = service.sync_keys_to_r2().await {
+                        eprintln!(
+                            "[SutraDB] Warning: failed to sync keys.json to R2 after key create: {}",
+                            e
+                        );
+                    }
+                    HttpResponse::json(
+                        201,
+                        &serde_json::json!({
+                            "api_key": raw_secret,
+                            "key_id": view.key_id,
+                            "key_prefix": view.key_prefix,
+                            "role": view.role,
+                            "collections": view.collections,
+                            "prefixes": view.prefixes,
+                            "tenant_namespace": view.tenant_namespace,
+                            "max_qps": view.max_qps,
+                            "max_docs": view.max_docs,
+                            "max_collections": view.max_collections,
+                            "expires_at": view.expires_at,
+                        }),
+                    )
+                }
                 Err(e) => status_to_http(sutra_err_to_status(e)),
             }
         }
@@ -1542,13 +1550,21 @@ async fn route_request(
                 return resp;
             }
             match service.auth_registry().revoke_key(key_id) {
-                Ok(true) => HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "deleted": true,
-                        "key_id": key_id,
-                    }),
-                ),
+                Ok(true) => {
+                    if let Err(e) = service.sync_keys_to_r2().await {
+                        eprintln!(
+                            "[SutraDB] Warning: failed to sync keys.json to R2 after key revoke: {}",
+                            e
+                        );
+                    }
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "deleted": true,
+                            "key_id": key_id,
+                        }),
+                    )
+                }
                 Ok(false) => HttpResponse::error(404, format!("Key '{}' not found", key_id)),
                 Err(e) => status_to_http(sutra_err_to_status(e)),
             }
@@ -2854,5 +2870,264 @@ mod tests {
             ),
             (None, true)
         );
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    #[tokio::test]
+    async fn admin_keys_r2_sync_and_startup_auto_restore_end_to_end() {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use crate::grpc::auth::AuthConfig;
+        use crate::grpc::service::SutraGrpcService;
+        use crate::storage::r2_sync::{R2Client, R2Config};
+
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock s3");
+        listener.set_nonblocking(true).expect("set_nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{}", port);
+
+        let store_srv = Arc::clone(&store);
+        let stop_srv = Arc::clone(&stop);
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let n = match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
+                        let mut lines = head.split("\r\n");
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let target = parts.next().unwrap_or("").to_string();
+                        let (path, query) = target
+                            .split_once('?')
+                            .map(|(p, q)| (p.to_string(), q.to_string()))
+                            .unwrap_or_else(|| (target.clone(), String::new()));
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + content_len {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let body = &buf[header_end..buf.len().min(header_end + content_len)];
+                        let key = path.trim_start_matches('/').to_string();
+
+                        let (status, reason, ctype, resp_body) = match method.as_str() {
+                            "PUT" => {
+                                store_srv.lock().unwrap().insert(key, body.to_vec());
+                                (200, "OK", "text/plain", Vec::new())
+                            }
+                            "GET" if query.contains("list-type=2") => {
+                                let xml = b"<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListBucketResult>".to_vec();
+                                (200, "OK", "application/xml", xml)
+                            }
+                            "GET" => {
+                                if let Some(found) = store_srv.lock().unwrap().get(&key).cloned() {
+                                    (200, "OK", "application/json", found)
+                                } else {
+                                    (404, "Not Found", "text/plain", b"NoSuchKey".to_vec())
+                                }
+                            }
+                            _ => (405, "Method Not Allowed", "text/plain", Vec::new()),
+                        };
+
+                        let resp_head = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: \"mock-etag\"\r\nConnection: close\r\n\r\n",
+                            status,
+                            reason,
+                            ctype,
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp_head.as_bytes());
+                        if !resp_body.is_empty() {
+                            let _ = stream.write_all(&resp_body);
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let admin_secret = "sk_sutra_cluster_admin_secret_for_test_12345";
+        let auth_cfg = AuthConfig::from_parts(Some(admin_secret), None).unwrap();
+
+        let make_r2 = |auto_restore: bool| {
+            R2Client::new(R2Config {
+                origin: origin.clone(),
+                host_header: format!("127.0.0.1:{}", port),
+                base_path: String::new(),
+                bucket: "test-bucket".into(),
+                access_key_id: "test-ak".into(),
+                secret_access_key: "test-sk".into(),
+                prefix: "prod".into(),
+                region: "auto".into(),
+                auto_restore,
+                sync_interval_secs: 60,
+                conditional_writes: true,
+            })
+            .unwrap()
+        };
+
+        let send = |svc: &SutraGrpcService,
+                    method: &str,
+                    target: &str,
+                    bearer: &str,
+                    body: Option<serde_json::Value>| {
+            let mut headers = HashMap::new();
+            headers.insert("authorization".into(), format!("Bearer {}", bearer));
+            let body_bytes = body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default();
+            let req = super::HttpRequest {
+                method: method.into(),
+                target: target.into(),
+                version: "HTTP/1.1".into(),
+                headers,
+                body: body_bytes,
+            };
+            let svc_clone = svc.clone();
+            async move {
+                let mut audit = super::RequestAudit::new("req-test".into());
+                super::route_request(&svc_clone, req, &mut audit).await
+            }
+        };
+
+        // Node 1: create two keys via POST /admin/keys, then revoke second via DELETE /admin/keys/{id}
+        let dir1 = tempfile::tempdir().unwrap();
+        let svc1 = SutraGrpcService::with_auth_and_r2(
+            Some(dir1.path().to_path_buf()),
+            auth_cfg.clone(),
+            Some(make_r2(false)),
+        );
+
+        let r1 = send(
+            &svc1,
+            "POST",
+            "/admin/keys",
+            admin_secret,
+            Some(serde_json::json!({
+                "role": "admin",
+                "tenant_namespace": "t_keep",
+                "prefixes": ["t_keep_"]
+            })),
+        )
+        .await;
+        assert_eq!(r1.status_code, 201);
+        let j1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+        let keep_secret = j1["api_key"].as_str().unwrap().to_string();
+        let keep_id = j1["key_id"].as_str().unwrap().to_string();
+
+        let r2 = send(
+            &svc1,
+            "POST",
+            "/admin/keys",
+            admin_secret,
+            Some(serde_json::json!({
+                "role": "admin",
+                "tenant_namespace": "t_revoke",
+                "prefixes": ["t_revoke_"]
+            })),
+        )
+        .await;
+        assert_eq!(r2.status_code, 201);
+        let j2: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+        let revoke_secret = j2["api_key"].as_str().unwrap().to_string();
+        let revoke_id = j2["key_id"].as_str().unwrap().to_string();
+
+        let r_del = send(
+            &svc1,
+            "DELETE",
+            &format!("/admin/keys/{}", revoke_id),
+            admin_secret,
+            None,
+        )
+        .await;
+        assert_eq!(r_del.status_code, 200);
+
+        // Verify mock S3 holds prod/__meta/keys.json with only keep_id
+        let remote_bytes = store
+            .lock()
+            .unwrap()
+            .get("test-bucket/prod/__meta/keys.json")
+            .cloned()
+            .expect("R2 should contain prod/__meta/keys.json");
+        let remote_json: serde_json::Value = serde_json::from_slice(&remote_bytes).unwrap();
+        let remote_ids: Vec<&str> = remote_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|k| k["key_id"].as_str())
+            .collect();
+        assert_eq!(remote_ids, vec![keep_id.as_str()]);
+
+        // Node 2: empty data_dir with SUTRA_R2_AUTO_RESTORE=true restores keys.json at startup
+        let dir2 = tempfile::tempdir().unwrap();
+        assert!(!dir2.path().join("keys.json").exists());
+        let svc2 = SutraGrpcService::with_auth_and_r2(
+            Some(dir2.path().to_path_buf()),
+            auth_cfg.clone(),
+            Some(make_r2(true)),
+        );
+        let _ = svc2.hydrate_r2_catalog_if_empty().await;
+        assert!(dir2.path().join("keys.json").is_file());
+
+        let ok_resp = send(&svc2, "GET", "/collections", &keep_secret, None).await;
+        assert_eq!(ok_resp.status_code, 200);
+        let denied_resp = send(&svc2, "GET", "/collections", &revoke_secret, None).await;
+        assert_eq!(denied_resp.status_code, 401);
+
+        // Node 3: pre-existing local keys.json must NOT be overwritten when SUTRA_R2_AUTO_RESTORE=true
+        let dir3 = tempfile::tempdir().unwrap();
+        let local_sentinel = r#"{"version":1,"keys":[]}"#;
+        std::fs::write(dir3.path().join("keys.json"), local_sentinel).unwrap();
+        let svc3 = SutraGrpcService::with_auth_and_r2(
+            Some(dir3.path().to_path_buf()),
+            auth_cfg,
+            Some(make_r2(true)),
+        );
+        let _ = svc3.hydrate_r2_catalog_if_empty().await;
+        assert_eq!(
+            std::fs::read_to_string(dir3.path().join("keys.json")).unwrap(),
+            local_sentinel
+        );
+        let rejected_when_local_empty =
+            send(&svc3, "GET", "/collections", &keep_secret, None).await;
+        assert_eq!(rejected_when_local_empty.status_code, 401);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv_handle.join();
     }
 }
