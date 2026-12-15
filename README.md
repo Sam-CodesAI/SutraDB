@@ -101,6 +101,20 @@ docker run -d --name sutradb -p 8765:8765 -p 50051:50051 -v sutra_data:/data sam
 
 ---
 
+## AI Agent Memory & MCP (`npx -y sutradb-mcp`)
+
+Give Claude Desktop, Cursor, Windsurf, or custom LangChain / Vercel AI SDK agents persistent long-term memory with **Hybrid BM25 + Vector Search** (never misses exact IDs like `sk-stg-0041`) and **Native Time-Decay RRF** (newer preferences automatically outrank stale ones)—running **$0 locally** or synced to **SutraDB Cloud**.
+
+```bash
+# Instant MCP server (stdio transport, zero Docker or API keys needed)
+npx -y sutradb-mcp
+```
+
+- **MCP Server Package:** [`packages/sutradb-mcp`](./packages/sutradb-mcp) (`sutradb-mcp` on npm — tools: `remember`, `recall`, `forget`, `memory_status`)
+- **Python & Node.js Agent Starters:** [`examples/agent-memory-starter`](./examples/agent-memory-starter) (`agent_memory.py` + `agent_memory.mjs`, plus 10-line LangChain & Vercel AI SDK snippets)
+
+---
+
 ## Verified Large-Scale & Comparison Benchmarks
 
 ### SutraDB v6.0.1 Large-Scale Proof (`250,000 × 768d` — `732.4 MiB` Raw FP32)
