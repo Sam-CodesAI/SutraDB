@@ -1,0 +1,54 @@
+{
+  "name": "sutradb-mcp",
+  "version": "0.1.0",
+  "description": "Model Context Protocol (MCP) server for SutraDB — persistent hybrid vector + BM25 memory for Claude Desktop, Cursor, and Windsurf in Local ($0) or SutraDB Cloud mode.",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "sutradb-mcp": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "sutradb",
+    "vector-database",
+    "agent-memory",
+    "hybrid-search",
+    "bm25",
+    "time-decay",
+    "claude-desktop",
+    "cursor",
+    "windsurf"
+  ],
+  "author": "Samarth Nimangre <samarthknimangre@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sam-CodesAI/SutraDB.git",
+    "directory": "packages/sutradb-mcp"
+  },
+  "homepage": "https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/Sam-CodesAI/SutraDB/issues"
+  },
+  "dependencies": {
+    "sutradb-core": "^6.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

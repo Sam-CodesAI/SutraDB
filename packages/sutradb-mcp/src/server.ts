@@ -1,0 +1,440 @@
+import * as fs from "fs";
+import * as path from "path";
+import type { ForgetInput, MemoryStore, RecallInput, RememberInput } from "./store";
+
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const FALLBACK_PROTOCOL_VERSION = "2024-11-05";
+
+export type JsonRpcId = string | number | null;
+
+export interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id?: JsonRpcId;
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+}
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(__dirname, "..", "package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fallback if package.json isn't adjacent in a custom bundle.
+  }
+  return "0.1.0";
+}
+
+export const MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: "remember",
+    description:
+      "Persist a memory in SutraDB with dense + BM25 hybrid indexing and automatic created_at epoch timestamp.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["text"],
+      properties: {
+        text: {
+          type: "string",
+          description: "Memory text content to embed, index with BM25, and store.",
+        },
+        id: {
+          type: "string",
+          description: "Optional deterministic memory ID (defaults to a random UUID).",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional string tags stored inside metadata.tags for filtering.",
+        },
+        metadata: {
+          type: "object",
+          description: "Optional JSON metadata object associated with the memory.",
+        },
+        collection: {
+          type: "string",
+          description: "Target memory collection name (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+  {
+    name: "recall",
+    description:
+      "Search memories using SutraDB hybrid Dense + BM25 RRF fusion with optional metadata filtering and exponential recency decay.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["query"],
+      properties: {
+        query: {
+          type: "string",
+          description: "Natural language or keyword search query.",
+        },
+        top_k: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of memories to return (default 5).",
+        },
+        filter: {
+          type: "object",
+          description:
+            "Optional SutraDB metadata filter (e.g. {\"tags\":{\"$contains\":\"auth\"}} or {\"created_at\":{\"$gte\":1700000000}}).",
+        },
+        recency_half_life_days: {
+          type: "number",
+          exclusiveMinimum: 0,
+          description:
+            "Optional exponential time-decay half-life in days using metadata.created_at via native RRF time_decay.",
+        },
+        collection: {
+          type: "string",
+          description: "Collection name to query (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+  {
+    name: "forget",
+    description: "Delete a stored memory by its document ID from a SutraDB collection.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["id"],
+      properties: {
+        id: {
+          type: "string",
+          description: "Document ID of the memory to delete.",
+        },
+        collection: {
+          type: "string",
+          description: "Collection name containing the memory (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+  {
+    name: "memory_status",
+    description:
+      "Report active SutraDB MCP storage mode (local or cloud), resolved collection name, and document count.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        collection: {
+          type: "string",
+          description: "Collection name to inspect (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+];
+
+function asObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function asNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function asOptionalString(value: unknown, label: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a string`);
+  }
+  return value;
+}
+
+function parseRememberArgs(raw: unknown): RememberInput {
+  const obj = raw === undefined ? {} : asObject(raw, "arguments");
+  const text = asNonEmptyString(obj.text, "text");
+  const id = asOptionalString(obj.id, "id");
+  const collection = asOptionalString(obj.collection, "collection");
+
+  let tags: string[] | undefined;
+  if (obj.tags !== undefined && obj.tags !== null) {
+    if (!Array.isArray(obj.tags) || !obj.tags.every((t) => typeof t === "string")) {
+      throw new Error("tags must be an array of strings");
+    }
+    tags = obj.tags;
+  }
+
+  let metadata: Record<string, unknown> | undefined;
+  if (obj.metadata !== undefined && obj.metadata !== null) {
+    metadata = asObject(obj.metadata, "metadata");
+  }
+
+  return { text, id, tags, metadata, collection };
+}
+
+function parseRecallArgs(raw: unknown): RecallInput {
+  const obj = raw === undefined ? {} : asObject(raw, "arguments");
+  const query = asNonEmptyString(obj.query, "query");
+  const collection = asOptionalString(obj.collection, "collection");
+
+  let topK: number | undefined;
+  if (obj.top_k !== undefined && obj.top_k !== null) {
+    if (
+      typeof obj.top_k !== "number" ||
+      !Number.isInteger(obj.top_k) ||
+      obj.top_k < 1 ||
+      obj.top_k > 100
+    ) {
+      throw new Error("top_k must be an integer between 1 and 100");
+    }
+    topK = obj.top_k;
+  }
+
+  let filter: Record<string, unknown> | undefined;
+  if (obj.filter !== undefined && obj.filter !== null) {
+    filter = asObject(obj.filter, "filter");
+  }
+
+  let recencyHalfLifeDays: number | undefined;
+  if (obj.recency_half_life_days !== undefined && obj.recency_half_life_days !== null) {
+    if (
+      typeof obj.recency_half_life_days !== "number" ||
+      !Number.isFinite(obj.recency_half_life_days) ||
+      obj.recency_half_life_days <= 0
+    ) {
+      throw new Error("recency_half_life_days must be a finite number > 0");
+    }
+    recencyHalfLifeDays = obj.recency_half_life_days;
+  }
+
+  return {
+    query,
+    top_k: topK,
+    filter,
+    recency_half_life_days: recencyHalfLifeDays,
+    collection,
+  };
+}
+
+function parseForgetArgs(raw: unknown): ForgetInput {
+  const obj = raw === undefined ? {} : asObject(raw, "arguments");
+  const id = asNonEmptyString(obj.id, "id").trim();
+  const collection = asOptionalString(obj.collection, "collection");
+  return { id, collection };
+}
+
+function parseStatusArgs(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = asObject(raw, "arguments");
+  return asOptionalString(obj.collection, "collection");
+}
+
+function toolSuccess(payload: unknown) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+    isError: false,
+  };
+}
+
+function toolFailure(message: string) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: message,
+      },
+    ],
+    isError: true,
+  };
+}
+
+export class SutraMcpServer {
+  private readonly store: MemoryStore;
+  private readonly version: string;
+
+  constructor(store: MemoryStore) {
+    this.store = store;
+    this.version = readPackageVersion();
+  }
+
+  async handleRawMessage(raw: unknown): Promise<JsonRpcResponse | null> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request: expected JSON object" },
+      };
+    }
+
+    const msg = raw as Record<string, unknown>;
+    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+    const id: JsonRpcId =
+      typeof msg.id === "string" || typeof msg.id === "number" || msg.id === null ? msg.id : null;
+
+    if (msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method) {
+      if (!hasId) return null;
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32600, message: "Invalid Request: expected jsonrpc '2.0' and method" },
+      };
+    }
+
+    // Notifications carry no id and must never emit a response on stdout.
+    if (!hasId) {
+      return null;
+    }
+
+    try {
+      const result = await this.dispatchMethod(msg.method, msg.params);
+      return { jsonrpc: "2.0", id, result };
+    } catch (err) {
+      if (err instanceof RpcMethodError) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: err.code, message: err.message },
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32603, message },
+      };
+    }
+  }
+
+  private async dispatchMethod(method: string, params: unknown): Promise<unknown> {
+    switch (method) {
+      case "initialize": {
+        const reqParams =
+          params && typeof params === "object" && !Array.isArray(params)
+            ? (params as Record<string, unknown>)
+            : {};
+        const requestedVer =
+          typeof reqParams.protocolVersion === "string" ? reqParams.protocolVersion : "";
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVer)
+          ? requestedVer
+          : FALLBACK_PROTOCOL_VERSION;
+
+        return {
+          protocolVersion,
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: {
+            name: "sutradb-mcp",
+            version: this.version,
+          },
+        };
+      }
+
+      case "ping":
+        return {};
+
+      case "tools/list":
+        return { tools: MCP_TOOLS };
+
+      case "tools/call": {
+        const callParams = asObject(params, "params");
+        if (typeof callParams.name !== "string" || !callParams.name.trim()) {
+          throw new RpcMethodError(-32602, "Invalid params: 'name' must be a non-empty string");
+        }
+        return this.executeTool(callParams.name, callParams.arguments);
+      }
+
+      default:
+        throw new RpcMethodError(-32601, `Method not found: ${method}`);
+    }
+  }
+
+  private async executeTool(name: string, args: unknown): Promise<unknown> {
+    switch (name) {
+      case "remember": {
+        try {
+          const parsed = parseRememberArgs(args);
+          const out = await this.store.remember(parsed);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "recall": {
+        try {
+          const parsed = parseRecallArgs(args);
+          const out = await this.store.recall(parsed);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "forget": {
+        try {
+          const parsed = parseForgetArgs(args);
+          const out = await this.store.forget(parsed);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "memory_status": {
+        try {
+          const col = parseStatusArgs(args);
+          const out = await this.store.memoryStatus(col);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      default:
+        throw new RpcMethodError(-32602, `Unknown tool: ${name}`);
+    }
+  }
+}
+
+class RpcMethodError extends Error {
+  readonly code: number;
+
+  constructor(code: number, message: string) {
+    super(message);
+    this.code = code;
+  }
+}

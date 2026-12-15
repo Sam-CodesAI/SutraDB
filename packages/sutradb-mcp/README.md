@@ -1,0 +1,152 @@
+# sutradb-mcp
+
+Model Context Protocol (`stdio`) memory server for **SutraDB** — persistent **Hybrid Vector + BM25 + Time-Decay RRF** agent memory powered by `sutradb-core`.
+
+- **Zero-Cost Local Mode (default):** Runs in-process via embedded `sutradb-core` (Rust + N-API), persisting memories to `SUTRA_DATA_DIR` (defaults to `~/.sutradb/mcp-memory`). Zero Docker, zero API keys, and zero external DB required.
+- **SutraDB Cloud Mode:** Set `SUTRA_URL` + `SUTRA_API_KEY` (and optional `SUTRA_NAMESPACE`) to switch seamlessly to your multi-tenant SutraDB Cloud workspace with Backblaze B2 / Cloudflare R2 durability.
+- **Zero-Friction Embeddings:** Uses `GEMINI_API_KEY` (`gemini-embedding-001`) or `OPENAI_API_KEY` (`text-embedding-3-small`) when present, or runs 100% offline with BM25 + deterministic feature-hashing vectors when no embedding key is configured.
+
+---
+
+## Tools Exposed
+
+| Tool | Description |
+| :--- | :--- |
+| `remember` | Stores `text`, optional `id`, `tags`, `metadata`, `collection` (`agent_memory`), auto-stamping `created_at` epoch seconds. |
+| `recall` | Hybrid Dense + BM25 RRF search (`query`, `top_k`, optional `filter`, `recency_half_life_days` via native `time_decay`). |
+| `forget` | Deletes a memory by `id` from the collection. |
+| `memory_status` | Reports active mode (`local` or `cloud`), resolved collection name, dimension, embedding provider, and document count. |
+
+---
+
+## Claude Desktop (`claude_desktop_config.json`)
+
+- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+
+### Local `$0` Mode (Zero Keys Required)
+
+```json
+{
+  "mcpServers": {
+    "sutradb-memory": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"],
+      "env": {
+        "SUTRA_DATA_DIR": "~/.sutradb/mcp-memory"
+      }
+    }
+  }
+}
+```
+
+### SutraDB Cloud Mode
+
+```json
+{
+  "mcpServers": {
+    "sutradb-memory": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"],
+      "env": {
+        "SUTRA_URL": "https://sutradb.onrender.com",
+        "SUTRA_API_KEY": "sk_sutra_your_api_key",
+        "SUTRA_NAMESPACE": "t_your_workspace"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Cursor (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
+
+### Local `$0` Mode
+
+```json
+{
+  "mcpServers": {
+    "sutradb": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"]
+    }
+  }
+}
+```
+
+### SutraDB Cloud Mode (with Optional Gemini / OpenAI Embeddings)
+
+```json
+{
+  "mcpServers": {
+    "sutradb": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"],
+      "env": {
+        "SUTRA_URL": "https://sutradb.onrender.com",
+        "SUTRA_API_KEY": "sk_sutra_your_api_key",
+        "SUTRA_NAMESPACE": "t_your_workspace",
+        "GEMINI_API_KEY": "your_optional_gemini_api_key"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Windsurf (`~/.codeium/windsurf/mcp_config.json`)
+
+### Local `$0` Mode
+
+```json
+{
+  "mcpServers": {
+    "sutradb": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"],
+      "env": {
+        "SUTRA_DATA_DIR": "~/.sutradb/mcp-memory"
+      }
+    }
+  }
+}
+```
+
+### SutraDB Cloud Mode
+
+```json
+{
+  "mcpServers": {
+    "sutradb": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"],
+      "env": {
+        "SUTRA_URL": "https://sutradb.onrender.com",
+        "SUTRA_API_KEY": "sk_sutra_your_api_key",
+        "SUTRA_NAMESPACE": "t_your_workspace",
+        "OPENAI_API_KEY": "your_optional_openai_api_key"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SUTRA_DATA_DIR` | `~/.sutradb/mcp-memory` | Local embedded persistence directory (Local mode). |
+| `SUTRA_URL` | — | SutraDB Server URL; enables Cloud mode when paired with `SUTRA_API_KEY`. |
+| `SUTRA_API_KEY` | — | `sk_sutra_...` Bearer token sent via `Authorization: Bearer`. |
+| `SUTRA_NAMESPACE` | — | Automatically prefixes collection names (`<namespace>_<collection>`) in Cloud mode. |
+| `SUTRA_COLLECTION` | `agent_memory` | Default collection name when `collection` tool parameter is omitted. |
+| `GEMINI_API_KEY` | — | Optional Gemini dense embeddings (`gemini-embedding-001`, 768d default). |
+| `OPENAI_API_KEY` | — | Optional OpenAI dense embeddings (`text-embedding-3-small`, 1536d default). |
+| `SUTRA_EMBEDDING_PROVIDER` | Auto | Force `gemini`, `openai`, or `fallback`. |
+| `SUTRA_EMBEDDING_DIM` | `384` / `768` / `1536` | Override embedding output dimensionality. |
+| `SUTRA_EMBEDDING_MODEL` | Provider default | Override Gemini or OpenAI embedding model ID. |
+| `SUTRADB_MCP_DEBUG` | `0` | Set `1` for diagnostic logs on `stderr` (`stdout` remains strict JSON-RPC). |
