@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use tokio::sync::{watch, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tonic::Status;
 
-use crate::collection::{NativeCollection, NativeDocument};
+use crate::collection::{NativeCollection, NativeDocument, UpsertDocMeta};
 use crate::fusion::TimeDecayConfig;
 use crate::grpc::auth::{ApiKeyPolicy, CreateKeySpec, HttpAuthError, Role};
 use crate::grpc::metrics::{classify_query_mode, MetricsRegistry};
@@ -43,6 +43,7 @@ struct RequestAudit {
     req_id: String,
     key_id: Option<String>,
     tenant: Option<String>,
+    agent_id: Option<String>,
 }
 
 impl RequestAudit {
@@ -51,6 +52,7 @@ impl RequestAudit {
             req_id,
             key_id: None,
             tenant: None,
+            agent_id: None,
         }
     }
 
@@ -58,6 +60,7 @@ impl RequestAudit {
         if let Some(p) = policy {
             self.key_id = Some(p.key_id.clone());
             self.tenant = p.tenant_namespace.clone();
+            self.agent_id = p.agent_id.clone();
         }
     }
 }
@@ -233,6 +236,7 @@ fn emit_json_access_log(
         "req_id": audit.req_id,
         "key_id": audit.key_id,
         "tenant": audit.tenant,
+        "agent_id": audit.agent_id,
         "method": method,
         "path": path,
         "status": status,
@@ -1476,24 +1480,84 @@ async fn route_request(
                 }
                 _ => None,
             };
-            let expires_at = match (obj.get("expires_at"), obj.get("ttl_secs")) {
-                (Some(v), _) if !v.is_null() => {
-                    let Some(ts) = v.as_u64() else {
-                        return HttpResponse::error(400, "'expires_at' must be a Unix epoch timestamp");
+            let agent_id = match obj.get("agent_id") {
+                Some(v) if !v.is_null() => {
+                    let Some(s) = v.as_str() else {
+                        return HttpResponse::error(400, "'agent_id' must be a string");
                     };
-                    Some(ts)
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return HttpResponse::error(400, "'agent_id' must not be empty");
+                    }
+                    Some(trimmed.to_string())
                 }
-                (_, Some(v)) if !v.is_null() => {
-                    let Some(ttl) = v.as_u64() else {
-                        return HttpResponse::error(400, "'ttl_secs' must be a non-negative integer");
-                    };
+                _ => None,
+            };
+
+            let parse_u64_opt = |field: &str| -> Result<Option<u64>, HttpResponse> {
+                match obj.get(field) {
+                    Some(v) if !v.is_null() => v.as_u64().map(Some).ok_or_else(|| {
+                        HttpResponse::error(400, format!("'{}' must be a non-negative integer", field))
+                    }),
+                    _ => Ok(None),
+                }
+            };
+            let abs_a = match parse_u64_opt("expires_at") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let abs_b = match parse_u64_opt("expires_at_epoch_s") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let abs_ts = match (abs_a, abs_b) {
+                (Some(a), Some(b)) if a != b => {
+                    return HttpResponse::error(
+                        400,
+                        "'expires_at' and 'expires_at_epoch_s' must match if both are provided",
+                    );
+                }
+                (Some(a), _) => Some(a),
+                (_, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            let rel_a = match parse_u64_opt("ttl_secs") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let rel_b = match parse_u64_opt("expires_in_secs") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let rel_ttl = match (rel_a, rel_b) {
+                (Some(a), Some(b)) if a != b => {
+                    return HttpResponse::error(
+                        400,
+                        "'ttl_secs' and 'expires_in_secs' must match if both are provided",
+                    );
+                }
+                (Some(a), _) => Some(a),
+                (_, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            let expires_at = match (abs_ts, rel_ttl) {
+                (Some(_), Some(_)) => {
+                    return HttpResponse::error(
+                        400,
+                        "Specify only one of expires_at/expires_at_epoch_s or ttl_secs/expires_in_secs",
+                    );
+                }
+                (Some(ts), None) => Some(ts),
+                (None, Some(ttl)) => {
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     Some(now.saturating_add(ttl))
                 }
-                _ => None,
+                (None, None) => None,
             };
 
             let spec = CreateKeySpec {
@@ -1505,6 +1569,7 @@ async fn route_request(
                 max_docs,
                 max_collections,
                 expires_at,
+                agent_id,
             };
             match service.auth_registry().create_key(spec) {
                 Ok((raw_secret, view)) => {
@@ -1528,6 +1593,7 @@ async fn route_request(
                             "max_docs": view.max_docs,
                             "max_collections": view.max_collections,
                             "expires_at": view.expires_at,
+                            "agent_id": view.agent_id,
                         }),
                     )
                 }
@@ -2024,10 +2090,22 @@ async fn route_request(
                 Err(resp) => return resp,
             };
 
+            let mut batch_ttl_secs: Option<u64> = None;
             let raw_docs: Vec<Value> = match body {
                 Value::Array(arr) => arr,
                 Value::Object(mut obj) => {
                     if let Some(docs_val) = obj.remove("documents") {
+                        if let Some(v) = obj.remove("ttl_secs") {
+                            if !v.is_null() {
+                                let Some(ttl) = v.as_u64() else {
+                                    return HttpResponse::error(
+                                        400,
+                                        "'ttl_secs' must be a non-negative integer",
+                                    );
+                                };
+                                batch_ttl_secs = Some(ttl);
+                            }
+                        }
                         match docs_val {
                             Value::Array(arr) => arr,
                             _ => return HttpResponse::error(400, "'documents' must be an array"),
@@ -2051,6 +2129,7 @@ async fn route_request(
 
             let mut native_docs = Vec::with_capacity(raw_docs.len());
             let mut vectors = Vec::with_capacity(raw_docs.len());
+            let mut upsert_opts = Vec::with_capacity(raw_docs.len());
             let batch_len = raw_docs.len();
 
             for item in raw_docs {
@@ -2136,6 +2215,55 @@ async fn route_request(
                     None => None,
                 };
 
+                let doc_ttl_secs = match d_obj.get("ttl_secs") {
+                    Some(v) if !v.is_null() => match v.as_u64() {
+                        Some(ttl) => Some(ttl),
+                        None => {
+                            return HttpResponse::error(
+                                400,
+                                "Document 'ttl_secs' must be a non-negative integer",
+                            )
+                        }
+                    },
+                    _ => batch_ttl_secs,
+                };
+                let supersedes_id = match d_obj.get("supersedes_id") {
+                    Some(v) if !v.is_null() => match v.as_str() {
+                        Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        Some(_) => {
+                            return HttpResponse::error(
+                                400,
+                                "Document 'supersedes_id' cannot be empty",
+                            )
+                        }
+                        None => {
+                            return HttpResponse::error(
+                                400,
+                                "Document 'supersedes_id' must be a string",
+                            )
+                        }
+                    },
+                    _ => None,
+                };
+                let logical_key = match d_obj.get("logical_key") {
+                    Some(v) if !v.is_null() => match v.as_str() {
+                        Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        Some(_) => {
+                            return HttpResponse::error(
+                                400,
+                                "Document 'logical_key' cannot be empty",
+                            )
+                        }
+                        None => {
+                            return HttpResponse::error(
+                                400,
+                                "Document 'logical_key' must be a string",
+                            )
+                        }
+                    },
+                    _ => None,
+                };
+
                 native_docs.push(NativeDocument {
                     id,
                     namespace,
@@ -2145,14 +2273,37 @@ async fn route_request(
                     colbert_tokens,
                 });
                 vectors.push(vec);
+                upsert_opts.push(UpsertDocMeta {
+                    ttl_secs: doc_ttl_secs,
+                    supersedes_id,
+                    logical_key,
+                });
+            }
+
+            let is_upsert = *action == "upsert";
+            let has_lifecycle_opts = upsert_opts.iter().any(|o| {
+                o.ttl_secs.is_some() || o.supersedes_id.is_some() || o.logical_key.is_some()
+            });
+            if !is_upsert
+                && upsert_opts
+                    .iter()
+                    .any(|o| o.supersedes_id.is_some() || o.logical_key.is_some())
+            {
+                return HttpResponse::error(
+                    400,
+                    "'supersedes_id' and 'logical_key' require POST /collections/{name}/upsert",
+                );
             }
 
             let col_arc = Arc::clone(lease.handle());
             let scoped_ns = policy.as_ref().and_then(|p| p.tenant_namespace.clone());
             let new_docs_delta = {
                 let guard = col_arc.read().await;
+                let incoming_ids: HashSet<&str> =
+                    native_docs.iter().map(|d| d.id.as_str()).collect();
+                let mut retired_ids: HashSet<String> = HashSet::new();
                 let mut delta = 0u64;
-                for d in &native_docs {
+                for (d, opt) in native_docs.iter().zip(upsert_opts.iter()) {
                     if let Some(existing) = guard.get_document_by_id(&d.id) {
                         if let Some(ref ns) = scoped_ns {
                             if existing.namespace.as_deref() != Some(ns.as_str()) {
@@ -2168,8 +2319,33 @@ async fn route_request(
                     } else {
                         delta += 1;
                     }
+                    if let Some(ref sup) = opt.supersedes_id {
+                        if let Some(existing) = guard.get_document_by_id(sup) {
+                            if let Some(ref ns) = scoped_ns {
+                                if existing.namespace.as_deref() != Some(ns.as_str()) {
+                                    return HttpResponse::error(
+                                        403,
+                                        format!(
+                                            "Forbidden: cannot supersede document '{}' belonging to another tenant_namespace",
+                                            sup
+                                        ),
+                                    );
+                                }
+                            }
+                            if !incoming_ids.contains(sup.as_str()) {
+                                retired_ids.insert(sup.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref lk) = opt.logical_key {
+                        for old_id in guard.find_active_ids_by_logical_key(d.namespace.as_deref(), lk) {
+                            if !incoming_ids.contains(old_id.as_str()) {
+                                retired_ids.insert(old_id);
+                            }
+                        }
+                    }
                 }
-                delta
+                delta.saturating_sub(retired_ids.len() as u64)
             };
 
             if let Err(status) = service
@@ -2179,11 +2355,10 @@ async fn route_request(
                 return status_to_http(*status);
             }
 
-            let is_upsert = *action == "upsert";
             let mut col = Arc::clone(&col_arc).write_owned().await;
             let res = tokio::task::spawn_blocking(move || {
-                let total = if is_upsert {
-                    col.upsert(native_docs, vectors)?
+                let total = if is_upsert || has_lifecycle_opts {
+                    col.upsert_with_options(native_docs, vectors, &upsert_opts)?
                 } else {
                     col.insert(native_docs, vectors)?
                 };
@@ -3129,5 +3304,192 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv_handle.join();
+    }
+
+    #[tokio::test]
+    async fn http_per_agent_short_lived_keys_and_upsert_ttl_supersede() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let admin_secret = "sk_sutra_admin_http_2b_test_token_0001";
+        let auth_cfg = crate::grpc::auth::AuthConfig::from_parts(Some(admin_secret), None).unwrap();
+        let svc = SutraGrpcService::with_auth(Some(dir.path().to_path_buf()), auth_cfg);
+        let send = |method: &str, path: &str, token: &str, body: Option<serde_json::Value>| {
+            let svc_ref = &svc;
+            let mut headers = HashMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {}", token));
+            let body_bytes = body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default();
+            let req = HttpRequest {
+                method: method.to_string(),
+                target: path.to_string(),
+                version: "HTTP/1.1".to_string(),
+                headers,
+                body: body_bytes,
+            };
+            async move {
+                let mut audit = RequestAudit::new("req-2b".into());
+                route_request(svc_ref, req, &mut audit).await
+            }
+        };
+
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        // Mint expired per-agent key and active per-agent key
+        let expired_mint = send(
+            "POST",
+            "/admin/keys",
+            admin_secret,
+            Some(serde_json::json!({
+                "role": "admin",
+                "tenant_namespace": "t_mem",
+                "prefixes": ["t_mem_"],
+                "agent_id": "ephemeral-expired",
+                "expires_at_epoch_s": now_s.saturating_sub(5),
+            })),
+        )
+        .await;
+        assert_eq!(expired_mint.status_code, 201);
+        let expired_json: serde_json::Value = serde_json::from_slice(&expired_mint.body).unwrap();
+        let expired_secret = expired_json["api_key"].as_str().unwrap().to_string();
+        assert_eq!(expired_json["agent_id"].as_str(), Some("ephemeral-expired"));
+
+        let active_mint = send(
+            "POST",
+            "/admin/keys",
+            admin_secret,
+            Some(serde_json::json!({
+                "role": "admin",
+                "tenant_namespace": "t_mem",
+                "prefixes": ["t_mem_"],
+                "agent_id": "planner-active",
+                "expires_in_secs": 3600,
+                "max_docs": 2,
+            })),
+        )
+        .await;
+        assert_eq!(active_mint.status_code, 201);
+        let active_json: serde_json::Value = serde_json::from_slice(&active_mint.body).unwrap();
+        let active_secret = active_json["api_key"].as_str().unwrap().to_string();
+        assert_eq!(active_json["agent_id"].as_str(), Some("planner-active"));
+        assert!(active_json["expires_at"].as_u64().unwrap() >= now_s + 3500);
+
+        // Expired agent key gets 401
+        let denied = send("GET", "/collections", &expired_secret, None).await;
+        assert_eq!(denied.status_code, 401);
+
+        // Active agent key lists keys / creates collection / uses upsert with ttl_secs + supersedes_id
+        let list_keys = send("GET", "/admin/keys", admin_secret, None).await;
+        assert_eq!(list_keys.status_code, 200);
+        let keys_body: serde_json::Value = serde_json::from_slice(&list_keys.body).unwrap();
+        assert!(keys_body["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["agent_id"].as_str() == Some("planner-active")));
+
+        let create_resp = send(
+            "POST",
+            "/collections",
+            &active_secret,
+            Some(serde_json::json!({"name": "t_mem_notes", "dimension": 4, "metric": "cosine"})),
+        )
+        .await;
+        assert_eq!(create_resp.status_code, 201);
+
+        // Upsert an immediately-expired doc (ttl_secs = 0) and a permanent doc (at max_docs = 2)
+        let up1 = send(
+            "POST",
+            "/collections/t_mem_notes/upsert",
+            &active_secret,
+            Some(serde_json::json!({
+                "documents": [
+                    {"id": "m_exp", "text": "temp session note", "vector": [1.0, 0.0, 0.0, 0.0], "ttl_secs": 0},
+                    {"id": "m_old", "text": "user prefers tabs", "vector": [1.0, 0.0, 0.0, 0.0], "logical_key": "indent"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(up1.status_code, 200);
+
+        // Query hides m_exp cleanly
+        let q1 = send(
+            "POST",
+            "/collections/t_mem_notes/query",
+            &active_secret,
+            Some(serde_json::json!({"vector": [1.0, 0.0, 0.0, 0.0], "top_k": 5})),
+        )
+        .await;
+        assert_eq!(q1.status_code, 200);
+        let q1_body: serde_json::Value = serde_json::from_slice(&q1.body).unwrap();
+        let ids1: Vec<&str> = q1_body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids1, vec!["m_old"]);
+
+        // Supersede m_old while collection is at max_docs=2 -> net delta is 0, succeeds cleanly
+        let up2 = send(
+            "POST",
+            "/collections/t_mem_notes/upsert",
+            &active_secret,
+            Some(serde_json::json!({
+                "documents": [
+                    {"id": "m_new", "text": "user prefers 4 spaces", "vector": [1.0, 0.0, 0.0, 0.0], "supersedes_id": "m_old"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(up2.status_code, 200);
+
+        let q2 = send(
+            "POST",
+            "/collections/t_mem_notes/query",
+            &active_secret,
+            Some(serde_json::json!({"vector": [1.0, 0.0, 0.0, 0.0], "top_k": 5})),
+        )
+        .await;
+        let q2_body: serde_json::Value = serde_json::from_slice(&q2.body).unwrap();
+        let ids2: Vec<&str> = q2_body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids2, vec!["m_new"]);
+
+        // Cross-tenant supersede must fail with 403 Forbidden
+        let cross_mint = send(
+            "POST",
+            "/admin/keys",
+            admin_secret,
+            Some(serde_json::json!({
+                "role": "admin",
+                "tenant_namespace": "t_other",
+                "prefixes": ["t_mem_"],
+            })),
+        )
+        .await;
+        assert_eq!(cross_mint.status_code, 201);
+        let cross_secret = serde_json::from_slice::<serde_json::Value>(&cross_mint.body).unwrap()
+            ["api_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cross_up = send(
+            "POST",
+            "/collections/t_mem_notes/upsert",
+            &cross_secret,
+            Some(serde_json::json!({
+                "documents": [
+                    {"id": "m_steal", "text": "hijack", "vector": [1.0, 0.0, 0.0, 0.0], "supersedes_id": "m_new"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(cross_up.status_code, 403);
     }
 }

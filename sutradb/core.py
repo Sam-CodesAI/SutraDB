@@ -147,6 +147,9 @@ class Document:
     namespace: Optional[str] = None
     sparse_vector: Optional[Dict[Union[int, str], float]] = None
     colbert_tokens: Optional[List[List[float]]] = None
+    ttl_secs: Optional[int] = None
+    supersedes_id: Optional[str] = None
+    logical_key: Optional[str] = None
 
     def to_dict(self, include_vector: bool = False) -> Dict[str, Any]:
         data: Dict[str, Any] = {
@@ -159,6 +162,12 @@ class Document:
         }
         if include_vector and self.vector is not None:
             data["vector"] = self.vector.tolist() if isinstance(self.vector, np.ndarray) else list(self.vector)
+        if self.ttl_secs is not None:
+            data["ttl_secs"] = self.ttl_secs
+        if self.supersedes_id is not None:
+            data["supersedes_id"] = self.supersedes_id
+        if self.logical_key is not None:
+            data["logical_key"] = self.logical_key
         return data
 
     @classmethod
@@ -172,6 +181,9 @@ class Document:
             namespace=data.get("namespace"),
             sparse_vector=_restore_sparse_vector(data.get("sparse_vector")),
             colbert_tokens=data.get("colbert_tokens"),
+            ttl_secs=data.get("ttl_secs"),
+            supersedes_id=data.get("supersedes_id"),
+            logical_key=data.get("logical_key"),
         )
 
 
@@ -891,10 +903,81 @@ class Collection:
 
     def upsert(
         self,
-        documents: Union[Document, List[Document], Dict[str, Any], List[Dict[str, Any]]],
+        documents: Union[Document, Dict[str, Any], Iterable[Union[Document, Dict[str, Any]]]],
+        vectors: Optional[Union[List[List[float]], np.ndarray]] = None,
+        *,
+        ttl_secs: Optional[int] = None,
     ) -> int:
-        """Idempotent batch insertion or update."""
-        return self.insert(documents)
+        """Idempotent batch insertion or update with optional TTL (`ttl_secs`), `supersedes_id`, and `logical_key`."""
+        if ttl_secs is not None and (isinstance(ttl_secs, bool) or int(ttl_secs) < 0):
+            raise ValueError(f"ttl_secs must be a non-negative integer, got {ttl_secs!r}")
+        if isinstance(documents, (Document, Mapping)):
+            doc_list: List[Union[Document, Dict[str, Any]]] = [documents]  # type: ignore[list-item]
+        elif isinstance(documents, (str, bytes, bytearray)):
+            raise TypeError(f"Unsupported document type: {type(documents)}")
+        elif isinstance(documents, Iterable):
+            doc_list = list(documents)
+        else:
+            raise TypeError(f"Unsupported document type: {type(documents)}")
+
+        n = len(doc_list)
+        if n == 0:
+            if vectors is not None:
+                vec_arr = np.asarray(vectors, dtype=np.float32)
+                if vec_arr.size != 0 or (vec_arr.ndim >= 1 and vec_arr.shape[0] != 0):
+                    raise ValueError(
+                        f"Batch length mismatch: documents=0, vectors={getattr(vectors, 'shape', (len(vectors),))}"
+                    )
+            return self.count()
+
+        prepared = self._validate_and_prepare_docs(doc_list, expect_inline_vectors=(vectors is None))
+        if vectors is not None:
+            vec_matrix = np.asarray(vectors, dtype=np.float32)
+            if vec_matrix.ndim != 2 or vec_matrix.shape != (n, self.dimension):
+                got_shape = vec_matrix.shape if vec_matrix.ndim >= 1 else ()
+                raise ValueError(
+                    f"Vector dimension mismatch: expected ({n}, {self.dimension}), got {got_shape}"
+                )
+            if not np.all(np.isfinite(vec_matrix)):
+                raise ValueError("Vector contains non-finite value (NaN or Inf)")
+        else:
+            vec_matrix = np.vstack(prepared["vec_rows"]).astype(np.float32, copy=False)
+        if not vec_matrix.flags["C_CONTIGUOUS"]:
+            vec_matrix = np.ascontiguousarray(vec_matrix, dtype=np.float32)
+
+        native_docs: List[Dict[str, Any]] = []
+        for idx, raw_doc in enumerate(doc_list):
+            if isinstance(raw_doc, Document):
+                doc_ttl = raw_doc.ttl_secs
+                doc_sup = raw_doc.supersedes_id
+                doc_lk = raw_doc.logical_key
+            else:
+                doc_ttl = raw_doc.get("ttl_secs")
+                doc_sup = raw_doc.get("supersedes_id")
+                doc_lk = raw_doc.get("logical_key")
+            if doc_ttl is not None and (isinstance(doc_ttl, bool) or int(doc_ttl) < 0):
+                raise ValueError(f"Document ttl_secs must be a non-negative integer, got {doc_ttl!r}")
+            entry: Dict[str, Any] = {
+                "id": prepared["ids"][idx],
+                "text": prepared["texts"][idx],
+                "metadata": prepared["metadatas"][idx],
+                "namespace": prepared["namespaces"][idx],
+                "sparse_vector": prepared["sparse_vectors"][idx],
+                "colbert_tokens": prepared["colbert_tokens"][idx],
+            }
+            if doc_ttl is not None:
+                entry["ttl_secs"] = int(doc_ttl)
+            if doc_sup is not None:
+                entry["supersedes_id"] = doc_sup
+            if doc_lk is not None:
+                entry["logical_key"] = doc_lk
+            native_docs.append(entry)
+
+        return self._native.upsert(
+            native_docs,
+            vec_matrix,
+            ttl_secs=int(ttl_secs) if ttl_secs is not None else None,
+        )
 
     def update_metadata(self, doc_id: str, metadata: Dict[str, Any]) -> bool:
         """In-place update of document metadata without copying vectors."""

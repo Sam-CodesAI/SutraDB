@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use _sutradb::bm25::{Analyzer, AnalyzerConfig};
-use _sutradb::collection::{NativeCollection, NativeDocument, NativeSearchResult};
+use _sutradb::collection::{NativeCollection, NativeDocument, NativeSearchResult, UpsertDocMeta};
 use _sutradb::distance::simd::detect_simd_capabilities;
 use _sutradb::distance::Metric;
 use _sutradb::error::SutraError;
@@ -346,6 +346,14 @@ pub struct DocumentInput {
     pub namespace: Option<String>,
     pub sparse_vector: Option<HashMap<String, f64>>,
     pub colbert_tokens: Option<Vec<Vec<f64>>>,
+    pub ttl_secs: Option<u32>,
+    pub supersedes_id: Option<String>,
+    pub logical_key: Option<String>,
+}
+
+#[napi(object)]
+pub struct UpsertOptions {
+    pub ttl_secs: Option<u32>,
 }
 
 #[napi(object)]
@@ -444,6 +452,139 @@ pub fn detect_simd() -> String {
 #[napi]
 pub struct Collection {
     inner: Arc<RwLock<NativeCollection>>,
+}
+
+impl Collection {
+    fn ingest_documents(
+        &self,
+        documents: Vec<DocumentInput>,
+        default_ttl: Option<u64>,
+        is_upsert: bool,
+    ) -> Result<u32> {
+        if documents.is_empty() {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+            return Ok(guard.count() as u32);
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+        let dim = guard.dimension;
+        if guard.use_pq {
+            if let Some(ref cb) = guard.pq_codebook {
+                if cb.dimension != dim {
+                    return Err(sutra_err_to_napi(SutraError::DimensionMismatch {
+                        expected: cb.dimension,
+                        got: dim,
+                    }));
+                }
+            }
+        }
+
+        // Parse & validate ALL documents and vectors upfront before mutating chunk 0 or WAL.
+        let mut all_docs = Vec::with_capacity(documents.len());
+        let mut all_vecs = Vec::with_capacity(documents.len());
+        let mut all_opts = Vec::with_capacity(documents.len());
+        let mut has_lifecycle_opts = is_upsert;
+        for (i, doc) in documents.into_iter().enumerate() {
+            let id = match doc.id {
+                Some(s) => {
+                    if s.trim().is_empty() {
+                        return Err(Error::new(
+                            Status::InvalidArg,
+                            format!("Document id at batch index {} cannot be empty", i),
+                        ));
+                    }
+                    s
+                }
+                None => uuid::Uuid::new_v4().to_string(),
+            };
+            let vec_f32 = match doc.vector {
+                Either::A(arr) => {
+                    let s: &[f32] = arr.as_ref();
+                    if s.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::new(
+                            Status::InvalidArg,
+                            "Vector contains non-finite value (NaN or Inf)",
+                        ));
+                    }
+                    s.to_vec()
+                }
+                Either::B(vals) => f64_vec_to_f32(vals)?,
+            };
+            if vec_f32.len() != dim {
+                return Err(sutra_err_to_napi(SutraError::DimensionMismatch {
+                    expected: dim,
+                    got: vec_f32.len(),
+                }));
+            }
+            let metadata = match doc.metadata {
+                Some(v) if !v.is_null() => {
+                    if !v.is_object() {
+                        return Err(Error::new(
+                            Status::InvalidArg,
+                            format!("Document '{}' metadata must be an object", id),
+                        ));
+                    }
+                    v
+                }
+                _ => Value::Object(serde_json::Map::new()),
+            };
+            let sparse_vector = sparse_map_to_native(doc.sparse_vector)?;
+            let colbert_tokens = colbert_f64_to_f32(doc.colbert_tokens)?;
+            if let Some(ref inner) = colbert_tokens {
+                validate_colbert_dims(inner, dim)?;
+            }
+            if !is_upsert && (doc.supersedes_id.is_some() || doc.logical_key.is_some()) {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    "'supersedesId' and 'logicalKey' require upsert() instead of insert()",
+                ));
+            }
+            let ttl_secs = doc.ttl_secs.map(|v| v as u64).or(default_ttl);
+            if ttl_secs.is_some() {
+                has_lifecycle_opts = true;
+            }
+            all_opts.push(UpsertDocMeta {
+                ttl_secs,
+                supersedes_id: doc.supersedes_id,
+                logical_key: doc.logical_key,
+            });
+            all_docs.push(NativeDocument {
+                id,
+                namespace: doc.namespace,
+                text: doc.text.unwrap_or_default(),
+                metadata,
+                sparse_vector,
+                colbert_tokens,
+            });
+            all_vecs.push(vec_f32);
+        }
+
+        if has_lifecycle_opts {
+            let final_count = guard
+                .upsert_with_options(all_docs, all_vecs, &all_opts)
+                .map_err(sutra_err_to_napi)?;
+            return Ok(final_count as u32);
+        }
+
+        let mut docs_iter = all_docs.into_iter();
+        let mut vecs_iter = all_vecs.into_iter();
+        let mut final_count = guard.count();
+        while docs_iter.len() > 0 {
+            let take = docs_iter.len().min(INSERT_CHUNK_SIZE);
+            let chunk_docs: Vec<NativeDocument> = docs_iter.by_ref().take(take).collect();
+            let chunk_vecs: Vec<Vec<f32>> = vecs_iter.by_ref().take(take).collect();
+            final_count = guard
+                .insert(chunk_docs, chunk_vecs)
+                .map_err(sutra_err_to_napi)?;
+        }
+        Ok(final_count as u32)
+    }
 }
 
 #[napi]
@@ -668,111 +809,17 @@ impl Collection {
 
     #[napi]
     pub fn insert(&self, documents: Vec<DocumentInput>) -> Result<u32> {
-        if documents.is_empty() {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-            return Ok(guard.count() as u32);
-        }
-
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
-        let dim = guard.dimension;
-        if guard.use_pq {
-            if let Some(ref cb) = guard.pq_codebook {
-                if cb.dimension != dim {
-                    return Err(sutra_err_to_napi(SutraError::DimensionMismatch {
-                        expected: cb.dimension,
-                        got: dim,
-                    }));
-                }
-            }
-        }
-
-        // Parse & validate ALL documents and vectors upfront before mutating chunk 0 or WAL.
-        let mut all_docs = Vec::with_capacity(documents.len());
-        let mut all_vecs = Vec::with_capacity(documents.len());
-        for (i, doc) in documents.into_iter().enumerate() {
-            let id = match doc.id {
-                Some(s) => {
-                    if s.trim().is_empty() {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            format!("Document id at batch index {} cannot be empty", i),
-                        ));
-                    }
-                    s
-                }
-                None => uuid::Uuid::new_v4().to_string(),
-            };
-            let vec_f32 = match doc.vector {
-                Either::A(arr) => {
-                    let s: &[f32] = arr.as_ref();
-                    if s.iter().any(|x| !x.is_finite()) {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            "Vector contains non-finite value (NaN or Inf)",
-                        ));
-                    }
-                    s.to_vec()
-                }
-                Either::B(vals) => f64_vec_to_f32(vals)?,
-            };
-            if vec_f32.len() != dim {
-                return Err(sutra_err_to_napi(SutraError::DimensionMismatch {
-                    expected: dim,
-                    got: vec_f32.len(),
-                }));
-            }
-            let metadata = match doc.metadata {
-                Some(v) if !v.is_null() => {
-                    if !v.is_object() {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            format!("Document '{}' metadata must be an object", id),
-                        ));
-                    }
-                    v
-                }
-                _ => Value::Object(serde_json::Map::new()),
-            };
-            let sparse_vector = sparse_map_to_native(doc.sparse_vector)?;
-            let colbert_tokens = colbert_f64_to_f32(doc.colbert_tokens)?;
-            if let Some(ref inner) = colbert_tokens {
-                validate_colbert_dims(inner, dim)?;
-            }
-
-            all_docs.push(NativeDocument {
-                id,
-                namespace: doc.namespace,
-                text: doc.text.unwrap_or_default(),
-                metadata,
-                sparse_vector,
-                colbert_tokens,
-            });
-            all_vecs.push(vec_f32);
-        }
-
-        let mut docs_iter = all_docs.into_iter();
-        let mut vecs_iter = all_vecs.into_iter();
-        let mut final_count = guard.count();
-        while docs_iter.len() > 0 {
-            let take = docs_iter.len().min(INSERT_CHUNK_SIZE);
-            let chunk_docs: Vec<NativeDocument> = docs_iter.by_ref().take(take).collect();
-            let chunk_vecs: Vec<Vec<f32>> = vecs_iter.by_ref().take(take).collect();
-            final_count = guard
-                .insert(chunk_docs, chunk_vecs)
-                .map_err(sutra_err_to_napi)?;
-        }
-        Ok(final_count as u32)
+        self.ingest_documents(documents, None, false)
     }
 
     #[napi]
-    pub fn upsert(&self, documents: Vec<DocumentInput>) -> Result<u32> {
-        self.insert(documents)
+    pub fn upsert(
+        &self,
+        documents: Vec<DocumentInput>,
+        options: Option<UpsertOptions>,
+    ) -> Result<u32> {
+        let default_ttl = options.and_then(|o| o.ttl_secs).map(|v| v as u64);
+        self.ingest_documents(documents, default_ttl, true)
     }
 
     #[napi]

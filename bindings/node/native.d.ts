@@ -25,6 +25,12 @@ export interface DocumentInput {
   namespace?: string
   sparseVector?: Record<string, number>
   colbertTokens?: Array<Array<number>>
+  ttlSecs?: number
+  supersedesId?: string
+  logicalKey?: string
+}
+export interface UpsertOptions {
+  ttlSecs?: number
 }
 export interface TimeDecayOptions {
   field: string
@@ -99,7 +105,7 @@ export declare class Collection {
   /** Zero-copy batch ingest from a flat row-major `Float32Array` (`ids.length * dimension`). */
   insertBatch(vectors: Float32Array, ids: Array<string>, texts: Array<string>, metadatas?: Array<any | undefined | null> | undefined | null, namespaces?: Array<string | undefined | null> | undefined | null, sparseVectors?: Array<Record<string, number> | undefined | null> | undefined | null, colbertTokens?: Array<Array<Array<number>> | undefined | null> | undefined | null): number
   insert(documents: Array<DocumentInput>): number
-  upsert(documents: Array<DocumentInput>): number
+  upsert(documents: Array<DocumentInput>, options?: UpsertOptions | undefined | null): number
   get(docId: string): DocumentRecord | null
   getAll(includeVectors?: boolean | undefined | null): Array<DocumentRecord>
   delete(ids: string | Array<string>): number

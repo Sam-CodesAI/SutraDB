@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
-use crate::collection::{NativeCollection, NativeDocument};
+use crate::collection::{NativeCollection, NativeDocument, UpsertDocMeta};
 use crate::distance::bq::BQVector;
 use crate::distance::simd::{compute_vector_score, dot_product};
 use crate::distance::sq8::SQ8Vector;
@@ -332,76 +332,18 @@ pub struct PyNativeCollection {
 
 const INSERT_CHUNK_SIZE: usize = 2048;
 
-#[pymethods]
 impl PyNativeCollection {
-    #[new]
-    #[pyo3(signature = (name, dimension, metric="cosine", storage_path=None, enable_wal=None, analyzer=None))]
-    fn new(
-        name: String,
-        dimension: usize,
-        metric: &str,
-        storage_path: Option<String>,
-        enable_wal: Option<bool>,
-        analyzer: Option<Bound<'_, PyDict>>,
-    ) -> PyResult<Self> {
-        if dimension == 0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Collection dimension must be > 0",
-            ));
-        }
-        let m = Metric::from_str(metric)?;
-        let path = storage_path.map(PathBuf::from);
-
-        let mut config = crate::bm25::AnalyzerConfig::default();
-        if let Some(dict) = analyzer {
-            if let Some(lc) = dict.get_item("lowercase")? {
-                config.lowercase = lc.extract::<bool>()?;
-            }
-            if let Some(st) = dict.get_item("stemmer")? {
-                config.stemmer = st.extract::<bool>()?;
-            }
-            if let Some(sw) = dict.get_item("stopwords")? {
-                config.stopwords = sw.extract::<bool>()?;
-            }
-            if let Some(lang) = dict.get_item("language")? {
-                config.language = lang.extract::<String>()?;
-            }
-            if let Some(si) = dict.get_item("split_identifiers")? {
-                config.split_identifiers = si.extract::<bool>()?;
-            }
-            if let Some(cjk) = dict.get_item("cjk_bigrams")? {
-                config.cjk_bigrams = cjk.extract::<bool>()?;
-            }
-        }
-        let anz = crate::bm25::Analyzer::new(config);
-        let col = NativeCollection::with_options(name, dimension, m, path, enable_wal, anz)?;
-        let arc = Arc::new(RwLock::new(col));
-        if let Ok(mut guard) = arc.write() {
-            guard.attach_weak_handle(Arc::downgrade(&arc));
-        }
-        Ok(Self { inner: arc })
-    }
-
-    fn flush_wal(&self, py: Python) -> PyResult<()> {
-        py.allow_threads(|| -> Result<(), SutraError> {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|e| SutraError::Lock(e.to_string()))?;
-            guard.flush_wal()
-        })
-        .map_err(Into::into)
-    }
-
-    #[pyo3(signature = (documents, vectors))]
-    fn insert(
+    fn insert_or_upsert(
         &self,
         py: Python,
         documents: Vec<Bound<'_, PyAny>>,
         vectors: Bound<'_, PyAny>,
+        default_ttl_secs: Option<u64>,
+        is_upsert: bool,
     ) -> PyResult<usize> {
         let vecs = extract_vectors_2d(&vectors)?;
         let mut native_docs = Vec::with_capacity(documents.len());
+        let mut upsert_opts = Vec::with_capacity(documents.len());
 
         for item in documents {
             if let Ok(d) = item.downcast::<PyDict>() {
@@ -450,6 +392,30 @@ impl PyNativeCollection {
                     } else {
                         None
                     };
+                let ttl_secs = match d.get_item("ttl_secs")? {
+                    Some(v) if !v.is_none() => {
+                        if v.is_instance_of::<PyBool>() {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "ttl_secs must be a non-negative integer",
+                            ));
+                        }
+                        Some(v.extract::<u64>()?)
+                    }
+                    _ => default_ttl_secs,
+                };
+                let supersedes_id = match d.get_item("supersedes_id")? {
+                    Some(v) if !v.is_none() => Some(v.extract::<String>()?),
+                    _ => None,
+                };
+                let logical_key = match d.get_item("logical_key")? {
+                    Some(v) if !v.is_none() => Some(v.extract::<String>()?),
+                    _ => None,
+                };
+                upsert_opts.push(UpsertDocMeta {
+                    ttl_secs,
+                    supersedes_id,
+                    logical_key,
+                });
                 native_docs.push(NativeDocument {
                     id,
                     namespace,
@@ -490,6 +456,30 @@ impl PyNativeCollection {
                 let sparse_vec = parse_sparse_py(py, &sp_obj)?;
                 let cb_obj = item.getattr("colbert_tokens")?;
                 let colbert_tokens = cb_obj.extract::<Option<Vec<Vec<f32>>>>()?;
+                let ttl_secs = match item.getattr("ttl_secs") {
+                    Ok(v) if !v.is_none() => {
+                        if v.is_instance_of::<PyBool>() {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "ttl_secs must be a non-negative integer",
+                            ));
+                        }
+                        Some(v.extract::<u64>()?)
+                    }
+                    _ => default_ttl_secs,
+                };
+                let supersedes_id = match item.getattr("supersedes_id") {
+                    Ok(v) if !v.is_none() => Some(v.extract::<String>()?),
+                    _ => None,
+                };
+                let logical_key = match item.getattr("logical_key") {
+                    Ok(v) if !v.is_none() => Some(v.extract::<String>()?),
+                    _ => None,
+                };
+                upsert_opts.push(UpsertDocMeta {
+                    ttl_secs,
+                    supersedes_id,
+                    logical_key,
+                });
                 native_docs.push(NativeDocument {
                     id,
                     namespace,
@@ -499,6 +489,16 @@ impl PyNativeCollection {
                     colbert_tokens,
                 });
             }
+        }
+
+        if !is_upsert
+            && upsert_opts
+                .iter()
+                .any(|o| o.supersedes_id.is_some() || o.logical_key.is_some())
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "'supersedes_id' and 'logical_key' require upsert() instead of insert()",
+            ));
         }
 
         if native_docs.len() != vecs.len() {
@@ -572,6 +572,11 @@ impl PyNativeCollection {
                 }
             }
 
+            let has_lifecycle = is_upsert || upsert_opts.iter().any(|o| o.ttl_secs.is_some());
+            if has_lifecycle {
+                return guard.upsert_with_options(native_docs, vecs, &upsert_opts);
+            }
+
             if native_docs.len() <= INSERT_CHUNK_SIZE {
                 return guard.insert(native_docs, vecs);
             }
@@ -589,6 +594,78 @@ impl PyNativeCollection {
             Ok(count)
         })
         .map_err(Into::into)
+    }
+}
+
+#[pymethods]
+impl PyNativeCollection {
+    #[new]
+    #[pyo3(signature = (name, dimension, metric="cosine", storage_path=None, enable_wal=None, analyzer=None))]
+    fn new(
+        name: String,
+        dimension: usize,
+        metric: &str,
+        storage_path: Option<String>,
+        enable_wal: Option<bool>,
+        analyzer: Option<Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        if dimension == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Collection dimension must be > 0",
+            ));
+        }
+        let m = Metric::from_str(metric)?;
+        let path = storage_path.map(PathBuf::from);
+
+        let mut config = crate::bm25::AnalyzerConfig::default();
+        if let Some(dict) = analyzer {
+            if let Some(lc) = dict.get_item("lowercase")? {
+                config.lowercase = lc.extract::<bool>()?;
+            }
+            if let Some(st) = dict.get_item("stemmer")? {
+                config.stemmer = st.extract::<bool>()?;
+            }
+            if let Some(sw) = dict.get_item("stopwords")? {
+                config.stopwords = sw.extract::<bool>()?;
+            }
+            if let Some(lang) = dict.get_item("language")? {
+                config.language = lang.extract::<String>()?;
+            }
+            if let Some(si) = dict.get_item("split_identifiers")? {
+                config.split_identifiers = si.extract::<bool>()?;
+            }
+            if let Some(cjk) = dict.get_item("cjk_bigrams")? {
+                config.cjk_bigrams = cjk.extract::<bool>()?;
+            }
+        }
+        let anz = crate::bm25::Analyzer::new(config);
+        let col = NativeCollection::with_options(name, dimension, m, path, enable_wal, anz)?;
+        let arc = Arc::new(RwLock::new(col));
+        if let Ok(mut guard) = arc.write() {
+            guard.attach_weak_handle(Arc::downgrade(&arc));
+        }
+        Ok(Self { inner: arc })
+    }
+
+    fn flush_wal(&self, py: Python) -> PyResult<()> {
+        py.allow_threads(|| -> Result<(), SutraError> {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| SutraError::Lock(e.to_string()))?;
+            guard.flush_wal()
+        })
+        .map_err(Into::into)
+    }
+
+    #[pyo3(signature = (documents, vectors))]
+    fn insert(
+        &self,
+        py: Python,
+        documents: Vec<Bound<'_, PyAny>>,
+        vectors: Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        self.insert_or_upsert(py, documents, vectors, None, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -790,14 +867,15 @@ impl PyNativeCollection {
         Ok(final_count)
     }
 
-    #[pyo3(signature = (documents, vectors))]
+    #[pyo3(signature = (documents, vectors, ttl_secs=None))]
     fn upsert(
         &self,
         py: Python,
         documents: Vec<Bound<'_, PyAny>>,
         vectors: Bound<'_, PyAny>,
+        ttl_secs: Option<u64>,
     ) -> PyResult<usize> {
-        self.insert(py, documents, vectors)
+        self.insert_or_upsert(py, documents, vectors, ttl_secs, true)
     }
 
     #[pyo3(signature = (doc_id, metadata))]

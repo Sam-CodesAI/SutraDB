@@ -117,6 +117,18 @@ function normalizeDocument(doc) {
   if (cb !== undefined) {
     out.colbert_tokens = normalizeColbertTokens(cb);
   }
+  const ttl = doc.ttlSecs ?? doc.ttl_secs;
+  if (ttl !== undefined && ttl !== null) {
+    out.ttl_secs = ttl;
+  }
+  const sup = doc.supersedesId ?? doc.supersedes_id;
+  if (sup !== undefined && sup !== null) {
+    out.supersedes_id = sup;
+  }
+  const lk = doc.logicalKey ?? doc.logical_key;
+  if (lk !== undefined && lk !== null) {
+    out.logical_key = lk;
+  }
   return out;
 }
 
@@ -258,14 +270,19 @@ class SutraClient {
     );
   }
 
-  async upsert(collection, documents) {
+  async upsert(collection, documents, options = {}) {
     if (!Array.isArray(documents)) {
       throw new SutraClientError("documents must be an array");
+    }
+    const payload = { documents: documents.map(normalizeDocument) };
+    const ttl = options?.ttlSecs ?? options?.ttl_secs;
+    if (ttl !== undefined && ttl !== null) {
+      payload.ttl_secs = ttl;
     }
     return this._request(
       "POST",
       `/collections/${requirePathSegment(collection, "collection")}/upsert`,
-      { documents: documents.map(normalizeDocument) }
+      payload
     );
   }
 

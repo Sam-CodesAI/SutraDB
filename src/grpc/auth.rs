@@ -205,8 +205,10 @@ enum RawPolicyInput {
         max_docs: Option<u64>,
         #[serde(default)]
         max_collections: Option<u32>,
-        #[serde(default)]
+        #[serde(default, alias = "expires_at_epoch_s")]
         expires_at: Option<u64>,
+        #[serde(default)]
+        agent_id: Option<String>,
     },
 }
 
@@ -241,6 +243,8 @@ pub struct ApiKeyPolicy {
     pub max_collections: Option<u32>,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(skip)]
     from_env_source: bool,
 }
@@ -259,6 +263,7 @@ impl fmt::Debug for ApiKeyPolicy {
             .field("max_docs", &self.max_docs)
             .field("max_collections", &self.max_collections)
             .field("expires_at", &self.expires_at)
+            .field("agent_id", &self.agent_id)
             .finish()
     }
 }
@@ -276,6 +281,7 @@ pub struct PublicKeyView {
     pub max_docs: Option<u64>,
     pub max_collections: Option<u32>,
     pub expires_at: Option<u64>,
+    pub agent_id: Option<String>,
 }
 
 impl ApiKeyPolicy {
@@ -297,6 +303,10 @@ impl ApiKeyPolicy {
             max_docs: spec.max_docs,
             max_collections: spec.max_collections,
             expires_at: spec.expires_at,
+            agent_id: spec
+                .agent_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             from_env_source,
         }
     }
@@ -313,6 +323,7 @@ impl ApiKeyPolicy {
             max_docs: self.max_docs,
             max_collections: self.max_collections,
             expires_at: self.expires_at,
+            agent_id: self.agent_id.clone(),
         }
     }
 
@@ -464,6 +475,7 @@ impl AuthConfig {
                         max_docs: None,
                         max_collections: None,
                         expires_at: None,
+                        agent_id: None,
                     },
                     true,
                 );
@@ -498,6 +510,7 @@ impl AuthConfig {
                             max_docs: None,
                             max_collections: None,
                             expires_at: None,
+                            agent_id: None,
                         },
                         RawPolicyInput::Detailed {
                             role,
@@ -508,6 +521,7 @@ impl AuthConfig {
                             max_docs,
                             max_collections,
                             expires_at,
+                            agent_id,
                         } => CreateKeySpec {
                             role,
                             collections,
@@ -517,6 +531,7 @@ impl AuthConfig {
                             max_docs,
                             max_collections,
                             expires_at,
+                            agent_id,
                         },
                     };
                     let policy = ApiKeyPolicy::from_secret(key_trimmed, spec, true);
@@ -745,6 +760,7 @@ pub struct CreateKeySpec {
     pub max_docs: Option<u64>,
     pub max_collections: Option<u32>,
     pub expires_at: Option<u64>,
+    pub agent_id: Option<String>,
 }
 
 /// Thread-safe, disk-persisted key registry with token-bucket rate limiting and fail-closed support.
@@ -1001,6 +1017,10 @@ impl AuthRegistry {
             max_docs: spec.max_docs,
             max_collections: spec.max_collections,
             expires_at: spec.expires_at,
+            agent_id: spec
+                .agent_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             from_env_source: false,
         };
         let view = policy.to_public_view();
@@ -1091,6 +1111,7 @@ mod tests {
                 max_docs: Some(100),
                 max_collections: Some(5),
                 expires_at: None,
+                agent_id: None,
             },
             false,
         );
@@ -1114,6 +1135,7 @@ mod tests {
                 max_docs: None,
                 max_collections: None,
                 expires_at: None,
+                agent_id: None,
             },
             true,
         );
@@ -1132,6 +1154,7 @@ mod tests {
                 max_docs: Some(1000),
                 max_collections: Some(5),
                 expires_at: None,
+                agent_id: None,
             })
             .unwrap();
         let exported = reg1.export_persisted_keys_bytes().unwrap();
@@ -1167,5 +1190,93 @@ mod tests {
             .list_keys()
             .iter()
             .any(|k| k.key_id == tenant_view.key_id));
+    }
+
+    #[test]
+    fn per_agent_short_lived_key_expires_and_roundtrips_keys_json() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let now_s = now_epoch_secs();
+        let reg1 = AuthRegistry::new(AuthConfig { policies: vec![] }, Some(dir1.path()));
+
+        let (expired_secret, expired_view) = reg1
+            .create_key(CreateKeySpec {
+                role: Role::Write,
+                collections: None,
+                prefixes: Some(vec!["t_agent_".into()]),
+                tenant_namespace: Some("t_agent".into()),
+                max_qps: Some(25),
+                max_docs: None,
+                max_collections: None,
+                expires_at: Some(now_s.saturating_sub(5)),
+                agent_id: Some(" agent_expired ".into()),
+            })
+            .unwrap();
+        assert_eq!(expired_view.agent_id.as_deref(), Some("agent_expired"));
+
+        let mut exp_hdrs = HashMap::new();
+        exp_hdrs.insert("authorization".into(), format!("Bearer {}", expired_secret));
+        let exp_err = reg1
+            .authorize_http(&exp_hdrs, Role::Read, Some("t_agent_mem"))
+            .unwrap_err();
+        assert_eq!(exp_err.status, 401);
+
+        let (active_secret, active_view) = reg1
+            .create_key(CreateKeySpec {
+                role: Role::Write,
+                collections: None,
+                prefixes: Some(vec!["t_agent_".into()]),
+                tenant_namespace: Some("t_agent".into()),
+                max_qps: Some(25),
+                max_docs: None,
+                max_collections: None,
+                expires_at: Some(now_s.saturating_add(3600)),
+                agent_id: Some("planner-bot-1".into()),
+            })
+            .unwrap();
+        assert_eq!(active_view.agent_id.as_deref(), Some("planner-bot-1"));
+        assert!(active_view.expires_at.is_some());
+
+        let (perm_secret, perm_view) = reg1
+            .create_key(CreateKeySpec {
+                role: Role::Read,
+                collections: None,
+                prefixes: Some(vec!["t_agent_".into()]),
+                tenant_namespace: Some("t_agent".into()),
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+        assert_eq!(perm_view.expires_at, None);
+        assert_eq!(perm_view.agent_id, None);
+
+        let exported = reg1.export_persisted_keys_bytes().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let reg2 = AuthRegistry::new(AuthConfig { policies: vec![] }, Some(dir2.path()));
+        let restored = reg2.restore_keys_from_bytes_if_missing(&exported).unwrap();
+        assert_eq!(restored, 3);
+
+        let mut act_hdrs = HashMap::new();
+        act_hdrs.insert("authorization".into(), format!("Bearer {}", active_secret));
+        let pol = reg2
+            .authorize_http(&act_hdrs, Role::Write, Some("t_agent_mem"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pol.agent_id.as_deref(), Some("planner-bot-1"));
+        assert_eq!(pol.expires_at, active_view.expires_at);
+
+        let mut perm_hdrs = HashMap::new();
+        perm_hdrs.insert("authorization".into(), format!("Bearer {}", perm_secret));
+        assert!(reg2
+            .authorize_http(&perm_hdrs, Role::Read, Some("t_agent_mem"))
+            .is_ok());
+
+        // Legacy persisted JSON without agent_id / expires_at still deserializes cleanly
+        let legacy_json = br#"{"version":1,"keys":[{"key_id":"key_legacy","key_prefix":"sk_sutra_leg","key_hash":"0000000000000000000000000000000000000000000000000000000000000000","role":"read"}]}"#;
+        let dir3 = tempfile::tempdir().unwrap();
+        let reg3 = AuthRegistry::new(AuthConfig { policies: vec![] }, Some(dir3.path()));
+        assert_eq!(reg3.restore_keys_from_bytes_if_missing(legacy_json).unwrap(), 1);
     }
 }

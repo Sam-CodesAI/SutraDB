@@ -142,11 +142,20 @@ class SutraClient:
             json_body={"documents": list(documents)},
         )
 
-    def upsert(self, collection_name: str, documents: Sequence[Any]) -> Dict[str, Any]:
+    def upsert(
+        self,
+        collection_name: str,
+        documents: Sequence[Any],
+        *,
+        ttl_secs: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"documents": list(documents)}
+        if ttl_secs is not None:
+            payload["ttl_secs"] = int(ttl_secs)
         return self._request(
             "POST",
             f"/collections/{_seg(collection_name, 'collection')}/upsert",
-            json_body={"documents": list(documents)},
+            json_body=payload,
         )
 
     def get(self, collection_name: str, doc_id: str) -> Optional[Dict[str, Any]]:

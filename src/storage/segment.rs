@@ -45,6 +45,13 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn now_epoch_s_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub fn tombstone_file_name(version: u64) -> String {
     format!("tombstones_v{:04}.rb", version)
 }
@@ -1125,6 +1132,40 @@ impl SealedSegment {
             .unwrap_or(true)
     }
 
+    /// Returns local slot indices of non-tombstoned documents whose `expires_at <= now_epoch_s`.
+    pub fn collect_expired_local_indices(&self, now_epoch_s: i64) -> Vec<usize> {
+        let mut expired = self.metadata_index.expired_bitmap(now_epoch_s);
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(tomb) = self.tombstones.read() {
+            if !tomb.is_empty() {
+                expired -= &*tomb;
+            }
+        }
+        expired
+            .iter()
+            .filter_map(|id| {
+                let idx = id as usize;
+                (idx < self.doc_count).then_some(idx)
+            })
+            .collect()
+    }
+
+    /// Returns the number of non-tombstoned documents currently expired at `now_epoch_s`.
+    pub fn expired_active_count(&self, now_epoch_s: i64) -> usize {
+        let mut expired = self.metadata_index.expired_bitmap(now_epoch_s);
+        if expired.is_empty() {
+            return 0;
+        }
+        if let Ok(tomb) = self.tombstones.read() {
+            if !tomb.is_empty() {
+                expired -= &*tomb;
+            }
+        }
+        expired.len() as usize
+    }
+
     pub fn meta(&self) -> SegmentMeta {
         SegmentMeta {
             segment_id: self.segment_id,
@@ -1370,8 +1411,24 @@ impl SealedSegment {
         let num_modalities =
             (has_vector as usize) + (has_text as usize) + (has_sparse as usize) + (has_colbert as usize);
 
-        let eval_res = self.metadata_index.evaluate_filter_checked(params.filter);
-        let active_total = n.saturating_sub(tomb.len() as usize).max(1);
+        let expired_bm = self.metadata_index.expired_bitmap(now_epoch_s_i64());
+        let eval_res = self
+            .metadata_index
+            .evaluate_filter_checked(params.filter)
+            .map(|(mut bm, exact)| {
+                if !expired_bm.is_empty() {
+                    bm -= &expired_bm;
+                }
+                (bm, exact)
+            });
+        let dead_estimate = if expired_bm.is_empty() {
+            tomb.len() as usize
+        } else {
+            (tomb.len() as usize)
+                .saturating_add(expired_bm.len() as usize)
+                .min(n)
+        };
+        let active_total = n.saturating_sub(dead_estimate).max(1);
         let has_complex = params.filter.is_some_and(crate::filter::has_complex_operators);
         let exact_live_bm: Option<RoaringBitmap> = if !has_complex && params.namespace.is_none() {
             match eval_res {
@@ -1540,7 +1597,10 @@ impl SealedSegment {
                 && !self.dirty_index
                 && can_use_hnsw
                 && (exact_live_bm.is_some()
-                    || (params.filter.is_none() && params.namespace.is_none() && tomb.is_empty()))
+                    || (params.filter.is_none()
+                        && params.namespace.is_none()
+                        && tomb.is_empty()
+                        && expired_bm.is_empty()))
             {
                 let fast_valid = exact_live_bm
                     .as_ref()
@@ -1658,6 +1718,17 @@ impl SealedSegment {
                 }
             }
         }
+        if !expired_bm.is_empty() {
+            for doc_id in expired_bm.iter() {
+                let idx = doc_id as usize;
+                if idx < mask.len() {
+                    mask[idx] = false;
+                }
+            }
+            if let Some(ref mut bm) = exact_bitmap {
+                *bm -= &expired_bm;
+            }
+        }
 
         let valid_count = mask.iter().filter(|&&m| m).count();
         if valid_count == 0 {
@@ -1701,7 +1772,11 @@ impl SealedSegment {
                     if let Some(ref hnsw) = self.hnsw {
                         let owned_bm: Option<RoaringBitmap> = if exact_bitmap.is_some() {
                             None
-                        } else if params.filter.is_some() || params.namespace.is_some() || !tomb.is_empty() {
+                        } else if params.filter.is_some()
+                            || params.namespace.is_some()
+                            || !tomb.is_empty()
+                            || !expired_bm.is_empty()
+                        {
                             Some(
                                 mask.iter()
                                     .enumerate()

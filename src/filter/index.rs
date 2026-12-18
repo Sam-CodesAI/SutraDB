@@ -420,6 +420,33 @@ impl SecondaryMetadataIndex {
         &self.all_docs
     }
 
+    /// Returns a bitmap of indexed documents whose `expires_at <= now_epoch_s`
+    /// in O(1) when no document carries `expires_at`.
+    pub fn expired_bitmap(&self, now_epoch_s: i64) -> RoaringBitmap {
+        if !self.field_exists.contains_key("expires_at") {
+            return RoaringBitmap::new();
+        }
+        let mut expired = Self::scan_btree_range(
+            &self.int_numerical,
+            "expires_at",
+            Bound::Unbounded,
+            Bound::Included(i64_to_sortable_u64(now_epoch_s)),
+        );
+        expired |= Self::scan_btree_range(
+            &self.numerical,
+            "expires_at",
+            Bound::Unbounded,
+            Bound::Included(float_to_sortable_u64(now_epoch_s as f64)),
+        );
+        expired |= Self::scan_btree_range(
+            &self.date_numerical,
+            "expires_at",
+            Bound::Unbounded,
+            Bound::Included(i64_to_sortable_u64(now_epoch_s.saturating_mul(1000))),
+        );
+        expired
+    }
+
     /// Evaluates a query filter AST against secondary indexes.
     /// Returns `Some(RoaringBitmap)` if the filter or part of it was evaluated via index,
     /// or `None` if the filter is null/empty.
@@ -912,5 +939,21 @@ mod tests {
         idx.remove_document(0);
         let res_after_del = idx.evaluate_filter(Some(&json!({"tenant": "acme", "status": "active"}))).unwrap();
         assert_eq!(res_after_del.iter().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn test_secondary_index_expired_bitmap() {
+        let mut idx = SecondaryMetadataIndex::new();
+        assert!(idx.expired_bitmap(1_700_000_000).is_empty());
+
+        idx.index_document(0, &json!({"expires_at": 1_700_000_000i64}));
+        idx.index_document(1, &json!({"expires_at": 1_700_000_500.5f64}));
+        idx.index_document(2, &json!({"expires_at": "2023-11-14T22:13:20Z"})); // 1700000000 epoch s
+        idx.index_document(3, &json!({"tag": "no-ttl"}));
+
+        let exp = idx.expired_bitmap(1_700_000_000);
+        assert_eq!(exp.iter().collect::<Vec<_>>(), vec![0, 2]);
+        let exp_later = idx.expired_bitmap(1_700_000_600);
+        assert_eq!(exp_later.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
     }
 }

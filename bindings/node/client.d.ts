@@ -16,6 +16,9 @@ export interface RemoteDocumentInput {
   namespace?: string;
   sparseVector?: Record<string, number>;
   colbertTokens?: Array<Array<number>>;
+  ttlSecs?: number;
+  supersedesId?: string;
+  logicalKey?: string;
 }
 
 export interface RemoteDocumentRecord {
@@ -71,7 +74,8 @@ export declare class SutraClient {
   ): Promise<{ inserted: number; total_count: number }>;
   upsert(
     collection: string,
-    documents: Array<RemoteDocumentInput>
+    documents: Array<RemoteDocumentInput>,
+    options?: { ttlSecs?: number }
   ): Promise<{ upserted: number; total_count: number }>;
   get(collection: string, docId: string): Promise<RemoteDocumentRecord | null>;
   listDocuments(

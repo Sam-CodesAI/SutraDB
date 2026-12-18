@@ -44,6 +44,14 @@ fn current_epoch_s() -> u64 {
         .unwrap_or(0)
 }
 
+/// Per-document lifecycle options supplied on `upsert_with_options` / HTTP `/upsert`.
+#[derive(Debug, Clone, Default)]
+pub struct UpsertDocMeta {
+    pub ttl_secs: Option<u64>,
+    pub supersedes_id: Option<String>,
+    pub logical_key: Option<String>,
+}
+
 /// Tracks the authoritative storage location of an active document across memtable or sealed segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocLocation {
@@ -647,7 +655,7 @@ impl NativeCollection {
         self.managed_async_compaction = managed;
     }
 
-    /// Returns `true` when sealed segments >= 8 or total sealed tombstones exceed 25% of sealed docs.
+    /// Returns `true` when sealed segments >= 8 or total sealed tombstones + expired docs exceed 25% of sealed docs.
     pub fn should_auto_compact(&self) -> bool {
         if self.storage_path.is_none() {
             return false;
@@ -658,11 +666,14 @@ impl NativeCollection {
         if guard.len() >= 8 {
             return true;
         }
+        let now_s = current_epoch_s() as i64;
         let mut total_docs: usize = 0;
         let mut total_tombs: usize = 0;
         for seg in guard.iter() {
             total_docs = total_docs.saturating_add(seg.doc_count);
-            total_tombs = total_tombs.saturating_add(seg.tombstone_count());
+            total_tombs = total_tombs
+                .saturating_add(seg.tombstone_count())
+                .saturating_add(seg.expired_active_count(now_s));
         }
         total_docs > 0 && total_tombs.saturating_mul(4) > total_docs
     }
@@ -1864,6 +1875,240 @@ impl NativeCollection {
         self.insert(documents, vectors)
     }
 
+    /// Finds active document IDs with `metadata["logical_key"] == logical_key` in the matching `namespace`.
+    pub fn find_active_ids_by_logical_key(
+        &self,
+        namespace: Option<&str>,
+        logical_key: &str,
+    ) -> Vec<String> {
+        let flt = serde_json::json!({ "logical_key": logical_key });
+        let mut ids = Vec::new();
+        match self.metadata_index.evaluate_filter_checked(Some(&flt)) {
+            Some((bm, true)) => {
+                for doc_id in bm.iter() {
+                    let idx = doc_id as usize;
+                    if idx < self.documents.len()
+                        && (idx >= self.tombstones.len() || !self.tombstones[idx])
+                        && self.documents.namespace_at(idx) == namespace
+                    {
+                        if let Some(id) = self.documents.id_at(idx) {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {
+                for idx in 0..self.documents.len() {
+                    if idx < self.tombstones.len() && self.tombstones[idx] {
+                        continue;
+                    }
+                    if self.documents.namespace_at(idx) != namespace {
+                        continue;
+                    }
+                    if let Some(doc) = self.documents.get(idx) {
+                        if doc.metadata.get("logical_key").and_then(|v| v.as_str())
+                            == Some(logical_key)
+                        {
+                            ids.push(doc.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                if let Some((bm, _)) = seg.metadata_index.evaluate_filter_checked(Some(&flt)) {
+                    for doc_id in bm.iter() {
+                        let idx = doc_id as usize;
+                        if idx < seg.doc_count
+                            && !seg.is_tombstoned(idx)
+                            && seg.namespaces.get(&idx).map(|s| s.as_str()) == namespace
+                        {
+                            if let Ok(Some(doc)) = seg.get_document_raw(idx) {
+                                if doc.metadata.get("logical_key").and_then(|v| v.as_str())
+                                    == Some(logical_key)
+                                {
+                                    ids.push(doc.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    fn prepare_upsert_options(
+        &self,
+        documents: &mut [NativeDocument],
+        options: &[UpsertDocMeta],
+    ) -> Result<Vec<String>, SutraError> {
+        if options.is_empty() {
+            return Ok(Vec::new());
+        }
+        if options.len() != documents.len() {
+            return Err(SutraError::InvalidQuery(format!(
+                "Upsert options length ({}) must match documents length ({})",
+                options.len(),
+                documents.len()
+            )));
+        }
+
+        let now_s = current_epoch_s();
+        let mut incoming_ids: HashSet<String> = HashSet::with_capacity(documents.len());
+        let mut latest_by_lk: HashMap<(Option<String>, String), String> = HashMap::new();
+        let mut intra_batch_superseded: Vec<String> = Vec::new();
+        let mut parsed_lks: Vec<Option<String>> = Vec::with_capacity(documents.len());
+
+        for (doc, opt) in documents.iter_mut().zip(options.iter()) {
+            if let Some(ref sup) = opt.supersedes_id {
+                if sup.trim().is_empty() {
+                    return Err(SutraError::InvalidQuery(
+                        "'supersedes_id' must not be empty".into(),
+                    ));
+                }
+            }
+            let lk_clean = if let Some(ref lk) = opt.logical_key {
+                let t = lk.trim();
+                if t.is_empty() {
+                    return Err(SutraError::InvalidQuery(
+                        "'logical_key' must not be empty".into(),
+                    ));
+                }
+                Some(t.to_string())
+            } else {
+                None
+            };
+
+            if opt.ttl_secs.is_some() || lk_clean.is_some() {
+                if doc.metadata.is_null() {
+                    doc.metadata = Value::Object(serde_json::Map::new());
+                }
+                let map = doc.metadata.as_object_mut().ok_or_else(|| {
+                    SutraError::InvalidQuery(
+                        "Document metadata must be a JSON object when using ttl_secs or logical_key"
+                            .into(),
+                    )
+                })?;
+                if let Some(ttl) = opt.ttl_secs {
+                    map.insert(
+                        "expires_at".to_string(),
+                        serde_json::json!(now_s.saturating_add(ttl)),
+                    );
+                }
+                if let Some(ref lk) = lk_clean {
+                    map.insert("logical_key".to_string(), Value::String(lk.clone()));
+                }
+            }
+
+            incoming_ids.insert(doc.id.clone());
+            if let Some(ref lk) = lk_clean {
+                let key = (doc.namespace.clone(), lk.clone());
+                if let Some(prev_id) = latest_by_lk.insert(key, doc.id.clone()) {
+                    intra_batch_superseded.push(prev_id);
+                }
+            }
+            parsed_lks.push(lk_clean);
+        }
+
+        let final_lk_winners: HashSet<String> = latest_by_lk.into_values().collect();
+        let mut retire_set: HashSet<String> = HashSet::new();
+
+        for (doc, (opt, lk_opt)) in documents
+            .iter()
+            .zip(options.iter().zip(parsed_lks.iter()))
+        {
+            if let Some(ref sup) = opt.supersedes_id {
+                if !incoming_ids.contains(sup) {
+                    retire_set.insert(sup.clone());
+                }
+            }
+            if let Some(ref lk) = lk_opt {
+                for old_id in self.find_active_ids_by_logical_key(doc.namespace.as_deref(), lk) {
+                    if !incoming_ids.contains(&old_id) {
+                        retire_set.insert(old_id);
+                    }
+                }
+            }
+        }
+        for id in intra_batch_superseded {
+            if !final_lk_winners.contains(&id) {
+                retire_set.insert(id);
+            }
+        }
+
+        let mut retire_ids: Vec<String> = retire_set.into_iter().collect();
+        retire_ids.sort();
+        Ok(retire_ids)
+    }
+
+    /// Atomically upserts documents with optional TTL (`ttl_secs`) and superseding (`supersedes_id` / `logical_key`).
+    pub fn upsert_with_options(
+        &mut self,
+        mut documents: Vec<NativeDocument>,
+        vectors: Vec<Vec<f32>>,
+        options: &[UpsertDocMeta],
+    ) -> Result<usize, SutraError> {
+        let retire_ids = self.prepare_upsert_options(&mut documents, options)?;
+        let inserted = self.insert(documents, vectors)?;
+        if !retire_ids.is_empty() {
+            let _ = self.delete_internal(&retire_ids, true)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Contiguous row-major flat variant of `upsert_with_options`.
+    pub fn upsert_flat_with_options(
+        &mut self,
+        mut documents: Vec<NativeDocument>,
+        flat_vectors: Vec<f32>,
+        options: &[UpsertDocMeta],
+    ) -> Result<usize, SutraError> {
+        let retire_ids = self.prepare_upsert_options(&mut documents, options)?;
+        let inserted = self.insert_flat(documents, flat_vectors)?;
+        if !retire_ids.is_empty() {
+            let _ = self.delete_internal(&retire_ids, true)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Tombstones all active documents whose `metadata["expires_at"] <= now_epoch_s`.
+    pub fn expire_stale_documents(&mut self) -> Result<usize, SutraError> {
+        let now_s = current_epoch_s() as i64;
+        let mut expired_ids: Vec<String> = Vec::new();
+        let mem_expired = self.metadata_index.expired_bitmap(now_s);
+        if !mem_expired.is_empty() {
+            for doc_id in mem_expired.iter() {
+                let idx = doc_id as usize;
+                if idx < self.documents.len()
+                    && (idx >= self.tombstones.len() || !self.tombstones[idx])
+                {
+                    if let Some(id) = self.documents.id_at(idx) {
+                        expired_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(guard) = self.sealed.read() {
+            for seg in guard.iter() {
+                for local_idx in seg.collect_expired_local_indices(now_s) {
+                    if let Ok(Some(doc)) = seg.get_document_raw(local_idx) {
+                        expired_ids.push(doc.id);
+                    }
+                }
+            }
+        }
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+        expired_ids.sort();
+        expired_ids.dedup();
+        self.delete_internal(&expired_ids, true)
+    }
+
     /// In-place partial metadata patch without reallocating or modifying dense vectors.
     pub fn update_metadata(
         &mut self,
@@ -2723,8 +2968,27 @@ impl NativeCollection {
         let is_cosine = self.metric == Metric::Cosine;
 
         // 1. Sub-microsecond SecondaryMetadataIndex lookup BEFORE any O(N) mask allocation
-        let eval_res = self.metadata_index.evaluate_filter_checked(filter);
-        let active_total = self.count().max(1);
+        let expired_bm = self.metadata_index.expired_bitmap(current_epoch_s() as i64);
+        let eval_res = self
+            .metadata_index
+            .evaluate_filter_checked(filter)
+            .map(|(mut bm, exact)| {
+                if !expired_bm.is_empty() {
+                    bm -= &expired_bm;
+                }
+                (bm, exact)
+            });
+        let active_total = if expired_bm.is_empty() {
+            self.count().max(1)
+        } else {
+            let mut dead = expired_bm.clone();
+            for (i, &t) in self.tombstones.iter().enumerate() {
+                if t {
+                    dead.insert(i as u32);
+                }
+            }
+            self.documents.len().saturating_sub(dead.len() as usize).max(1)
+        };
         let has_complex = filter.is_some_and(crate::filter::has_complex_operators);
         let has_mem_tombstones = self.tombstones.iter().any(|&t| t);
         let exact_live_bm: Option<RoaringBitmap> = if !has_complex && namespace.is_none() {
@@ -2880,7 +3144,10 @@ impl NativeCollection {
                 && !self.dirty_index
                 && can_use_hnsw
                 && (exact_live_bm.is_some()
-                    || (filter.is_none() && namespace.is_none() && !has_mem_tombstones))
+                    || (filter.is_none()
+                        && namespace.is_none()
+                        && !has_mem_tombstones
+                        && expired_bm.is_empty()))
             {
                 let fast_valid = exact_live_bm
                     .as_ref()
@@ -2989,6 +3256,17 @@ impl NativeCollection {
                 }
             }
         }
+        if !expired_bm.is_empty() {
+            for doc_id in expired_bm.iter() {
+                let idx = doc_id as usize;
+                if idx < mask.len() {
+                    mask[idx] = false;
+                }
+            }
+            if let Some(ref mut bm) = exact_filter_bitmap {
+                *bm -= &expired_bm;
+            }
+        }
 
         let valid_count = mask.iter().filter(|&&m| m).count();
         if valid_count == 0 {
@@ -3025,7 +3303,11 @@ impl NativeCollection {
                 if let Some(hnsw) = self.hnsw.as_ref().filter(|_| can_use_hnsw) {
                     let owned_bm: Option<roaring::RoaringBitmap> = if exact_filter_bitmap.is_some() {
                         None
-                    } else if filter.is_some() || namespace.is_some() {
+                    } else if filter.is_some()
+                        || namespace.is_some()
+                        || has_mem_tombstones
+                        || !expired_bm.is_empty()
+                    {
                         Some(
                             mask.iter()
                                 .enumerate()
@@ -3861,6 +4143,15 @@ impl NativeCollection {
                 }
             }
         }
+        let expired_bm = self.metadata_index.expired_bitmap(current_epoch_s() as i64);
+        if !expired_bm.is_empty() {
+            for doc_id in expired_bm.iter() {
+                let idx = doc_id as usize;
+                if idx < mask.len() {
+                    mask[idx] = false;
+                }
+            }
+        }
         let valid_count = mask.iter().filter(|&&m| m).count();
         if valid_count == 0 {
             return Ok(Vec::new());
@@ -4143,6 +4434,15 @@ impl NativeCollection {
                     }
                 }
             }
+            let expired_bm = self.metadata_index.expired_bitmap(current_epoch_s() as i64);
+            if !expired_bm.is_empty() {
+                for doc_id in expired_bm.iter() {
+                    let idx = doc_id as usize;
+                    if idx < mask.len() {
+                        mask[idx] = false;
+                    }
+                }
+            }
             let hits = self
                 .colbert_index
                 .try_query_maxsim(query_tokens, Some(&mask), top_k)?;
@@ -4209,6 +4509,15 @@ impl NativeCollection {
                             for (i, m) in mask.iter_mut().enumerate() {
                                 if *m && seg.namespaces.get(&i).map(|s| s.as_str()) != Some(ns) {
                                     *m = false;
+                                }
+                            }
+                        }
+                        let expired_bm = seg.metadata_index.expired_bitmap(current_epoch_s() as i64);
+                        if !expired_bm.is_empty() {
+                            for doc_id in expired_bm.iter() {
+                                let idx = doc_id as usize;
+                                if idx < mask.len() {
+                                    mask[idx] = false;
                                 }
                             }
                         }
@@ -4661,6 +4970,7 @@ impl NativeCollection {
     /// Builds a lock-free compaction plan if any segment exceeds `tombstone_threshold` (default `0.20`)
     /// or >= 4 small sealed segments can be merged together.
     pub fn prepare_segment_compaction(&mut self, tombstone_threshold: Option<f64>) -> Option<CompactionPlan> {
+        let _ = self.expire_stale_documents();
         let sp = self.storage_path.as_ref()?;
         let threshold = tombstone_threshold.unwrap_or(0.20).clamp(0.0, 1.0);
         let guard = self.sealed.read().ok()?;
@@ -5651,6 +5961,7 @@ impl NativeCollection {
     }
 
     pub fn compact(&mut self) -> Result<(), SutraError> {
+        let _ = self.expire_stale_documents()?;
         if self.has_sealed_segments() {
             self.compact_segments(Some(0.0))?;
         }
@@ -6096,4 +6407,272 @@ pub fn merge_segment_query_outputs(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_ttl_hides_expired_docs_and_compact_reclaims_memtable_and_sealed() {
+        let dir = tempdir().unwrap();
+        let storage = dir.path().join("ttl_col");
+        let mut col =
+            NativeCollection::new("ttl_col".to_string(), 4, Metric::Cosine, Some(storage), true)
+                .unwrap();
+
+        let now_s = current_epoch_s();
+        let v = vec![1.0f32, 0.0, 0.0, 0.0];
+
+        col.upsert_with_options(
+            vec![
+                NativeDocument {
+                    id: "d_live".into(),
+                    text: "alpha memory item".into(),
+                    metadata: serde_json::json!({"tag": "mem"}),
+                    namespace: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "d_past".into(),
+                    text: "alpha memory item".into(),
+                    metadata: serde_json::json!({"tag": "mem", "expires_at": now_s.saturating_sub(30)}),
+                    namespace: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "d_ttl".into(),
+                    text: "alpha memory item".into(),
+                    metadata: serde_json::json!({"tag": "mem"}),
+                    namespace: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![v.clone(), v.clone(), v.clone()],
+            &[
+                UpsertDocMeta::default(),
+                UpsertDocMeta::default(),
+                UpsertDocMeta {
+                    ttl_secs: Some(3600),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        let d_ttl_doc = col.get_document_by_id("d_ttl").unwrap();
+        assert!(
+            d_ttl_doc
+                .metadata
+                .get("expires_at")
+                .and_then(|x| x.as_u64())
+                .is_some_and(|ts| ts >= now_s + 3500)
+        );
+
+        col.build_hnsw(None).unwrap();
+        assert_eq!(col.count(), 3);
+
+        // Unfiltered HNSW, exact filtered HNSW, and hybrid BM25+Vector must all hide d_past
+        let hits_unfiltered = col
+            .query(Some(&v), None, None, None, None, None, 10, false, None, 60, 1.0, 1.0, 1.0, 1.0, true)
+            .unwrap();
+        assert_eq!(hits_unfiltered.len(), 2);
+        assert!(hits_unfiltered.iter().all(|r| r.id != "d_past"));
+
+        let flt = serde_json::json!({"tag": "mem"});
+        let hits_filtered = col
+            .query(Some(&v), None, None, None, None, Some(&flt), 10, false, None, 60, 1.0, 1.0, 1.0, 1.0, true)
+            .unwrap();
+        assert_eq!(hits_filtered.len(), 2);
+        assert!(hits_filtered.iter().all(|r| r.id != "d_past"));
+
+        let hits_hybrid = col
+            .query(
+                Some(&v),
+                Some("alpha memory"),
+                None,
+                None,
+                None,
+                Some(&flt),
+                10,
+                true,
+                None,
+                60,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(hits_hybrid.len(), 2);
+        assert!(hits_hybrid.iter().all(|r| r.id != "d_past"));
+
+        col.compact().unwrap();
+        assert_eq!(col.count(), 2);
+        assert!(col.get_document_by_id("d_past").is_none());
+
+        // Flush to sealed segment and verify sealed segment TTL filtering + compaction reclaim
+        col.insert(
+            vec![NativeDocument {
+                id: "s_past".into(),
+                text: "alpha memory item".into(),
+                metadata: serde_json::json!({"tag": "seg", "expires_at": now_s.saturating_sub(5)}),
+                namespace: None,
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![v.clone()],
+        )
+        .unwrap();
+        col.flush_memtable_for_shutdown().unwrap();
+        assert_eq!(col.count(), 3);
+
+        let seg_flt = serde_json::json!({"tag": "seg"});
+        let seg_hits = col
+            .query(Some(&v), Some("alpha"), None, None, None, Some(&seg_flt), 10, true, None, 60, 1.0, 1.0, 1.0, 1.0, true)
+            .unwrap();
+        assert!(seg_hits.is_empty());
+
+        let all_hits = col
+            .query(Some(&v), None, None, None, None, None, 10, false, None, 60, 1.0, 1.0, 1.0, 1.0, true)
+            .unwrap();
+        assert_eq!(all_hits.len(), 2);
+        assert!(all_hits.iter().all(|r| r.id != "s_past"));
+
+        assert!(col.should_auto_compact());
+        col.compact().unwrap();
+        assert_eq!(col.count(), 2);
+        assert!(col.get_document_by_id("s_past").is_none());
+
+        // Auto-compaction on flush reclaims expired docs automatically when >25% stale
+        col.insert(
+            vec![NativeDocument {
+                id: "s_past_auto".into(),
+                text: "alpha auto expire".into(),
+                metadata: serde_json::json!({"tag": "auto", "expires_at": now_s.saturating_sub(5)}),
+                namespace: None,
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![v],
+        )
+        .unwrap();
+        col.flush_memtable_to_segment().unwrap();
+        assert_eq!(col.count(), 2);
+        assert!(col.get_document_by_id("s_past_auto").is_none());
+    }
+
+    #[test]
+    fn test_upsert_supersedes_id_and_logical_key_atomically() {
+        let dir = tempdir().unwrap();
+        let storage = dir.path().join("supersede_col");
+        let mut col =
+            NativeCollection::new("supersede_col".to_string(), 4, Metric::Cosine, Some(storage), true)
+                .unwrap();
+        let v = vec![1.0f32, 0.0, 0.0, 0.0];
+
+        // Same logical_key in two different namespaces; then flush into a sealed segment
+        col.upsert_with_options(
+            vec![
+                NativeDocument {
+                    id: "v1_a".into(),
+                    text: "prefers dark mode".into(),
+                    metadata: serde_json::json!({}),
+                    namespace: Some("ns_a".into()),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "v1_b".into(),
+                    text: "prefers light mode".into(),
+                    metadata: serde_json::json!({}),
+                    namespace: Some("ns_b".into()),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![v.clone(), v.clone()],
+            &[
+                UpsertDocMeta {
+                    logical_key: Some("theme".into()),
+                    ..Default::default()
+                },
+                UpsertDocMeta {
+                    logical_key: Some("theme".into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        col.flush_memtable_to_segment().unwrap();
+
+        // Upsert corrected preference in ns_a -> must retire sealed v1_a without touching ns_b
+        col.upsert_with_options(
+            vec![NativeDocument {
+                id: "v2_a".into(),
+                text: "prefers high contrast amber".into(),
+                metadata: serde_json::json!({}),
+                namespace: Some("ns_a".into()),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![v.clone()],
+            &[UpsertDocMeta {
+                logical_key: Some("theme".into()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        assert!(col.get_document_by_id("v1_a").is_none());
+        assert!(col.get_document_by_id("v2_a").is_some());
+        assert!(col.get_document_by_id("v1_b").is_some());
+        assert_eq!(col.count(), 2);
+
+        // Explicit supersedes_id retires v2_a atomically
+        col.upsert_with_options(
+            vec![NativeDocument {
+                id: "v3_a".into(),
+                text: "prefers obsidian theme".into(),
+                metadata: serde_json::json!({}),
+                namespace: Some("ns_a".into()),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![v.clone()],
+            &[UpsertDocMeta {
+                supersedes_id: Some("v2_a".into()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert!(col.get_document_by_id("v2_a").is_none());
+        assert!(col.get_document_by_id("v3_a").is_some());
+        assert_eq!(col.count(), 2);
+
+        // Invalid vector dimension must abort before retiring v3_a
+        let err = col.upsert_with_options(
+            vec![NativeDocument {
+                id: "v4_bad".into(),
+                text: "broken".into(),
+                metadata: serde_json::json!({}),
+                namespace: Some("ns_a".into()),
+                sparse_vector: None,
+                colbert_tokens: None,
+            }],
+            vec![vec![1.0f32]],
+            &[UpsertDocMeta {
+                supersedes_id: Some("v3_a".into()),
+                ..Default::default()
+            }],
+        );
+        assert!(err.is_err());
+        assert!(col.get_document_by_id("v3_a").is_some());
+        assert!(col.get_document_by_id("v4_bad").is_none());
+    }
 }
