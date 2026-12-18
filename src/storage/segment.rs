@@ -23,7 +23,10 @@ use crate::distance::simd::{compute_vector_score, normalize_copy, normalize_in_p
 use crate::distance::{BQArena, Metric, PQArena, SQ8Arena, VectorArena};
 use crate::error::SutraError;
 use crate::filter::{FilterEngine, SecondaryMetadataIndex};
-use crate::index::hnsw::{BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource};
+use crate::index::hnsw::{
+    exact_scan_filtered_indices, should_bypass_ann_for_filter, truncate_and_sort_topk, BqHnswSource,
+    HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
+};
 use crate::index::ivf::{IVFConfig, IVFIndex};
 use crate::sparse::SparseIndex;
 use crate::storage::index_file::index_sidecar_path;
@@ -1368,33 +1371,86 @@ impl SealedSegment {
             (has_vector as usize) + (has_text as usize) + (has_sparse as usize) + (has_colbert as usize);
 
         let eval_res = self.metadata_index.evaluate_filter_checked(params.filter);
+        let active_total = n.saturating_sub(tomb.len() as usize).max(1);
+        let has_complex = params.filter.is_some_and(crate::filter::has_complex_operators);
+        let exact_live_bm: Option<RoaringBitmap> = if !has_complex && params.namespace.is_none() {
+            match eval_res {
+                Some((ref bm, true)) => {
+                    let mut b = bm.clone();
+                    if !tomb.is_empty() {
+                        b -= &tomb;
+                    }
+                    Some(b)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let tight_cutoff = self.vectors_evicted
+            || (self.use_bq && self.metric != Metric::Euclidean)
+            || self.use_sq8
+            || self.use_pq;
 
-        // Fast-path 1: Low-selectivity Roaring bitmap exact SIMD scan before allocating O(N) masks
+        // Fast-path 1: Direct Roaring bitmap exact SIMD scan before allocating O(N) masks
         if let Some(normalized_q) = params.normalized_q {
-            if !has_text && !has_sparse && !has_colbert {
-                if let Some((ref bitmap, is_exact)) = eval_res {
-                    if is_exact && !params.filter.is_some_and(crate::filter::has_complex_operators) {
-                        let mut live_bm = bitmap.clone();
-                        live_bm -= &tomb;
-                        let bm_count = live_bm.len() as usize;
-                        if bm_count == 0 {
-                            return Ok(SegmentQueryOutput {
-                                direct_hits: Vec::new(),
-                                dense_candidates: Vec::new(),
-                                bm25_candidates: Vec::new(),
-                                sparse_candidates: Vec::new(),
-                                colbert_candidates: Vec::new(),
-                            });
-                        }
-                        let active_total = n.saturating_sub(tomb.len() as usize).max(1);
-                        let valid_ratio = (bm_count as f64) / (active_total as f64);
-                        if bm_count <= 2048 || (valid_ratio < 0.03 && bm_count <= 4096) {
+            if !has_text && !has_sparse && !has_colbert && !has_complex {
+                let live_cow: Option<Cow<'_, RoaringBitmap>> = if let Some(ref bm) = exact_live_bm {
+                    Some(Cow::Borrowed(bm))
+                } else if let Some((ref bitmap, true)) = eval_res {
+                    let mut b = bitmap.clone();
+                    if !tomb.is_empty() {
+                        b -= &tomb;
+                    }
+                    Some(Cow::Owned(b))
+                } else {
+                    None
+                };
+
+                if let Some(live_bm) = live_cow {
+                    let bm_count = live_bm.len() as usize;
+                    if bm_count == 0 {
+                        return Ok(SegmentQueryOutput {
+                            direct_hits: Vec::new(),
+                            dense_candidates: Vec::new(),
+                            bm25_candidates: Vec::new(),
+                            sparse_candidates: Vec::new(),
+                            colbert_candidates: Vec::new(),
+                        });
+                    }
+                    if should_bypass_ann_for_filter(bm_count, active_total, tight_cutoff, false) {
+                        let scored = if !self.vectors_evicted
+                            && self.vectors.len() >= n
+                            && !self.use_sq8
+                        {
+                            let mut indices = Vec::with_capacity(bm_count);
+                            for doc_id in live_bm.iter() {
+                                let idx = doc_id as usize;
+                                if idx >= n {
+                                    continue;
+                                }
+                                if let Some(ns) = params.namespace {
+                                    if self.namespaces.get(&idx).map(|s| s.as_str()) != Some(ns) {
+                                        continue;
+                                    }
+                                }
+                                indices.push(idx);
+                            }
+                            exact_scan_filtered_indices(
+                                &self.vectors,
+                                &indices,
+                                normalized_q,
+                                self.metric,
+                                is_cosine,
+                                params.top_k,
+                            )?
+                        } else {
                             let q_sum: f32 = if self.use_sq8 && self.vectors_evicted {
                                 normalized_q.iter().sum()
                             } else {
                                 0.0
                             };
-                            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(bm_count);
+                            let mut tmp: Vec<(usize, f32)> = Vec::with_capacity(bm_count);
                             for doc_id in live_bm.iter() {
                                 let idx = doc_id as usize;
                                 if idx >= n {
@@ -1437,66 +1493,145 @@ impl SealedSegment {
                                     continue;
                                 };
                                 if score.is_finite() {
-                                    scored.push((idx, score));
+                                    tmp.push((idx, score));
                                 }
                             }
-                            if scored.len() > params.top_k {
-                                scored.select_nth_unstable_by(params.top_k - 1, |a, b| {
-                                    b.1.partial_cmp(&a.1)
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                        .then_with(|| a.0.cmp(&b.0))
-                                });
-                                scored.truncate(params.top_k);
-                            }
-                            scored.sort_by(|a, b| {
-                                b.1.partial_cmp(&a.1)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                    .then_with(|| a.0.cmp(&b.0))
-                            });
-                            let hits = scored
-                                .into_iter()
-                                .map(|(idx, sc)| {
-                                    self.build_search_result(idx, sc, Some(sc), None, None, None)
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let dense_candidates = if params.return_raw_modalities {
-                                hits.iter().map(|r| (r.clone(), r.score)).collect()
-                            } else {
-                                Vec::new()
-                            };
-                            return Ok(SegmentQueryOutput {
-                                direct_hits: hits,
-                                dense_candidates,
-                                bm25_candidates: Vec::new(),
-                                sparse_candidates: Vec::new(),
-                                colbert_candidates: Vec::new(),
-                            });
-                        }
+                            truncate_and_sort_topk(&mut tmp, params.top_k);
+                            tmp
+                        };
+                        let hits = scored
+                            .into_iter()
+                            .map(|(idx, sc)| {
+                                self.build_search_result(idx, sc, Some(sc), None, None, None)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let dense_candidates = if params.return_raw_modalities {
+                            hits.iter().map(|r| (r.clone(), r.score)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok(SegmentQueryOutput {
+                            direct_hits: hits,
+                            dense_candidates,
+                            bm25_candidates: Vec::new(),
+                            sparse_candidates: Vec::new(),
+                            colbert_candidates: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let is_filtered = params.filter.is_some() || params.namespace.is_some();
+        let hnsw_is_quantized = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
+        let can_use_hnsw = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+
+        // Fast-path 2: Pure-vector HNSW with exact bitmap (or unfiltered with no tombstones)
+        // skips allocating O(N) boolean masks and dense_scores buffers completely.
+        if let Some(normalized_q) = params.normalized_q {
+            if params.use_ann
+                && (!has_text && !has_sparse && !has_colbert || !params.hybrid)
+                && !self.dirty_index
+                && can_use_hnsw
+                && (exact_live_bm.is_some()
+                    || (params.filter.is_none() && params.namespace.is_none() && tomb.is_empty()))
+            {
+                let fast_valid = exact_live_bm
+                    .as_ref()
+                    .map(|b| b.len() as usize)
+                    .unwrap_or(active_total);
+                if fast_valid == 0 {
+                    return Ok(SegmentQueryOutput {
+                        direct_hits: Vec::new(),
+                        dense_candidates: Vec::new(),
+                        bm25_candidates: Vec::new(),
+                        sparse_candidates: Vec::new(),
+                        colbert_candidates: Vec::new(),
+                    });
+                }
+                if !should_bypass_ann_for_filter(
+                    fast_valid,
+                    active_total,
+                    tight_cutoff,
+                    hnsw_is_quantized && !is_filtered,
+                ) {
+                    if let Some(ref hnsw) = self.hnsw {
+                        let ann_res = hnsw.search_two_stage(
+                            normalized_q,
+                            self.dimension,
+                            params.top_k,
+                            params.rerank_k,
+                            self.metric,
+                            is_cosine,
+                            exact_live_bm.as_ref(),
+                            Some(&self.vectors),
+                            Some(&self.sq8_vectors),
+                            Some(&self.bq_vectors),
+                            self.bq_centroid.as_deref(),
+                            |idx| self.get_vector(idx),
+                        )?;
+                        let hits = ann_res
+                            .into_iter()
+                            .map(|(id, sc)| {
+                                self.build_search_result(id as usize, sc, Some(sc), None, None, None)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let dense_candidates = if params.return_raw_modalities && num_modalities == 1 {
+                            hits.iter().map(|r| (r.clone(), r.score)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok(SegmentQueryOutput {
+                            direct_hits: hits,
+                            dense_candidates,
+                            bm25_candidates: Vec::new(),
+                            sparse_candidates: Vec::new(),
+                            colbert_candidates: Vec::new(),
+                        });
                     }
                 }
             }
         }
 
         // Build per-segment boolean mask & allowed Roaring bitmap
-        let mut mask = vec![true; n];
+        let mut mask = if eval_res.is_some() {
+            vec![false; n]
+        } else {
+            vec![true; n]
+        };
         let mut index_exact = true;
-        let mut exact_bitmap: Option<RoaringBitmap> = None;
+        let mut exact_bitmap: Option<RoaringBitmap> = exact_live_bm;
         if let Some((bitmap, is_exact)) = eval_res {
             index_exact = is_exact;
-            for (i, m) in mask.iter_mut().enumerate() {
-                *m = bitmap.contains(i as u32);
-            }
-            if is_exact
-                && !params.filter.is_some_and(crate::filter::has_complex_operators)
-                && params.namespace.is_none()
-            {
-                let mut bm = bitmap;
-                bm -= &tomb;
-                exact_bitmap = Some(bm);
+            if let Some(ref bm) = exact_bitmap {
+                for id in bm.iter() {
+                    let idx = id as usize;
+                    if idx < n {
+                        mask[idx] = true;
+                    }
+                }
+            } else {
+                for id in bitmap.iter() {
+                    let idx = id as usize;
+                    if idx < n {
+                        mask[idx] = true;
+                    }
+                }
+                if is_exact && !has_complex && params.namespace.is_none() {
+                    let mut bm = bitmap;
+                    bm -= &tomb;
+                    exact_bitmap = Some(bm);
+                }
             }
         }
 
-        if !index_exact || params.filter.is_some_and(crate::filter::has_complex_operators) {
+        if !index_exact || has_complex {
             for (i, m) in mask.iter_mut().enumerate() {
                 if *m && !tomb.contains(i as u32) {
                     *m = self
@@ -1507,7 +1642,7 @@ impl SealedSegment {
                     *m = false;
                 }
             }
-        } else {
+        } else if exact_bitmap.is_none() {
             for id_u32 in tomb.iter() {
                 let idx = id_u32 as usize;
                 if idx < n {
@@ -1535,22 +1670,12 @@ impl SealedSegment {
             });
         }
 
-        let active_total = n.saturating_sub(tomb.len() as usize).max(1);
-        let valid_ratio = (valid_count as f64) / (active_total as f64);
-        let is_filtered = params.filter.is_some() || params.namespace.is_some();
-        let hnsw_is_quantized = self
-            .hnsw
-            .as_ref()
-            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
-        let should_bypass_hnsw = if hnsw_is_quantized && !is_filtered {
-            valid_count <= 64
-        } else {
-            valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096)
-        };
-        let can_use_hnsw = self
-            .hnsw
-            .as_ref()
-            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+        let should_bypass_hnsw = should_bypass_ann_for_filter(
+            valid_count,
+            active_total,
+            tight_cutoff,
+            hnsw_is_quantized && !is_filtered,
+        );
         let can_use_ivf = !self.vectors_evicted && self.ivf.is_some();
         let cand_k = if params.hybrid && num_modalities >= 2 {
             params.top_k.saturating_mul(4).max(64).min(n)
@@ -1809,19 +1934,7 @@ impl SealedSegment {
                 .filter(|&i| mask[i] && dense_scores[i].is_finite())
                 .map(|i| (i, dense_scores[i]))
                 .collect();
-            if valid.len() > params.top_k {
-                valid.select_nth_unstable_by(params.top_k - 1, |a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                valid.truncate(params.top_k);
-            }
-            valid.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+            truncate_and_sort_topk(&mut valid, params.top_k);
             let hits = valid
                 .into_iter()
                 .map(|(idx, sc)| self.build_search_result(idx, sc, Some(sc), None, None, None))
@@ -2171,5 +2284,101 @@ mod tests {
             .unwrap();
         assert_eq!(non_hybrid.direct_hits.len(), 2);
         assert_eq!(non_hybrid.direct_hits[0].id, "doc_0");
+    }
+
+    #[test]
+    fn test_segment_filtered_search_selectivity_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let segs_root = dir.path().join("segments");
+        let n = 5000usize;
+        let dim = 32usize;
+        let mut docs = Vec::with_capacity(n);
+        let mut vecs = Vec::with_capacity(n * dim);
+
+        for i in 0..n {
+            let mut v = vec![0.0f32; dim];
+            v[i % dim] = 1.0;
+            v[(i * 7 + 3) % dim] += 0.25;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            for x in &mut v {
+                *x /= norm;
+            }
+            vecs.extend_from_slice(&v);
+            docs.push(NativeDocument {
+                id: format!("d_{:04}", i),
+                text: format!("doc {}", i),
+                metadata: serde_json::json!({
+                    "b100": format!("v_{:02}", i % 100),
+                    "b20": format!("v_{:02}", i % 20),
+                    "b5": format!("v_{:02}", i % 5),
+                }),
+                namespace: None,
+                sparse_vector: None,
+                colbert_tokens: None,
+            });
+        }
+
+        let cfg = SegmentBuildConfig {
+            segment_id: 1,
+            min_lsn: 1,
+            max_lsn: n as u64,
+            dimension: dim,
+            metric: Metric::Cosine,
+            analyzer: crate::bm25::Analyzer::default(),
+            hnsw_config: Some(HNSWConfig {
+                m: 16,
+                m0: 32,
+                ef_construction: 100,
+                ef_search: 128,
+                ml: 1.0 / (16.0f64).ln(),
+                seed: 42,
+            }),
+            hnsw_quantization: HnswQuantization::Fp32,
+            ivf_config: None,
+            enable_bq: false,
+            enable_sq8: false,
+            enable_pq: false,
+            pq_m: None,
+        };
+        let (seg, _) = SealedSegment::write_segment(&segs_root, docs, vecs, cfg).unwrap();
+
+        let q = {
+            let mut v = vec![0.0f32; dim];
+            v[0] = 1.0;
+            v[3] += 0.25;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+
+        for (field, modulus) in [("b100", 100usize), ("b20", 20usize), ("b5", 5usize)] {
+            let flt = serde_json::json!({ field: "v_00" });
+            let out = seg
+                .query_segment(&SegmentQueryParams {
+                    normalized_q: Some(&q),
+                    text: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                    namespace: None,
+                    filter: Some(&flt),
+                    top_k: 10,
+                    rerank_k: None,
+                    hybrid: false,
+                    use_ann: true,
+                    idf_overrides: None,
+                    avg_dl_override: None,
+                    return_raw_modalities: false,
+                })
+                .unwrap();
+            assert_eq!(out.direct_hits.len(), 10);
+            for hit in &out.direct_hits {
+                let idx: usize = hit.id.strip_prefix("d_").unwrap().parse().unwrap();
+                assert_eq!(idx % modulus, 0, "filter violation for {}", field);
+            }
+            // Ground truth exact similarity for doc_0 is 1.0 because q == doc_0
+            assert_eq!(out.direct_hits[0].id, "d_0000");
+        }
     }
 }

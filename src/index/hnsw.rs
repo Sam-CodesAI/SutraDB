@@ -31,6 +31,116 @@ fn prefetch_slice<T>(slice: &[T]) {
     let _ = slice;
 }
 
+/// Cost-based planner gate: returns true when exact SIMD scoring over `valid_count`
+/// matches is cheaper than filtered HNSW graph traversal.
+#[inline]
+pub(crate) fn should_bypass_ann_for_filter(
+    valid_count: usize,
+    active_total: usize,
+    tight_cutoff: bool,
+    is_quantized_hnsw_unfiltered: bool,
+) -> bool {
+    if is_quantized_hnsw_unfiltered {
+        return valid_count <= 64;
+    }
+    let valid_ratio = (valid_count as f64) / (active_total.max(1) as f64);
+    if tight_cutoff {
+        valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096)
+    } else {
+        valid_count <= 4096 || (valid_ratio <= 0.10 && valid_count <= 8192)
+    }
+}
+
+#[inline]
+pub(crate) fn truncate_and_sort_topk(scored: &mut Vec<(usize, f32)>, top_k: usize) {
+    if top_k == 0 {
+        scored.clear();
+        return;
+    }
+    if scored.len() > top_k {
+        scored.select_nth_unstable_by(top_k - 1, |a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(top_k);
+    }
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+}
+
+fn score_indices_chunk<V: VectorStore + ?Sized>(
+    vectors: &V,
+    chunk: &[usize],
+    normalized_q: &[f32],
+    metric: Metric,
+    is_cosine: bool,
+) -> Result<Vec<(usize, f32)>, SutraError> {
+    let v_len = vectors.vec_len();
+    let mut out = Vec::with_capacity(chunk.len());
+    if chunk.is_empty() {
+        return Ok(out);
+    }
+    if chunk[0] < v_len {
+        prefetch_slice(vectors.vec_slice(chunk[0]));
+    }
+    if chunk.len() > 1 && chunk[1] < v_len {
+        prefetch_slice(vectors.vec_slice(chunk[1]));
+    }
+    for (pos, &idx) in chunk.iter().enumerate() {
+        if pos + 2 < chunk.len() {
+            let next_idx = chunk[pos + 2];
+            if next_idx < v_len {
+                prefetch_slice(vectors.vec_slice(next_idx));
+            }
+        }
+        if idx >= v_len {
+            continue;
+        }
+        let score = compute_vector_score(normalized_q, vectors.vec_slice(idx), metric, is_cosine)?;
+        if score.is_finite() {
+            out.push((idx, score));
+        }
+    }
+    Ok(out)
+}
+
+/// Exact prefetched SIMD scoring over a filtered list of resident vector indices.
+pub(crate) fn exact_scan_filtered_indices<V: VectorStore + Sync + ?Sized>(
+    vectors: &V,
+    indices: &[usize],
+    normalized_q: &[f32],
+    metric: Metric,
+    is_cosine: bool,
+    top_k: usize,
+) -> Result<Vec<(usize, f32)>, SutraError> {
+    if indices.is_empty() || top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let mut scored = if indices.len() >= 1024 {
+        let chunk_results = indices
+            .par_chunks(256)
+            .map(|chunk| -> Result<Vec<(usize, f32)>, SutraError> {
+                let mut local = score_indices_chunk(vectors, chunk, normalized_q, metric, is_cosine)?;
+                truncate_and_sort_topk(&mut local, top_k);
+                Ok(local)
+            })
+            .collect::<Result<Vec<Vec<(usize, f32)>>, SutraError>>()?;
+        let mut merged = Vec::with_capacity(chunk_results.len() * top_k.min(256));
+        for part in chunk_results {
+            merged.extend(part);
+        }
+        merged
+    } else {
+        score_indices_chunk(vectors, indices, normalized_q, metric, is_cosine)?
+    };
+    truncate_and_sort_topk(&mut scored, top_k);
+    Ok(scored)
+}
+
 /// Vector scoring precision used for HNSW graph construction and traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HnswQuantization {
@@ -1494,51 +1604,39 @@ impl HNSWIndex {
         let mut enter_pts = vec![curr_obj];
         let mut effective_ef = ef_search.max(k);
 
-        // Predicate-aware ACORN multi-seeding when filter selectivity is restrictive (< 20%)
+        // Filtered HNSW: `search_layer_source` already checks `is_valid(nbr)` before pushing to
+        // `scratch.results`, so `effective_ef` bounds matching results rather than total visits.
+        // Avoid inflating `effective_ef` by `1 / selectivity` (which causes O(1 / selectivity^2)
+        // graph floods) and avoid collecting all filtered IDs into a temporary Vec.
+        let mut valid_est = total_nodes;
         if filter.is_filtered() {
-            let valid_ids: Vec<u32> = match filter {
-                FilterMask::Bitmap(bm) => bm
-                    .iter()
-                    .filter(|&id| {
-                        (id as usize) < self.layers[0].len()
-                            && self.node_levels.get(id as usize).copied().flatten().is_some()
-                            && !self.tombstones.contains(id)
-                    })
-                    .collect(),
+            let layer0_len = self.layers[0].len();
+            valid_est = match filter {
+                FilterMask::Bitmap(bm) => bm.len() as usize,
                 FilterMask::Slice(m) => m
                     .iter()
                     .enumerate()
-                    .filter_map(|(idx, &ok)| {
-                        let id = idx as u32;
-                        if ok
-                            && idx < self.layers[0].len()
-                            && self.node_levels.get(idx).copied().flatten().is_some()
-                            && !self.tombstones.contains(id)
-                        {
-                            Some(id)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-                FilterMask::None => Vec::new(),
+                    .take(layer0_len)
+                    .filter(|&(idx, &ok)| ok && !self.tombstones.contains(idx as u32))
+                    .count(),
+                FilterMask::None => layer0_len,
             };
-
-            if valid_ids.is_empty() {
+            if valid_est == 0 {
                 return Ok(Vec::new());
             }
 
-            let selectivity = valid_ids.len() as f32 / total_nodes as f32;
+            let selectivity = (valid_est as f32) / (total_nodes as f32);
             if selectivity < 0.25 {
-                let sample_cap = effective_ef.max(32).min(valid_ids.len());
-                let step = (valid_ids.len() / sample_cap).max(1);
-                for &vid in valid_ids.iter().step_by(step).take(sample_cap) {
+                for vid in self.collect_strided_valid_ids(filter, 16, valid_est) {
                     if vid != curr_obj {
                         enter_pts.push(vid);
                     }
                 }
-                let boosted = ((effective_ef as f32) / selectivity.max(0.02)).ceil() as usize;
-                effective_ef = boosted.min(effective_ef.max(1024)).max(effective_ef);
+                if selectivity < 0.20 {
+                    let min_valid_ef = k.saturating_mul(4).max(32).min(effective_ef);
+                    let scaled = ((effective_ef as f32) * (selectivity / 0.20)).ceil() as usize;
+                    effective_ef = scaled.clamp(min_valid_ef, effective_ef);
+                }
             }
         }
 
@@ -1552,29 +1650,9 @@ impl HNSWIndex {
         )?;
 
         if candidates.len() < k && filter.is_filtered() {
-            let valid_ids: Vec<u32> = match filter {
-                FilterMask::Bitmap(bm) => bm
-                    .iter()
-                    .filter(|&id| !self.tombstones.contains(id) && (id as usize) < self.layers[0].len())
-                    .collect(),
-                FilterMask::Slice(m) => m
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, &ok)| {
-                        let id = idx as u32;
-                        if ok && !self.tombstones.contains(id) && idx < self.layers[0].len() {
-                            Some(id)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-                FilterMask::None => Vec::new(),
-            };
-            if !valid_ids.is_empty() {
-                let sample_cap = effective_ef.max(64);
-                let step = (valid_ids.len() / sample_cap).max(1);
-                let valid_eps: Vec<u32> = valid_ids.into_iter().step_by(step).take(sample_cap).collect();
+            let sample_cap = effective_ef.max(64).min(valid_est);
+            let valid_eps = self.collect_strided_valid_ids(filter, sample_cap, valid_est);
+            if !valid_eps.is_empty() {
                 let extra = self.search_layer_with_source(
                     &q,
                     &valid_eps,
@@ -1599,6 +1677,70 @@ impl HNSWIndex {
         }
 
         Ok(results)
+    }
+
+    fn collect_strided_valid_ids(
+        &self,
+        filter: FilterMask<'_>,
+        limit: usize,
+        approx_valid: usize,
+    ) -> Vec<u32> {
+        if limit == 0 || approx_valid == 0 || self.layers.is_empty() {
+            return Vec::new();
+        }
+        let layer0_len = self.layers[0].len();
+        let step = (approx_valid / limit).max(1);
+        let mut out = Vec::with_capacity(limit.min(approx_valid));
+        match filter {
+            FilterMask::Bitmap(bm) => {
+                for id in bm.iter().step_by(step) {
+                    let idx = id as usize;
+                    if idx < layer0_len
+                        && self.node_levels.get(idx).copied().flatten().is_some()
+                        && !self.tombstones.contains(id)
+                    {
+                        out.push(id);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    for id in bm.iter() {
+                        let idx = id as usize;
+                        if idx < layer0_len
+                            && self.node_levels.get(idx).copied().flatten().is_some()
+                            && !self.tombstones.contains(id)
+                        {
+                            out.push(id);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            FilterMask::Slice(m) => {
+                let mut matched = 0usize;
+                for (idx, &ok) in m.iter().enumerate().take(layer0_len) {
+                    let id = idx as u32;
+                    if ok
+                        && self.node_levels.get(idx).copied().flatten().is_some()
+                        && !self.tombstones.contains(id)
+                    {
+                        if matched.is_multiple_of(step) {
+                            out.push(id);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                        matched += 1;
+                    }
+                }
+            }
+            FilterMask::None => {}
+        }
+        out
     }
 
     /// Queries the HNSW graph using any `HnswVectorSource` (FP32, SQ8, or BQ) and a `RoaringBitmap` filter mask.
@@ -1821,5 +1963,94 @@ mod tests {
         index.compact_tombstones();
         assert!(index.tombstones.is_empty());
         assert!(index.node_level(ep).is_none());
+    }
+
+    #[test]
+    fn test_hnsw_filtered_recall_1_5_20_pct() {
+        // Build 4,000 normalized 64-d clustered vectors (20 clusters) and measure Recall@10 across 1%, 5%, 20%.
+        let n = 4000usize;
+        let dim = 64usize;
+        let clusters = 20usize;
+        let mut rng = StdRng::seed_from_u64(42);
+
+        let mut centroids = Vec::with_capacity(clusters);
+        for _ in 0..clusters {
+            let mut c: Vec<f32> = (0..dim).map(|_| rng.gen::<f32>() - 0.5).collect();
+            let norm = c.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            for v in &mut c {
+                *v /= norm;
+            }
+            centroids.push(c);
+        }
+
+        let mut vectors = Vec::with_capacity(n);
+        for i in 0..n {
+            let c = &centroids[i % clusters];
+            let mut v: Vec<f32> = c
+                .iter()
+                .map(|&x| x + 0.05 * (rng.gen::<f32>() - 0.5))
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            for x in &mut v {
+                *x /= norm;
+            }
+            vectors.push(v);
+        }
+
+        let mut index = HNSWIndex::new(HNSWConfig {
+            m: 16,
+            m0: 32,
+            ef_construction: 100,
+            ef_search: 128,
+            ml: 1.0 / (16.0f64).ln(),
+            seed: 42,
+        });
+        let ids: Vec<u32> = (0..n as u32).collect();
+        index.build_batch(&ids, &vectors, Metric::Cosine, true).unwrap();
+
+        for mod_bucket in [100usize, 20usize, 5usize] {
+            let mut bm = RoaringBitmap::new();
+            for i in (0..n).step_by(mod_bucket) {
+                bm.insert(i as u32);
+            }
+
+            let mut total_hits = 0usize;
+            let queries = 20usize;
+            let top_k = 10usize;
+            for q_idx in 0..queries {
+                let q = &vectors[q_idx * 7 + 1];
+                let mut exact: Vec<(u32, f32)> = bm
+                    .iter()
+                    .map(|id| {
+                        let sc = compute_vector_score(q, &vectors[id as usize], Metric::Cosine, true)
+                            .unwrap();
+                        (id, sc)
+                    })
+                    .collect();
+                exact.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+                let truth: HashSet<u32> = exact.iter().take(top_k).map(|&(id, _)| id).collect();
+
+                let ann = index
+                    .search_with_bitmap(q, &vectors, top_k, 128, Metric::Cosine, true, Some(&bm))
+                    .unwrap();
+                assert_eq!(ann.len(), top_k);
+                total_hits += ann.iter().filter(|&&(id, _)| truth.contains(&id)).count();
+            }
+            let recall = total_hits as f64 / (queries * top_k) as f64;
+            assert!(
+                recall >= 0.98,
+                "Expected filtered HNSW Recall@10 >= 0.98 for mod_bucket={}, got {:.3}",
+                mod_bucket,
+                recall
+            );
+        }
+
+        // Verify cost-based planner cutoff boundaries across 50K and 500K simulated totals:
+        // Resident FP32 (`tight_cutoff=false`): 1% (500) and 5% (2,500) of 50K bypass HNSW,
+        // while 20% (10,000) of 50K and 5% (25,000) of 500K route through filtered HNSW.
+        assert!(should_bypass_ann_for_filter(500, 50_000, false, false));
+        assert!(should_bypass_ann_for_filter(2_500, 50_000, false, false));
+        assert!(!should_bypass_ann_for_filter(10_000, 50_000, false, false));
+        assert!(!should_bypass_ann_for_filter(25_000, 500_000, false, false));
     }
 }

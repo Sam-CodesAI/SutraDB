@@ -21,7 +21,8 @@ use crate::error::SutraError;
 use crate::filter::FilterEngine;
 use crate::fusion::{linear_score_fusion, reciprocal_rank_fusion, TimeDecayConfig};
 use crate::index::hnsw::{
-    BqHnswSource, HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
+    exact_scan_filtered_indices, should_bypass_ann_for_filter, truncate_and_sort_topk, BqHnswSource,
+    HNSWConfig, HNSWIndex, HnswQuantization, Sq8HnswSource,
 };
 use crate::index::ivf::{auto_n_lists, IVFConfig, IVFIndex};
 use crate::storage::wal::{list_rotated_wals_sorted, replay_wal_file_readonly};
@@ -2723,28 +2724,93 @@ impl NativeCollection {
 
         // 1. Sub-microsecond SecondaryMetadataIndex lookup BEFORE any O(N) mask allocation
         let eval_res = self.metadata_index.evaluate_filter_checked(filter);
-        if let Some(q_vec) = vector {
-            if !has_text && !has_sparse && !has_colbert {
-                if let Some((ref bitmap, is_exact)) = eval_res {
-                    if is_exact && !filter.is_some_and(crate::filter::has_complex_operators) {
-                        let bm_count = bitmap.len() as usize;
-                        if bm_count == 0 {
-                            return Ok(Vec::new());
+        let active_total = self.count().max(1);
+        let has_complex = filter.is_some_and(crate::filter::has_complex_operators);
+        let has_mem_tombstones = self.tombstones.iter().any(|&t| t);
+        let exact_live_bm: Option<RoaringBitmap> = if !has_complex && namespace.is_none() {
+            match eval_res {
+                Some((ref bm, true)) => {
+                    let mut b = bm.clone();
+                    if has_mem_tombstones {
+                        for (i, &t) in self.tombstones.iter().enumerate() {
+                            if t {
+                                b.remove(i as u32);
+                            }
                         }
-                        let active_total = self.count().max(1);
-                        let valid_ratio = (bm_count as f64) / (active_total as f64);
-                        if bm_count <= 2048 || (valid_ratio < 0.03 && bm_count <= 4096) {
-                            let normalized_q =
-                                if is_cosine { normalize_copy(q_vec) } else { q_vec.to_vec() };
+                    }
+                    Some(b)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let tight_cutoff = self.vectors_evicted
+            || (self.use_bq && self.metric != Metric::Euclidean)
+            || self.use_sq8
+            || self.use_pq;
+
+        if let Some(q_vec) = vector {
+            if !has_text && !has_sparse && !has_colbert && !has_complex {
+                let live_cow: Option<Cow<'_, RoaringBitmap>> = if let Some(ref bm) = exact_live_bm {
+                    Some(Cow::Borrowed(bm))
+                } else if let Some((ref bitmap, true)) = eval_res {
+                    let mut b = bitmap.clone();
+                    if has_mem_tombstones {
+                        for (i, &t) in self.tombstones.iter().enumerate() {
+                            if t {
+                                b.remove(i as u32);
+                            }
+                        }
+                    }
+                    Some(Cow::Owned(b))
+                } else {
+                    None
+                };
+
+                if let Some(live_bm) = live_cow {
+                    let bm_count = live_bm.len() as usize;
+                    if bm_count == 0 {
+                        return Ok(Vec::new());
+                    }
+                    if should_bypass_ann_for_filter(bm_count, active_total, tight_cutoff, false) {
+                        let normalized_q =
+                            if is_cosine { normalize_copy(q_vec) } else { q_vec.to_vec() };
+                        let scored = if !self.vectors_evicted
+                            && self.vectors.len() >= n
+                            && !self.use_sq8
+                        {
+                            let mut indices = Vec::with_capacity(bm_count);
+                            for doc_id in live_bm.iter() {
+                                let idx = doc_id as usize;
+                                if idx >= n {
+                                    continue;
+                                }
+                                if let Some(ns) = namespace {
+                                    if self.documents.namespace_at(idx) != Some(ns) {
+                                        continue;
+                                    }
+                                }
+                                indices.push(idx);
+                            }
+                            exact_scan_filtered_indices(
+                                &self.vectors,
+                                &indices,
+                                &normalized_q,
+                                self.metric,
+                                is_cosine,
+                                top_k,
+                            )?
+                        } else {
                             let q_sum: f32 = if self.use_sq8 && self.vectors_evicted {
                                 normalized_q.iter().sum()
                             } else {
                                 0.0
                             };
-                            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(bm_count);
-                            for doc_id in bitmap.iter() {
+                            let mut tmp: Vec<(usize, f32)> = Vec::with_capacity(bm_count);
+                            for doc_id in live_bm.iter() {
                                 let idx = doc_id as usize;
-                                if idx >= n || (idx < self.tombstones.len() && self.tombstones[idx]) {
+                                if idx >= n {
                                     continue;
                                 }
                                 if let Some(ns) = namespace {
@@ -2777,51 +2843,126 @@ impl NativeCollection {
                                     continue;
                                 };
                                 if score.is_finite() {
-                                    scored.push((idx, score));
+                                    tmp.push((idx, score));
                                 }
                             }
-                            if scored.len() > top_k {
-                                scored.select_nth_unstable_by(top_k - 1, |a, b| {
-                                    b.1.partial_cmp(&a.1)
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                        .then_with(|| a.0.cmp(&b.0))
-                                });
-                                scored.truncate(top_k);
-                            }
-                            scored.sort_by(|a, b| {
-                                b.1.partial_cmp(&a.1)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                    .then_with(|| a.0.cmp(&b.0))
-                            });
-                            return scored
-                                .into_iter()
-                                .map(|(idx, score)| {
-                                    self.build_search_result(idx, score, Some(score), None, None, None)
-                                })
-                                .collect();
-                        }
+                            truncate_and_sort_topk(&mut tmp, top_k);
+                            tmp
+                        };
+                        return scored
+                            .into_iter()
+                            .map(|(idx, score)| {
+                                self.build_search_result(idx, score, Some(score), None, None, None)
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+
+        let is_filtered = filter.is_some() || namespace.is_some();
+        let hnsw_is_quantized = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
+        let can_use_hnsw = self
+            .hnsw
+            .as_ref()
+            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+
+        // Fast-path 2: Pure-vector HNSW with exact bitmap (or unfiltered with no tombstones)
+        // avoids allocating O(N) boolean masks and dense_scores buffers.
+        if let Some(q_vec) = vector {
+            if use_ann
+                && !has_text
+                && !has_sparse
+                && !has_colbert
+                && !self.dirty_index
+                && can_use_hnsw
+                && (exact_live_bm.is_some()
+                    || (filter.is_none() && namespace.is_none() && !has_mem_tombstones))
+            {
+                let fast_valid = exact_live_bm
+                    .as_ref()
+                    .map(|b| b.len() as usize)
+                    .unwrap_or(active_total);
+                if fast_valid == 0 {
+                    return Ok(Vec::new());
+                }
+                if !should_bypass_ann_for_filter(
+                    fast_valid,
+                    active_total,
+                    tight_cutoff,
+                    hnsw_is_quantized && !is_filtered,
+                ) {
+                    if let Some(hnsw) = self.hnsw.as_ref() {
+                        let normalized_q =
+                            if is_cosine { normalize_copy(q_vec) } else { q_vec.to_vec() };
+                        let ann_res = hnsw.search_two_stage(
+                            &normalized_q,
+                            self.dimension,
+                            top_k,
+                            rerank_k,
+                            self.metric,
+                            is_cosine,
+                            exact_live_bm.as_ref(),
+                            Some(&self.vectors),
+                            Some(&self.sq8_vectors),
+                            Some(&self.bq_vectors),
+                            self.bq_centroid.as_deref(),
+                            |idx| self.get_vector(idx),
+                        )?;
+                        return ann_res
+                            .into_iter()
+                            .map(|(id, score)| {
+                                self.build_search_result(
+                                    id as usize,
+                                    score,
+                                    Some(score),
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            })
+                            .collect();
                     }
                 }
             }
         }
 
         // 2. Build compound mask: metadata filter & tombstones & namespace isolation
-        let mut mask = vec![true; n];
+        let mut mask = if eval_res.is_some() {
+            vec![false; n]
+        } else {
+            vec![true; n]
+        };
         let mut index_exact = true;
-        let mut exact_filter_bitmap: Option<roaring::RoaringBitmap> = None;
+        let mut exact_filter_bitmap: Option<RoaringBitmap> = exact_live_bm;
         if let Some((bitmap, is_exact)) = eval_res {
             index_exact = is_exact;
-            for (i, m) in mask.iter_mut().enumerate() {
-                *m = bitmap.contains(i as u32);
-            }
-            if is_exact && !filter.is_some_and(crate::filter::has_complex_operators) && namespace.is_none() {
-                exact_filter_bitmap = Some(bitmap);
+            if let Some(ref bm) = exact_filter_bitmap {
+                for id in bm.iter() {
+                    let idx = id as usize;
+                    if idx < n {
+                        mask[idx] = true;
+                    }
+                }
+            } else {
+                for id in bitmap.iter() {
+                    let idx = id as usize;
+                    if idx < n {
+                        mask[idx] = true;
+                    }
+                }
+                if is_exact && !has_complex && namespace.is_none() {
+                    exact_filter_bitmap = Some(bitmap);
+                }
             }
         }
 
         // If the filter has complex operators ($geo_within, $geo_box, $regex, etc.) or index returned a superset,
         // verify remaining matching candidates with the full AST FilterEngine.
-        if !index_exact || filter.is_some_and(crate::filter::has_complex_operators) {
+        if !index_exact || has_complex {
             for (i, m) in mask.iter_mut().enumerate() {
                 if *m {
                     *m = self
@@ -2833,9 +2974,11 @@ impl NativeCollection {
             }
         }
 
-        for (i, &t) in self.tombstones.iter().enumerate() {
-            if t && i < mask.len() {
-                mask[i] = false;
+        if has_mem_tombstones {
+            for (i, &t) in self.tombstones.iter().enumerate() {
+                if t && i < mask.len() {
+                    mask[i] = false;
+                }
             }
         }
 
@@ -2852,26 +2995,13 @@ impl NativeCollection {
             return Ok(Vec::new());
         }
 
-        // 3. Cost-Based Query Planning:
-        // Bypass HNSW for restrictive candidate pools (<= 2048 or < 3% selectivity up to 4096) where
-        // exact SIMD scan over matching docs is sub-millisecond and avoids high-ef HNSW hops.
-        // For unfiltered quantized HNSW (SQ8/BQ) with FP32 evicted to mmap, only bypass when tiny (<= 64)
-        // so Stage-1 quantized HNSW + Stage-2 mmap reranking is always exercised.
-        let valid_ratio = (valid_count as f64) / (self.count().max(1) as f64);
-        let is_filtered = filter.is_some() || namespace.is_some();
-        let hnsw_is_quantized = self
-            .hnsw
-            .as_ref()
-            .is_some_and(|h| h.quantization != HnswQuantization::Fp32);
-        let should_bypass_hnsw = if hnsw_is_quantized && !is_filtered {
-            valid_count <= 64
-        } else {
-            valid_count <= 2048 || (valid_ratio < 0.03 && valid_count <= 4096)
-        };
-        let can_use_hnsw = self
-            .hnsw
-            .as_ref()
-            .is_some_and(|h| !self.vectors_evicted || h.quantization != HnswQuantization::Fp32);
+        // 3. Cost-Based Query Planning
+        let should_bypass_hnsw = should_bypass_ann_for_filter(
+            valid_count,
+            active_total,
+            tight_cutoff,
+            hnsw_is_quantized && !is_filtered,
+        );
         let can_use_ivf = !self.vectors_evicted && self.ivf.is_some();
 
         let mut dense_scores = if has_vector {
