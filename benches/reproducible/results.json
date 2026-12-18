@@ -1,0 +1,573 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-18T11:44:02Z",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "cpu_count": 2,
+    "ram_total_gib": 7.76,
+    "os": "Linux 6.8.0-1073-azure (x86_64)",
+    "python": "3.14.2",
+    "simd": "AVX2 / FMA",
+    "seed": 42,
+    "hnsw": {
+      "M": 16,
+      "ef_construction": 100,
+      "ef_search": 128
+    },
+    "versions": {
+      "sutradb-core": "6.2.0",
+      "chromadb": "1.5.9",
+      "qdrant-client": "1.20.1",
+      "qdrant-server-image": "qdrant/qdrant:v1.20.4",
+      "numpy": "2.5.5",
+      "psutil": "7.2.2"
+    }
+  },
+  "runs": [
+    {
+      "scale": "quick",
+      "config": {
+        "docs": 10000,
+        "dim": 384,
+        "queries": 100,
+        "warmup": 10,
+        "top_k": 10,
+        "batch_size": 2500,
+        "hybrid_docs": 1000,
+        "hybrid_queries": 50,
+        "hybrid_warmup": 5
+      },
+      "dataset_info": {
+        "raw_f32_mb": 14.6484375,
+        "count_1pct": 100,
+        "count_5pct": 500
+      },
+      "qdrant_skipped_reason": null,
+      "workload_ac": [
+        {
+          "scale": "quick",
+          "docs": 10000,
+          "dim": 384,
+          "engine": "SutraDB",
+          "variant": "HNSW (M=16, ef_c=100, ef_s=128)",
+          "version": "6.2.0",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "ingest_build_s": 2.193686967999838,
+          "persisted_total_s": 2.2349987519999104,
+          "throughput_docs_per_s": 4558.535536689544,
+          "unfiltered": {
+            "p50_ms": 0.2344674999221752,
+            "p95_ms": 0.2682051000874708,
+            "p99_ms": 0.29113107005969147,
+            "serial_qps": 4185.133743648408,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 0.0413520000392964,
+            "p95_ms": 0.051062549971447865,
+            "p99_ms": 0.07313911015444322,
+            "serial_qps": 23160.355574672085,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 0.07644750007784751,
+            "p95_ms": 0.12427690016920677,
+            "p99_ms": 0.13176149981973143,
+            "serial_qps": 12193.686960398863,
+            "recall_at_10": 1.0
+          },
+          "steady_rss_mb": 115.73828125,
+          "peak_rss_mb": 130.015625,
+          "server_rss_mb": null,
+          "ram_summary": "115.7 MiB steady (130.0 MiB peak)",
+          "disk_size_mb": 19.572500228881836,
+          "cold_open_ms": 11.378167999964717,
+          "cold_first_query_ms": 1.6428750000159198,
+          "cold_total_ms": 13.021042999980637,
+          "cold_rss_mb": 78.90625,
+          "cold_server_rss_mb": null,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "insert_numpy=0.37s, build_hnsw=1.82s, save(.lsm)=0.04s"
+        },
+        {
+          "scale": "quick",
+          "docs": 10000,
+          "dim": 384,
+          "engine": "SutraDB",
+          "variant": "1-Bit BQ (32x Packed Heap + Mmap FP32)",
+          "version": "6.2.0",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "ingest_build_s": 0.38827509599968835,
+          "persisted_total_s": 0.43012868099958723,
+          "throughput_docs_per_s": 25754.93536162316,
+          "unfiltered": {
+            "p50_ms": 0.32684450013675814,
+            "p95_ms": 0.3624513500312787,
+            "p99_ms": 0.43843638996350104,
+            "serial_qps": 2987.889397001105,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 0.042384000039419334,
+            "p95_ms": 0.04728559997602133,
+            "p99_ms": 0.06273238007906914,
+            "serial_qps": 23061.650947628917,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 0.07747450013084745,
+            "p95_ms": 0.11339309986624357,
+            "p99_ms": 0.12696555013690158,
+            "serial_qps": 12043.783004743316,
+            "recall_at_10": 1.0
+          },
+          "steady_rss_mb": 113.625,
+          "peak_rss_mb": 129.97265625,
+          "server_rss_mb": null,
+          "ram_summary": "15.1 MiB heap BQ + mmap FP32 (113.6 MiB steady / 130.0 MiB peak)",
+          "disk_size_mb": 18.82309055328369,
+          "cold_open_ms": 9.459117999995215,
+          "cold_first_query_ms": 1.6830599997774698,
+          "cold_total_ms": 11.142177999772684,
+          "cold_rss_mb": 77.25,
+          "cold_server_rss_mb": null,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "insert_numpy=0.37s, enable_bq=0.01s, save(.lsm)=0.04s"
+        },
+        {
+          "scale": "quick",
+          "docs": 10000,
+          "dim": 384,
+          "engine": "ChromaDB",
+          "variant": "PersistentClient (HNSW M=16, ef_c=100, ef_s=128)",
+          "version": "1.5.9",
+          "transport": "Embedded (In-Process Rust/SQLite)",
+          "ingest_build_s": 5.341335819999813,
+          "persisted_total_s": 5.341335819999813,
+          "throughput_docs_per_s": 1872.1908408298414,
+          "unfiltered": {
+            "p50_ms": 1.8347729999277362,
+            "p95_ms": 1.911917899974469,
+            "p99_ms": 2.3675256400906646,
+            "serial_qps": 540.6611021236665,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 6.549684500100739,
+            "p95_ms": 7.181183700015481,
+            "p99_ms": 8.446856329935619,
+            "serial_qps": 149.96717196106778,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 6.340478999959487,
+            "p95_ms": 7.026980949888184,
+            "p99_ms": 10.535320449848781,
+            "serial_qps": 152.74228861616862,
+            "recall_at_10": 1.0
+          },
+          "steady_rss_mb": 182.68359375,
+          "peak_rss_mb": 197.0859375,
+          "server_rss_mb": null,
+          "ram_summary": "182.7 MiB steady (197.1 MiB peak)",
+          "disk_size_mb": 28.03725814819336,
+          "cold_open_ms": 97.56765900010578,
+          "cold_first_query_ms": 32.139862000121866,
+          "cold_total_ms": 129.70752100022764,
+          "cold_rss_mb": 129.47265625,
+          "cold_server_rss_mb": null,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "batch_size=2500"
+        },
+        {
+          "scale": "quick",
+          "docs": 10000,
+          "dim": 384,
+          "engine": "Qdrant",
+          "variant": "Docker Server v1.20.4 (HNSW M=16, ef_c=100, ef_s=128)",
+          "version": "server=v1.20.4, client=1.20.1",
+          "transport": "Client-Server (Docker localhost gRPC)",
+          "ingest_build_s": 4.42131369699996,
+          "persisted_total_s": 4.42131369699996,
+          "throughput_docs_per_s": 2261.7712031574247,
+          "unfiltered": {
+            "p50_ms": 1.239612500057774,
+            "p95_ms": 1.3358361500195315,
+            "p99_ms": 1.4397443801749434,
+            "serial_qps": 802.6344388582977,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 0.9124335000478823,
+            "p95_ms": 0.9835932001010406,
+            "p99_ms": 1.2966729000731914,
+            "serial_qps": 1080.8268238529351,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 0.967269999932796,
+            "p95_ms": 1.0080729499691188,
+            "p99_ms": 1.035823109987179,
+            "serial_qps": 1029.24489232833,
+            "recall_at_10": 1.0
+          },
+          "steady_rss_mb": 131.14453125,
+          "peak_rss_mb": 205.828125,
+          "server_rss_mb": 94.48,
+          "ram_summary": "94.5 MiB server + 131.1 MiB client",
+          "disk_size_mb": 361.04186058044434,
+          "cold_open_ms": 712.5142430000348,
+          "cold_first_query_ms": 20.38838799990117,
+          "cold_total_ms": 732.9026309999359,
+          "cold_rss_mb": 113.0546875,
+          "cold_server_rss_mb": 148.4,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "gRPC prefer_grpc=True, payload keyword indexes on tenant_id & bucket_20, batch=2500"
+        }
+      ],
+      "workload_b": [
+        {
+          "scale": "quick",
+          "hybrid_docs": 1000,
+          "hybrid_queries": 50,
+          "engine": "SutraDB",
+          "mode": "Native Hybrid (BM25 + Vector RRF, alpha=0.25)",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "hit_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "p50_ms": 0.2374529999542574,
+          "p95_ms": 0.2828126500389771,
+          "notes": "Native BM25 + RRF k=60 (exact-ID tuned alpha=0.25)"
+        },
+        {
+          "scale": "quick",
+          "hybrid_docs": 1000,
+          "hybrid_queries": 50,
+          "engine": "SutraDB",
+          "mode": "Native Hybrid (BM25 + Vector RRF, 1.0/1.0)",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "hit_at_1": 0.88,
+          "recall_at_5": 1.0,
+          "p50_ms": 0.19696300000759948,
+          "p95_ms": 0.23002044998747803,
+          "notes": "Native BM25 + RRF k=60 (equal default weights)"
+        },
+        {
+          "scale": "quick",
+          "hybrid_docs": 1000,
+          "hybrid_queries": 50,
+          "engine": "SutraDB",
+          "mode": "Dense-Only (HNSW)",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "hit_at_1": 0.04,
+          "recall_at_5": 0.58,
+          "p50_ms": 0.13418549997368245,
+          "p95_ms": 0.151766450062496,
+          "notes": "Dense HNSW ablation (hybrid=False)"
+        },
+        {
+          "scale": "quick",
+          "hybrid_docs": 1000,
+          "hybrid_queries": 50,
+          "engine": "ChromaDB",
+          "mode": "Dense-Only (Default HNSW)",
+          "transport": "Embedded (PersistentClient)",
+          "hit_at_1": 0.04,
+          "recall_at_5": 0.58,
+          "p50_ms": 1.5070064999918031,
+          "p95_ms": 1.5627212500248788,
+          "notes": "Standard dense vector search (no built-in BM25 RRF fusion)"
+        },
+        {
+          "scale": "quick",
+          "hybrid_docs": 1000,
+          "hybrid_queries": 50,
+          "engine": "Qdrant",
+          "mode": "Dense-Only (Default HNSW)",
+          "transport": "Client-Server (Docker localhost gRPC)",
+          "hit_at_1": 0.04,
+          "recall_at_5": 0.58,
+          "p50_ms": 0.8737045001225852,
+          "p95_ms": 0.9907387499424657,
+          "notes": "Dense baseline; sparse/BM25 requires client-side SPLADE/FastEmbed vectors"
+        }
+      ]
+    },
+    {
+      "scale": "full",
+      "config": {
+        "docs": 50000,
+        "dim": 768,
+        "queries": 100,
+        "warmup": 10,
+        "top_k": 10,
+        "batch_size": 2500,
+        "hybrid_docs": 2500,
+        "hybrid_queries": 50,
+        "hybrid_warmup": 5
+      },
+      "dataset_info": {
+        "raw_f32_mb": 146.484375,
+        "count_1pct": 500,
+        "count_5pct": 2500
+      },
+      "qdrant_skipped_reason": null,
+      "workload_ac": [
+        {
+          "scale": "full",
+          "docs": 50000,
+          "dim": 768,
+          "engine": "SutraDB",
+          "variant": "HNSW (M=16, ef_c=100, ef_s=128)",
+          "version": "6.2.0",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "ingest_build_s": 21.93112373300005,
+          "persisted_total_s": 45.40464905900012,
+          "throughput_docs_per_s": 2279.8649357289587,
+          "unfiltered": {
+            "p50_ms": 0.41952250001031643,
+            "p95_ms": 0.5936218498959533,
+            "p99_ms": 0.6396161201064398,
+            "serial_qps": 2269.492420799488,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 0.1844395001171506,
+            "p95_ms": 0.2106778000779741,
+            "p99_ms": 0.23937543003967382,
+            "serial_qps": 5191.478333891941,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 23.495750000051885,
+            "p95_ms": 24.452557000040542,
+            "p99_ms": 25.819709479928868,
+            "serial_qps": 42.42818719908744,
+            "recall_at_10": 1.0
+          },
+          "steady_rss_mb": 457.453125,
+          "peak_rss_mb": 631.3203125,
+          "server_rss_mb": null,
+          "ram_summary": "457.5 MiB steady (631.3 MiB peak)",
+          "disk_size_mb": 171.18566608428955,
+          "cold_open_ms": 84.53020700017078,
+          "cold_first_query_ms": 7.934862999945835,
+          "cold_total_ms": 92.46507000011661,
+          "cold_rss_mb": 196.60546875,
+          "cold_server_rss_mb": null,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "insert_numpy=2.53s, build_hnsw=19.40s, save(.lsm)=23.47s"
+        },
+        {
+          "scale": "full",
+          "docs": 50000,
+          "dim": 768,
+          "engine": "SutraDB",
+          "variant": "1-Bit BQ (32x Packed Heap + Mmap FP32)",
+          "version": "6.2.0",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "ingest_build_s": 2.7351880530000017,
+          "persisted_total_s": 5.52685326400001,
+          "throughput_docs_per_s": 18280.278734458177,
+          "unfiltered": {
+            "p50_ms": 1.2236835000294377,
+            "p95_ms": 1.5020511498960332,
+            "p99_ms": 1.700654240137283,
+            "serial_qps": 789.3485309231553,
+            "recall_at_10": 0.997
+          },
+          "filter_1pct": {
+            "p50_ms": 0.18368250005096343,
+            "p95_ms": 0.21436904995653094,
+            "p99_ms": 0.22681906000570964,
+            "serial_qps": 5309.57024526623,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 1.1026719998881163,
+            "p95_ms": 1.1438614501571465,
+            "p99_ms": 1.5447880200508755,
+            "serial_qps": 894.7565352173909,
+            "recall_at_10": 0.929
+          },
+          "steady_rss_mb": 457.234375,
+          "peak_rss_mb": 600.109375,
+          "server_rss_mb": null,
+          "ram_summary": "4.6 MiB heap BQ + mmap FP32 (457.2 MiB steady / 600.1 MiB peak)",
+          "disk_size_mb": 169.59062576293945,
+          "cold_open_ms": 38.64971699999842,
+          "cold_first_query_ms": 3.6194130000239966,
+          "cold_total_ms": 42.269130000022415,
+          "cold_rss_mb": 142.65234375,
+          "cold_server_rss_mb": null,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "insert_numpy=2.59s, enable_bq=0.14s, save(.lsm)=2.79s"
+        },
+        {
+          "scale": "full",
+          "docs": 50000,
+          "dim": 768,
+          "engine": "ChromaDB",
+          "variant": "PersistentClient (HNSW M=16, ef_c=100, ef_s=128)",
+          "version": "1.5.9",
+          "transport": "Embedded (In-Process Rust/SQLite)",
+          "ingest_build_s": 41.864699971999926,
+          "persisted_total_s": 41.864699971999926,
+          "throughput_docs_per_s": 1194.3236195038098,
+          "unfiltered": {
+            "p50_ms": 1.9841314999666793,
+            "p95_ms": 2.11853595002367,
+            "p99_ms": 2.209382150015246,
+            "serial_qps": 500.92620754626245,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 31.989651999879243,
+            "p95_ms": 37.95600000005376,
+            "p99_ms": 54.36912840001697,
+            "serial_qps": 30.364429664164568,
+            "recall_at_10": 0.996
+          },
+          "filter_5pct": {
+            "p50_ms": 29.719998000132364,
+            "p95_ms": 38.07182335002608,
+            "p99_ms": 39.907708279874896,
+            "serial_qps": 32.89380861992633,
+            "recall_at_10": 0.998
+          },
+          "steady_rss_mb": 358.61328125,
+          "peak_rss_mb": 525.59375,
+          "server_rss_mb": null,
+          "ram_summary": "358.6 MiB steady (525.6 MiB peak)",
+          "disk_size_mb": 199.13191604614258,
+          "cold_open_ms": 97.55652700005157,
+          "cold_first_query_ms": 208.43315000001894,
+          "cold_total_ms": 305.9896770000705,
+          "cold_rss_mb": 279.53515625,
+          "cold_server_rss_mb": null,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "batch_size=2500"
+        },
+        {
+          "scale": "full",
+          "docs": 50000,
+          "dim": 768,
+          "engine": "Qdrant",
+          "variant": "Docker Server v1.20.4 (HNSW M=16, ef_c=100, ef_s=128)",
+          "version": "server=v1.20.4, client=1.20.1",
+          "transport": "Client-Server (Docker localhost gRPC)",
+          "ingest_build_s": 32.19150470699992,
+          "persisted_total_s": 32.19150470699992,
+          "throughput_docs_per_s": 1553.2048114895258,
+          "unfiltered": {
+            "p50_ms": 1.2589939999543276,
+            "p95_ms": 2.2257282499708686,
+            "p99_ms": 3.6569769100015064,
+            "serial_qps": 700.1769830257027,
+            "recall_at_10": 1.0
+          },
+          "filter_1pct": {
+            "p50_ms": 1.0112770000887394,
+            "p95_ms": 1.152706249899893,
+            "p99_ms": 1.2904534700078445,
+            "serial_qps": 952.9600979936164,
+            "recall_at_10": 1.0
+          },
+          "filter_5pct": {
+            "p50_ms": 1.3216049999300594,
+            "p95_ms": 1.4804163498638445,
+            "p99_ms": 1.5818112000351914,
+            "serial_qps": 744.211356620705,
+            "recall_at_10": 1.0
+          },
+          "steady_rss_mb": 120.640625,
+          "peak_rss_mb": 517.61328125,
+          "server_rss_mb": 130.1,
+          "ram_summary": "130.1 MiB server + 120.6 MiB client",
+          "disk_size_mb": 529.6116895675659,
+          "cold_open_ms": 882.1896539998941,
+          "cold_first_query_ms": 14.232503999892288,
+          "cold_total_ms": 896.4221579997864,
+          "cold_rss_mb": 113.27734375,
+          "cold_server_rss_mb": 287.2,
+          "cold_parity_exact": true,
+          "cold_parity_set": true,
+          "notes": "gRPC prefer_grpc=True, payload keyword indexes on tenant_id & bucket_20, batch=2500"
+        }
+      ],
+      "workload_b": [
+        {
+          "scale": "full",
+          "hybrid_docs": 2500,
+          "hybrid_queries": 50,
+          "engine": "SutraDB",
+          "mode": "Native Hybrid (BM25 + Vector RRF, alpha=0.25)",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "hit_at_1": 1.0,
+          "recall_at_5": 1.0,
+          "p50_ms": 0.35985149997941335,
+          "p95_ms": 0.48150320002378066,
+          "notes": "Native BM25 + RRF k=60 (exact-ID tuned alpha=0.25)"
+        },
+        {
+          "scale": "full",
+          "hybrid_docs": 2500,
+          "hybrid_queries": 50,
+          "engine": "SutraDB",
+          "mode": "Native Hybrid (BM25 + Vector RRF, 1.0/1.0)",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "hit_at_1": 0.98,
+          "recall_at_5": 1.0,
+          "p50_ms": 0.3282820000549691,
+          "p95_ms": 0.35516625011950964,
+          "notes": "Native BM25 + RRF k=60 (equal default weights)"
+        },
+        {
+          "scale": "full",
+          "hybrid_docs": 2500,
+          "hybrid_queries": 50,
+          "engine": "SutraDB",
+          "mode": "Dense-Only (HNSW)",
+          "transport": "Embedded (In-Process Rust PyO3)",
+          "hit_at_1": 0.2,
+          "recall_at_5": 0.48,
+          "p50_ms": 0.17135999996753526,
+          "p95_ms": 0.2368137500297962,
+          "notes": "Dense HNSW ablation (hybrid=False)"
+        },
+        {
+          "scale": "full",
+          "hybrid_docs": 2500,
+          "hybrid_queries": 50,
+          "engine": "ChromaDB",
+          "mode": "Dense-Only (Default HNSW)",
+          "transport": "Embedded (PersistentClient)",
+          "hit_at_1": 0.2,
+          "recall_at_5": 0.48,
+          "p50_ms": 1.625156499926561,
+          "p95_ms": 1.7160187499939639,
+          "notes": "Standard dense vector search (no built-in BM25 RRF fusion)"
+        },
+        {
+          "scale": "full",
+          "hybrid_docs": 2500,
+          "hybrid_queries": 50,
+          "engine": "Qdrant",
+          "mode": "Dense-Only (Default HNSW)",
+          "transport": "Client-Server (Docker localhost gRPC)",
+          "hit_at_1": 0.2,
+          "recall_at_5": 0.48,
+          "p50_ms": 0.9459849999302605,
+          "p95_ms": 1.0098868499540004,
+          "notes": "Dense baseline; sparse/BM25 requires client-side SPLADE/FastEmbed vectors"
+        }
+      ]
+    }
+  ]
+}
