@@ -19,6 +19,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PKG_ROOT = path.resolve(__dirname, "..");
 const CLI_PATH = path.join(PKG_ROOT, "dist", "cli.js");
+const MONOREPO_NODE_DIR = path.resolve(PKG_ROOT, "..", "..", "bindings", "node");
+const HAS_MONOREPO_NODE =
+  fs.existsSync(path.join(MONOREPO_NODE_DIR, "index.js")) &&
+  fs.readdirSync(MONOREPO_NODE_DIR).some((f) => f.endsWith(".node"));
+if (HAS_MONOREPO_NODE && process.env.SUTRADB_USE_MONOREPO_CORE === undefined) {
+  process.env.SUTRADB_USE_MONOREPO_CORE = "1";
+}
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -29,6 +36,9 @@ function createMcpStdioClient(envOverrides = {}) {
     env: {
       PATH: process.env.PATH || "",
       HOME: process.env.HOME || os.tmpdir(),
+      ...(process.env.SUTRADB_USE_MONOREPO_CORE !== undefined
+        ? { SUTRADB_USE_MONOREPO_CORE: process.env.SUTRADB_USE_MONOREPO_CORE }
+        : {}),
       ...envOverrides,
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -124,7 +134,7 @@ test("stdio JSON-RPC smoke lifecycle: initialize -> tools/list -> remember -> re
 
     const list = await client.request(3, "tools/list", {});
     const toolNames = list.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["remember", "recall", "forget", "memory_status"]);
+    assert.deepEqual(toolNames, ["remember", "recall", "correct", "forget", "memory_status"]);
 
     const r1 = await client.request(4, "tools/call", {
       name: "remember",
@@ -200,21 +210,76 @@ test("stdio JSON-RPC smoke lifecycle: initialize -> tools/list -> remember -> re
     assert.equal(recAuthData.results[0].id, "mem_new_auth");
     assert.equal(recAuthData.results[1].id, "mem_old_auth");
 
-    const fg = await client.request(10, "tools/call", {
+    // Stage 2B local parity: TTL expiry hides stale session notes and correct supersedes atomically.
+    const rTemp = await client.request(10, "tools/call", {
+      name: "remember",
+      arguments: {
+        id: "mem_ephemeral",
+        text: "ephemeral scratchpad token xyz123",
+        ttl_secs: 0,
+      },
+    });
+    const rTempData = JSON.parse(rTemp.result.content[0].text);
+    assert.ok(typeof rTempData.expires_at === "number");
+
+    const recTemp = await client.request(11, "tools/call", {
+      name: "recall",
+      arguments: { query: "ephemeral scratchpad token xyz123", top_k: 5 },
+    });
+    const recTempData = JSON.parse(recTemp.result.content[0].text);
+    assert.ok(recTempData.results.every((h) => h.id !== "mem_ephemeral"));
+
+    await client.request(12, "tools/call", {
+      name: "remember",
+      arguments: {
+        id: "pref_v1",
+        text: "User deployment target is staging-legacy-cluster",
+        logical_key: "deploy_target",
+      },
+    });
+    const badCorrect = await client.request(13, "tools/call", {
+      name: "correct",
+      arguments: { text: "missing target" },
+    });
+    assert.equal(badCorrect.result.isError, true);
+
+    const cor = await client.request(14, "tools/call", {
+      name: "correct",
+      arguments: {
+        id: "pref_v2",
+        text: "User deployment target is production-edge-cluster",
+        logical_key: "deploy_target",
+        ttl_secs: 3600,
+      },
+    });
+    const corData = JSON.parse(cor.result.content[0].text);
+    assert.equal(corData.logical_key, "deploy_target");
+    assert.ok(corData.expires_at >= nowSec + 3500);
+
+    const recCor = await client.request(15, "tools/call", {
+      name: "recall",
+      arguments: { query: "User deployment target cluster", top_k: 5 },
+    });
+    const recCorData = JSON.parse(recCor.result.content[0].text);
+    assert.ok(recCorData.results.some((h) => h.id === "pref_v2"));
+    assert.ok(recCorData.results.every((h) => h.id !== "pref_v1"));
+
+    const fg = await client.request(16, "tools/call", {
       name: "forget",
       arguments: { id: "mem_b2" },
     });
     assert.equal(JSON.parse(fg.result.content[0].text).deleted, 1);
 
-    const st2 = await client.request(11, "tools/call", {
+    const st2 = await client.request(17, "tools/call", {
       name: "memory_status",
       arguments: {},
     });
-    assert.equal(JSON.parse(st2.result.content[0].text).count, 2);
+    // mem_old_auth, mem_new_auth, mem_ephemeral (not yet compacted), pref_v2 => 4 non-tombstoned slots
+    assert.equal(JSON.parse(st2.result.content[0].text).count, 4);
 
     const closed = await client.close();
     assert.equal(closed.code, 0);
-    assert.equal(closed.rawStdoutLines.length, 11);
+    assert.equal(closed.rawStdoutLines.length, 17);
 
     // Restart second process against same SUTRA_DATA_DIR to verify WAL durability.
     const client2 = createMcpStdioClient({ SUTRA_DATA_DIR: dataDir });
@@ -223,7 +288,7 @@ test("stdio JSON-RPC smoke lifecycle: initialize -> tools/list -> remember -> re
       name: "memory_status",
       arguments: {},
     });
-    assert.equal(JSON.parse(stAfter.result.content[0].text).count, 2);
+    assert.equal(JSON.parse(stAfter.result.content[0].text).count, 4);
     const closed2 = await client2.close();
     assert.equal(closed2.code, 0);
   } finally {
@@ -272,7 +337,15 @@ test("cloud mode parity with SUTRA_NAMESPACE prefixing, time_decay payload, and 
       }
 
       if (req.method === "POST" && req.url === "/collections/t_ws_agent_memory/upsert") {
-        for (const d of body.documents) docs.set(d.id, d);
+        for (const d of body.documents) {
+          if (d.supersedes_id) docs.delete(d.supersedes_id);
+          if (d.logical_key) {
+            for (const [k, prev] of docs.entries()) {
+              if (k !== d.id && prev.logical_key === d.logical_key) docs.delete(k);
+            }
+          }
+          docs.set(d.id, d);
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ upserted: body.documents.length, total_count: docs.size }));
         return;
@@ -337,16 +410,48 @@ test("cloud mode parity with SUTRA_NAMESPACE prefixing, time_decay payload, and 
       method: "tools/call",
       params: {
         name: "remember",
-        arguments: { id: "c1", text: "Cloud tenant memory", tags: ["cloud"] },
+        arguments: {
+          id: "c1",
+          text: "Cloud tenant memory",
+          tags: ["cloud"],
+          ttl_secs: 600,
+          logical_key: "primary_pref",
+        },
       },
     });
     const remPayload = JSON.parse(rem.result.content[0].text);
     assert.equal(remPayload.mode, "cloud");
     assert.equal(remPayload.collection, "t_ws_agent_memory");
+    assert.equal(remPayload.logical_key, "primary_pref");
+    assert.ok(typeof remPayload.expires_at === "number");
+
+    const corCloud = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "correct",
+        arguments: {
+          id: "c2",
+          text: "Cloud tenant corrected memory",
+          supersedes_id: "c1",
+          ttl_secs: 1200,
+        },
+      },
+    });
+    const corCloudPayload = JSON.parse(corCloud.result.content[0].text);
+    assert.equal(corCloudPayload.superseded_id, "c1");
+    assert.equal(corCloudPayload.total_count, 1);
+
+    const upsertCalls = calls.filter((c) => c.url.endsWith("/upsert"));
+    assert.equal(upsertCalls[0].body.documents[0].ttl_secs, 600);
+    assert.equal(upsertCalls[0].body.documents[0].logical_key, "primary_pref");
+    assert.equal(upsertCalls[1].body.documents[0].supersedes_id, "c1");
+    assert.equal(upsertCalls[1].body.documents[0].ttl_secs, 1200);
 
     const rec = await mcp.handleRawMessage({
       jsonrpc: "2.0",
-      id: 2,
+      id: 3,
       method: "tools/call",
       params: {
         name: "recall",
@@ -354,7 +459,7 @@ test("cloud mode parity with SUTRA_NAMESPACE prefixing, time_decay payload, and 
       },
     });
     const recPayload = JSON.parse(rec.result.content[0].text);
-    assert.equal(recPayload.results[0].id, "c1");
+    assert.equal(recPayload.results[0].id, "c2");
 
     const queryCall = calls.find((c) => c.url.endsWith("/query"));
     assert.equal(queryCall.body.use_ann, undefined);
@@ -363,9 +468,9 @@ test("cloud mode parity with SUTRA_NAMESPACE prefixing, time_decay payload, and 
 
     const fg = await mcp.handleRawMessage({
       jsonrpc: "2.0",
-      id: 3,
+      id: 4,
       method: "tools/call",
-      params: { name: "forget", arguments: { id: "c1" } },
+      params: { name: "forget", arguments: { id: "c2" } },
     });
     assert.equal(JSON.parse(fg.result.content[0].text).deleted, 1);
 

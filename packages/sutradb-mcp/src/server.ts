@@ -46,7 +46,7 @@ function readPackageVersion(): string {
   } catch {
     // Fallback if package.json isn't adjacent in a custom bundle.
   }
-  return "0.1.0";
+  return "0.2.0";
 }
 
 export const MCP_TOOLS: McpToolDefinition[] = [
@@ -79,6 +79,22 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         collection: {
           type: "string",
           description: "Target memory collection name (defaults to 'agent_memory').",
+        },
+        ttl_secs: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "Optional TTL in seconds (sets metadata.expires_at = now + ttl_secs); expired memories are excluded from recall and reclaimed on compaction.",
+        },
+        supersedes_id: {
+          type: "string",
+          description:
+            "Optional existing memory ID to atomically tombstone/retire when persisting this record.",
+        },
+        logical_key: {
+          type: "string",
+          description:
+            "Optional logical slot key (e.g. 'user_theme'); atomically retires any prior active memory sharing this logical_key.",
         },
       },
     },
@@ -116,6 +132,52 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         collection: {
           type: "string",
           description: "Collection name to query (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+  {
+    name: "correct",
+    description:
+      "Atomically supersede an outdated or corrected memory by document ID (supersedes_id) or slot key (logical_key) so stale context is retired immediately.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["text"],
+      properties: {
+        text: {
+          type: "string",
+          description: "Corrected memory content to persist and index.",
+        },
+        supersedes_id: {
+          type: "string",
+          description: "Existing memory ID to atomically retire (required unless logical_key is provided).",
+        },
+        logical_key: {
+          type: "string",
+          description: "Logical memory slot key whose prior record(s) should be retired atomically (required unless supersedes_id is provided).",
+        },
+        id: {
+          type: "string",
+          description: "Optional deterministic ID for the replacement memory.",
+        },
+        ttl_secs: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional TTL in seconds for the replacement memory.",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional replacement string tags stored inside metadata.tags.",
+        },
+        metadata: {
+          type: "object",
+          description: "Optional JSON metadata object for the replacement memory.",
+        },
+        collection: {
+          type: "string",
+          description: "Target memory collection name (defaults to 'agent_memory').",
         },
       },
     },
@@ -178,6 +240,14 @@ function asOptionalString(value: unknown, label: string): string | undefined {
   return value;
 }
 
+function asOptionalNonEmptyString(value: unknown, label: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
 function parseRememberArgs(raw: unknown): RememberInput {
   const obj = raw === undefined ? {} : asObject(raw, "arguments");
   const text = asNonEmptyString(obj.text, "text");
@@ -197,7 +267,40 @@ function parseRememberArgs(raw: unknown): RememberInput {
     metadata = asObject(obj.metadata, "metadata");
   }
 
-  return { text, id, tags, metadata, collection };
+  let ttlSecs: number | undefined;
+  if (obj.ttl_secs !== undefined && obj.ttl_secs !== null) {
+    if (
+      typeof obj.ttl_secs !== "number" ||
+      !Number.isInteger(obj.ttl_secs) ||
+      obj.ttl_secs < 0 ||
+      obj.ttl_secs > 4_294_967_295
+    ) {
+      throw new Error("ttl_secs must be an integer between 0 and 4294967295");
+    }
+    ttlSecs = obj.ttl_secs;
+  }
+
+  const supersedesId = asOptionalNonEmptyString(obj.supersedes_id, "supersedes_id");
+  const logicalKey = asOptionalNonEmptyString(obj.logical_key, "logical_key");
+
+  return {
+    text,
+    id,
+    tags,
+    metadata,
+    collection,
+    ttl_secs: ttlSecs,
+    supersedes_id: supersedesId,
+    logical_key: logicalKey,
+  };
+}
+
+function parseCorrectArgs(raw: unknown): RememberInput {
+  const parsed = parseRememberArgs(raw);
+  if (!parsed.supersedes_id && !parsed.logical_key) {
+    throw new Error("correct requires either 'supersedes_id' or 'logical_key'");
+  }
+  return parsed;
 }
 
 function parseRecallArgs(raw: unknown): RecallInput {
@@ -398,6 +501,16 @@ export class SutraMcpServer {
         try {
           const parsed = parseRecallArgs(args);
           const out = await this.store.recall(parsed);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "correct": {
+        try {
+          const parsed = parseCorrectArgs(args);
+          const out = await this.store.correct(parsed);
           return toolSuccess(out);
         } catch (err) {
           return toolFailure(err instanceof Error ? err.message : String(err));

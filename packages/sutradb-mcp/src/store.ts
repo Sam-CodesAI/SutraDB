@@ -8,11 +8,17 @@ import { TextEmbedder, createTextEmbedder } from "./embeddings";
 type SutraCoreModule = typeof import("sutradb-core");
 
 function loadSutraCore(): SutraCoreModule {
+  const repoNodeBinding = path.resolve(__dirname, "..", "..", "..", "bindings", "node");
+  if (
+    process.env.SUTRADB_USE_MONOREPO_CORE === "1" &&
+    fs.existsSync(path.join(repoNodeBinding, "index.js"))
+  ) {
+    return require(repoNodeBinding) as SutraCoreModule;
+  }
   try {
     return require("sutradb-core") as SutraCoreModule;
   } catch (err) {
     // Allow running straight from packages/sutradb-mcp/dist during monorepo dev.
-    const repoNodeBinding = path.resolve(__dirname, "..", "..", "..", "bindings", "node");
     if (fs.existsSync(path.join(repoNodeBinding, "index.js"))) {
       return require(repoNodeBinding) as SutraCoreModule;
     }
@@ -26,6 +32,9 @@ export interface RememberInput {
   tags?: string[];
   metadata?: Record<string, unknown>;
   collection?: string;
+  ttl_secs?: number;
+  supersedes_id?: string;
+  logical_key?: string;
 }
 
 export interface RememberResult {
@@ -36,6 +45,9 @@ export interface RememberResult {
   embedding_provider: string;
   dimension: number;
   created_at: number;
+  expires_at?: number;
+  superseded_id?: string;
+  logical_key?: string;
   total_count: number;
 }
 
@@ -91,10 +103,69 @@ export interface MemoryStatusResult {
 
 export interface MemoryStore {
   remember(input: RememberInput): Promise<RememberResult>;
+  correct(input: RememberInput): Promise<RememberResult>;
   recall(input: RecallInput): Promise<RecallResult>;
   forget(input: ForgetInput): Promise<ForgetResult>;
   memoryStatus(collection?: string): Promise<MemoryStatusResult>;
   close(): Promise<void>;
+}
+
+function buildUpsertPayload(
+  input: RememberInput,
+  vector: number[],
+  id: string,
+  metadata: Record<string, unknown>
+) {
+  return {
+    id,
+    vector,
+    text: input.text,
+    metadata,
+    ...(input.ttl_secs !== undefined ? { ttlSecs: input.ttl_secs } : {}),
+    ...(input.supersedes_id !== undefined ? { supersedesId: input.supersedes_id } : {}),
+    ...(input.logical_key !== undefined ? { logicalKey: input.logical_key } : {}),
+  };
+}
+
+function buildRememberResult(
+  input: RememberInput,
+  params: {
+    id: string;
+    collection: string;
+    mode: StorageMode;
+    embeddingProvider: string;
+    dimension: number;
+    createdAt: number;
+    nowSec: number;
+    totalCount: number;
+  }
+): RememberResult {
+  const out: RememberResult = {
+    stored: true,
+    id: params.id,
+    collection: params.collection,
+    mode: params.mode,
+    embedding_provider: params.embeddingProvider,
+    dimension: params.dimension,
+    created_at: params.createdAt,
+    total_count: params.totalCount,
+  };
+  if (input.ttl_secs !== undefined) {
+    out.expires_at = params.nowSec + input.ttl_secs;
+  }
+  if (input.supersedes_id !== undefined) {
+    out.superseded_id = input.supersedes_id;
+  }
+  if (input.logical_key !== undefined) {
+    out.logical_key = input.logical_key;
+  }
+  return out;
+}
+
+function validateCorrectTarget(input: RememberInput): void {
+  if (!input.supersedes_id && !input.logical_key) {
+    throw new Error("correct requires either 'supersedes_id' or 'logical_key'");
+  }
 }
 
 function buildStoredMetadata(
@@ -177,28 +248,27 @@ class LocalMemoryStore implements MemoryStore {
     const colDim = typeof stats?.dimension === "number" ? stats.dimension : this.embedder.dimension;
     const vector = await this.embedder.embed(input.text, colDim);
     const id = input.id?.trim() || crypto.randomUUID();
+    const nowSec = Math.floor(Date.now() / 1000);
     const { metadata, createdAt } = buildStoredMetadata(input);
 
-    const totalCount = col.upsert([
-      {
-        id,
-        vector,
-        text: input.text,
-        metadata,
-      },
-    ]);
+    const totalCount = col.upsert([buildUpsertPayload(input, vector, id, metadata)]);
     col.flushWal();
 
-    return {
-      stored: true,
+    return buildRememberResult(input, {
       id,
       collection: colName,
       mode: "local",
-      embedding_provider: this.embedder.provider,
+      embeddingProvider: this.embedder.provider,
       dimension: colDim,
-      created_at: createdAt,
-      total_count: totalCount,
-    };
+      createdAt,
+      nowSec,
+      totalCount,
+    });
+  }
+
+  async correct(input: RememberInput): Promise<RememberResult> {
+    validateCorrectTarget(input);
+    return this.remember(input);
   }
 
   async recall(input: RecallInput): Promise<RecallResult> {
@@ -368,27 +438,28 @@ class CloudMemoryStore implements MemoryStore {
     const colDim = await this.ensureCollection(colName);
     const vector = await this.embedder.embed(input.text, colDim);
     const id = input.id?.trim() || crypto.randomUUID();
+    const nowSec = Math.floor(Date.now() / 1000);
     const { metadata, createdAt } = buildStoredMetadata(input);
 
     const res = await this.client.upsert(colName, [
-      {
-        id,
-        vector,
-        text: input.text,
-        metadata,
-      },
+      buildUpsertPayload(input, vector, id, metadata),
     ]);
 
-    return {
-      stored: true,
+    return buildRememberResult(input, {
       id,
       collection: colName,
       mode: "cloud",
-      embedding_provider: this.embedder.provider,
+      embeddingProvider: this.embedder.provider,
       dimension: colDim,
-      created_at: createdAt,
-      total_count: res.total_count,
-    };
+      createdAt,
+      nowSec,
+      totalCount: res.total_count,
+    });
+  }
+
+  async correct(input: RememberInput): Promise<RememberResult> {
+    validateCorrectTarget(input);
+    return this.remember(input);
   }
 
   async recall(input: RecallInput): Promise<RecallResult> {

@@ -12,10 +12,16 @@ Model Context Protocol (`stdio`) memory server for **SutraDB** — persistent **
 
 | Tool | Description |
 | :--- | :--- |
-| `remember` | Stores `text`, optional `id`, `tags`, `metadata`, `collection` (`agent_memory`), auto-stamping `created_at` epoch seconds. |
+| `remember` | Stores `text`, optional `id`, `tags`, `metadata`, `collection` (`agent_memory`), optional `ttl_secs` (`expires_at`), `supersedes_id`, and `logical_key`, auto-stamping `created_at` epoch seconds. |
 | `recall` | Hybrid Dense + BM25 RRF search (`query`, `top_k`, optional `filter`, `recency_half_life_days` via native `time_decay`). |
+| `correct` | Atomically supersedes an outdated memory by `supersedes_id` or `logical_key` (with optional replacement `ttl_secs`) so stale facts never linger in recall. |
 | `forget` | Deletes a memory by `id` from the collection. |
 | `memory_status` | Reports active mode (`local` or `cloud`), resolved collection name, dimension, embedding provider, and document count. |
+
+### Native Memory Lifecycle (`ttl_secs`, `supersedes_id`, `logical_key`)
+
+- **Short-term / Ephemeral Memory (`ttl_secs`):** Pass `"ttl_secs": 3600` to `remember` to automatically expire scratchpad notes after 1 hour (`expires_at` enforced on query and reclaimed on compaction).
+- **Atomic Correction (`correct` / `supersedes_id` / `logical_key`):** Pass `"logical_key": "deploy_branch"` or `"supersedes_id": "<old_id>"` to `correct` (or `remember`) so updated preferences replace prior records atomically.
 
 ---
 
