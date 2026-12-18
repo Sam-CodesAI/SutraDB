@@ -45,7 +45,6 @@ jobs:
 
   build:
     name: Build napi-rs Prebuilt Binary (${{ matrix.settings.name }})
-    needs: test
     runs-on: ${{ matrix.settings.host }}
     strategy:
       fail-fast: false
@@ -64,7 +63,7 @@ jobs:
             setup: |
               sudo apt-get update && sudo apt-get install -y protobuf-compiler gcc-aarch64-linux-gnu
           - name: apple-darwin
-            host: macos-latest
+            host: macos-15-intel
             toolchain_targets: aarch64-apple-darwin,x86_64-apple-darwin
             targets: aarch64-apple-darwin x86_64-apple-darwin
             setup: |
