@@ -1,6 +1,6 @@
 {
   "name": "sutradb-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "mcpName": "io.github.Sam-CodesAI/sutradb-mcp",
   "description": "Model Context Protocol (MCP) server for SutraDB — persistent hybrid vector + BM25 memory for Claude Desktop, Cursor, and Windsurf in Local ($0) or SutraDB Cloud mode.",
   "license": "MIT",
