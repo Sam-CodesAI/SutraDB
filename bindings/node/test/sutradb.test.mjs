@@ -7,14 +7,18 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { createServer as createMockHttpServer } from "node:http";
 import {
   Collection,
   SutraClient,
   SutraClientError,
   SutraDB,
+  createEmbedder,
   detectSimd,
+  deterministicLocalEmbed,
 } from "../index.mjs";
 import { SutraClient as EdgeSutraClient } from "../client.mjs";
+import { createEmbedder as createEdgeEmbedder } from "../embeddings.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -788,5 +792,139 @@ test("v6.0.3 native close/flushWal/Symbol.dispose, timeDecay, and SutraClient de
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createEmbedder local fallback, auto resolution, and edge subpath", async () => {
+  const savedGem = process.env.GEMINI_API_KEY;
+  const savedGoogle = process.env.GOOGLE_API_KEY;
+  const savedOpenai = process.env.OPENAI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GOOGLE_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    const autoLocal = createEmbedder();
+    assert.equal(autoLocal.provider, "local");
+    assert.equal(autoLocal.dimension, 384);
+
+    const v1 = await autoLocal.embed("SutraDB agent memory sk-stg-0041");
+    const v2 = await autoLocal.embed("SutraDB agent memory sk-stg-0041");
+    assert.equal(v1.length, 384);
+    assert.deepEqual(v1, v2);
+    assert.deepEqual(v1, deterministicLocalEmbed("SutraDB agent memory sk-stg-0041", 384));
+
+    const norm = Math.sqrt(v1.reduce((acc, x) => acc + x * x, 0));
+    assert.ok(Math.abs(norm - 1.0) < 1e-5);
+
+    const batch = await autoLocal.embedBatch(["alpha", "beta"]);
+    assert.equal(batch.length, 2);
+    assert.deepEqual(await autoLocal.embedBatch([]), []);
+
+    process.env.OPENAI_API_KEY = "dummy-openai-key";
+    assert.equal(createEdgeEmbedder().provider, "openai");
+
+    process.env.GEMINI_API_KEY = "dummy-gemini-key";
+    assert.equal(createEdgeEmbedder().provider, "gemini");
+  } finally {
+    if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedGem;
+    if (savedGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = savedGoogle;
+    if (savedOpenai === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = savedOpenai;
+  }
+});
+
+test("createEmbedder mock HTTP for Gemini and OpenAI + key redaction", async () => {
+  const captured = [];
+  const srv = createMockHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+      captured.push({ url: req.url, headers: req.headers, body });
+
+      if (req.url === "/v1beta/models/gemini-embedding-001:embedContent") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ embedding: { values: [0.6, 0.8, 0, 0] } }));
+        return;
+      }
+      if (req.url === "/v1beta/models/gemini-embedding-001:batchEmbedContents") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            embeddings: [{ values: [1, 0, 0, 0] }, { values: [0, 1, 0, 0] }],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/embeddings") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { index: 1, embedding: [0, 1, 0] },
+              { index: 0, embedding: [1, 0, 0] },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/err/v1/embeddings") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "bad key node-dummy-secret-999" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("{}");
+    });
+  });
+
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = srv.address().port;
+    const gemini = createEmbedder({
+      provider: "gemini",
+      apiKey: "gem-node-secret",
+      dimension: 4,
+      baseUrl: `http://127.0.0.1:${port}/v1beta`,
+    });
+    const gSingle = await gemini.embed("hello");
+    assert.deepEqual(gSingle, [0.6, 0.8, 0, 0]);
+    const gBatch = await gemini.embedBatch(["one", "two"]);
+    assert.deepEqual(gBatch, [
+      [1, 0, 0, 0],
+      [0, 1, 0, 0],
+    ]);
+
+    const openai = createEmbedder({
+      provider: "openai",
+      apiKey: "oa-node-secret",
+      dimension: 3,
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+    });
+    const oBatch = await openai.embedBatch(["first", "second"]);
+    assert.deepEqual(oBatch, [
+      [1, 0, 0],
+      [0, 1, 0],
+    ]);
+
+    assert.equal(captured[0].headers["x-goog-api-key"], "gem-node-secret");
+    assert.equal(captured[0].body.outputDimensionality, 4);
+    assert.equal(captured[1].body.requests[0].outputDimensionality, 4);
+    assert.equal(captured[2].headers.authorization, "Bearer oa-node-secret");
+    assert.equal(captured[2].body.dimensions, 3);
+
+    const failing = createEmbedder({
+      provider: "openai",
+      apiKey: "node-dummy-secret-999",
+      baseUrl: `http://127.0.0.1:${port}/err/v1`,
+    });
+    await assert.rejects(
+      () => failing.embed("fail"),
+      (err) => !String(err.message).includes("node-dummy-secret-999"),
+    );
+  } finally {
+    srv.close();
   }
 });

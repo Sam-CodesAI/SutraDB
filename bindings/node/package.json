@@ -15,6 +15,11 @@
       "types": "./client.d.ts",
       "import": "./client.mjs",
       "require": "./client.js"
+    },
+    "./embeddings": {
+      "types": "./embeddings.d.ts",
+      "import": "./embeddings.mjs",
+      "require": "./embeddings.js"
     }
   },
   "files": [
@@ -26,6 +31,9 @@
     "client.js",
     "client.mjs",
     "client.d.ts",
+    "embeddings.js",
+    "embeddings.mjs",
+    "embeddings.d.ts",
     "README.md"
   ],
   "publishConfig": {

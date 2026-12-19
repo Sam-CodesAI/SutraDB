@@ -18,6 +18,7 @@ from sutradb.integrations.llamaindex import SutraDBLlamaIndexVectorStore
 from sutradb.quantization import BQVector, SQ8Vector, PQVector, PQCodebook
 from sutradb.nlp import Analyzer, AnalyzerConfig, PorterStemmer
 from sutradb.embeddings import (
+    Embedder,
     EmbeddingFunction,
     DefaultEmbeddingFunction,
     OpenAIEmbeddingFunction,
@@ -55,6 +56,7 @@ __all__ = [
     "IVFIndex",
     "IVFConfig",
     "auto_n_lists",
+    "Embedder",
     "EmbeddingFunction",
     "DefaultEmbeddingFunction",
     "OpenAIEmbeddingFunction",

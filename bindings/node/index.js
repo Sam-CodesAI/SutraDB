@@ -1,6 +1,7 @@
 "use strict";
 
 const { SutraClient, SutraClientError } = require("./client.js");
+const { createEmbedder, deterministicLocalEmbed, l2Normalize } = require("./embeddings.js");
 
 let nativeModule = null;
 let nativeLoadError = null;
@@ -52,4 +53,7 @@ module.exports = {
   detectSimd,
   SutraClient,
   SutraClientError,
+  createEmbedder,
+  deterministicLocalEmbed,
+  l2Normalize,
 };

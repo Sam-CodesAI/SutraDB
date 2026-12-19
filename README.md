@@ -66,6 +66,16 @@ import { SutraClient } from 'sutradb-core/client';
 const client = new SutraClient({ baseUrl: 'http://127.0.0.1:8765', apiKey: process.env.SUTRA_API_KEY });
 ```
 
+### 1-Line Embeddings (Zero Extra Dependencies)
+```python
+from sutradb import Embedder
+vec = Embedder().embed("SutraDB agent memory")  # auto: Gemini -> OpenAI -> $0 local
+```
+```ts
+import { createEmbedder } from 'sutradb-core'; // or 'sutradb-core/embeddings'
+const vec = await createEmbedder().embed("SutraDB agent memory");
+```
+
 ### Rust (`crates.io` Standalone Engine & Binary)
 
 Install the standalone `sutradb-server` binary cleanly without `libpython` linkage, or add `sutradb-core` (`default-features = false`) to `Cargo.toml` ([docs.rs](https://docs.rs/sutradb-core)):
