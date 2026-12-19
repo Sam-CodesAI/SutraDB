@@ -235,7 +235,7 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- 5b. Security-definer owner check (reads auth.users/identities directly; prevents RLS recursion & handle spoofing)
+-- 5b. Security-definer owner check (reads immutable auth.identities directly; prevents RLS recursion & metadata spoofing)
 create or replace function public.is_sutra_owner()
 returns boolean
 language sql
@@ -245,21 +245,15 @@ set search_path = public, auth
 as $$
   select exists (
     select 1
-    from auth.users u
-    where u.id = auth.uid()
-      and (
-        u.raw_user_meta_data ->> 'user_name' = 'Sam-CodesAI'
-        or exists (
-          select 1
-          from auth.identities i
-          where i.user_id = u.id
-            and i.provider = 'github'
-            and coalesce(
-              nullif(i.identity_data ->> 'user_name', ''),
-              nullif(i.identity_data ->> 'preferred_username', '')
-            ) = 'Sam-CodesAI'
+    from auth.identities i
+    where i.user_id = auth.uid()
+      and i.provider = 'github'
+      and lower(
+        coalesce(
+          nullif(i.identity_data ->> 'user_name', ''),
+          nullif(i.identity_data ->> 'preferred_username', '')
         )
-      )
+      ) = 'sam-codesai'
   );
 $$;
 

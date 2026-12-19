@@ -21,7 +21,7 @@ async function OwnerAdminGate({ children }: { children: ReactNode }) {
   if (!auth) {
     redirect("/login");
   }
-  if (!isAdminUser(auth.user, auth.profile)) {
+  if (!isAdminUser(auth.user)) {
     redirect("/dashboard");
   }
 

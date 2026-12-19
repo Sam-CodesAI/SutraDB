@@ -76,7 +76,7 @@ export async function PATCH(request: NextRequest) {
     }
     if (
       val.toLowerCase() === getAdminGithubUsername().toLowerCase() &&
-      !isAdminUser(user, profile)
+      !isAdminUser(user)
     ) {
       return NextResponse.json(
         { error: "Forbidden: reserved handle cannot be claimed." },

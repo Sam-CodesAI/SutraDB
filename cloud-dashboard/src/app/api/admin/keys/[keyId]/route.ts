@@ -11,7 +11,7 @@ export async function DELETE(
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  if (!isAdminUser(auth.user, auth.profile)) {
+  if (!isAdminUser(auth.user)) {
     return NextResponse.json({ error: "Forbidden: owner admin access required" }, { status: 403 });
   }
 
