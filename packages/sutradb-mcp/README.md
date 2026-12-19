@@ -1,5 +1,7 @@
 # sutradb-mcp
 
+[![Sam-CodesAI/SutraDB MCP server](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB/badges/score.svg)](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB)
+
 Model Context Protocol (`stdio`) memory server for **SutraDB** — persistent **Hybrid Vector + BM25 + Time-Decay RRF** agent memory powered by `sutradb-core`.
 
 - **Zero-Cost Local Mode (default):** Runs in-process via embedded `sutradb-core` (Rust + N-API), persisting memories to `SUTRA_DATA_DIR` (defaults to `~/.sutradb/mcp-memory`). Zero Docker, zero API keys, and zero external DB required.
