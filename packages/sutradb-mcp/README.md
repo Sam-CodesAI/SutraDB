@@ -156,3 +156,12 @@ Model Context Protocol (`stdio`) memory server for **SutraDB** — persistent **
 | `SUTRA_EMBEDDING_DIM` | `384` / `768` / `1536` | Override embedding output dimensionality. |
 | `SUTRA_EMBEDDING_MODEL` | Provider default | Override Gemini or OpenAI embedding model ID. |
 | `SUTRADB_MCP_DEBUG` | `0` | Set `1` for diagnostic logs on `stderr` (`stdout` remains strict JSON-RPC). |
+
+---
+
+## Glama MCP Directory & Inspector
+
+You can view [sutradb-mcp on Glama](https://glama.ai/mcp/servers) (listing [`Sam-CodesAI/SutraDB`](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB)) to:
+
+- Browse the exposed `remember`, `recall`, `correct`, `forget`, and `memory_status` tools and check its inspection score.
+- Test the server interactively using [Glama MCP Inspector](https://glama.ai/mcp/inspector).

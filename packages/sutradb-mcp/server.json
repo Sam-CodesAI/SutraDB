@@ -1,0 +1,75 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Sam-CodesAI/sutradb-mcp",
+  "title": "SutraDB Memory MCP",
+  "description": "Embedded Rust hybrid vector, BM25 & time-decay memory MCP server (local $0 or SutraDB Cloud).",
+  "repository": {
+    "url": "https://github.com/Sam-CodesAI/SutraDB",
+    "source": "github",
+    "id": "1366473951",
+    "subfolder": "packages/sutradb-mcp"
+  },
+  "version": "0.2.0",
+  "websiteUrl": "https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp#readme",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "sutradb-mcp",
+      "version": "0.2.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SUTRA_DATA_DIR",
+          "description": "Local embedded persistence directory (default ~/.sutradb/mcp-memory).",
+          "format": "filepath",
+          "isRequired": false,
+          "placeholder": "~/.sutradb/mcp-memory"
+        },
+        {
+          "name": "SUTRA_URL",
+          "description": "SutraDB Cloud server URL; enables Cloud mode when paired with SUTRA_API_KEY.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "SUTRA_API_KEY",
+          "description": "Bearer API key (sk_sutra_...) for SutraDB Cloud authentication.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "SUTRA_NAMESPACE",
+          "description": "Workspace namespace prefix (<namespace>_<collection>) in Cloud mode.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "SUTRA_COLLECTION",
+          "description": "Default collection name when collection argument is omitted.",
+          "format": "string",
+          "isRequired": false,
+          "default": "agent_memory"
+        },
+        {
+          "name": "GEMINI_API_KEY",
+          "description": "Optional Gemini API key for dense embeddings (gemini-embedding-001).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "OPENAI_API_KEY",
+          "description": "Optional OpenAI API key for dense embeddings (text-embedding-3-small).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
