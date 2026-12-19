@@ -14,6 +14,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
+import { SutraLoader } from "@/components/SutraLogo";
 import type { AdminOverviewResponse } from "@/lib/types";
 
 export function AdminClient() {
@@ -23,11 +24,25 @@ export function AdminClient() {
   const [confirmKeyId, setConfirmKeyId] = useState<string | null>(null);
   const [revokingKeyId, setRevokingKeyId] = useState<string | null>(null);
 
-  const loadOverview = useCallback(async () => {
-    const res = await fetch("/api/admin/overview", { method: "GET", cache: "no-store" });
-    const json = (await res.json()) as AdminOverviewResponse & { error?: string };
+  const loadOverview = useCallback(async (signal?: AbortSignal) => {
+    const res = await fetch("/api/admin/overview", {
+      method: "GET",
+      cache: "no-store",
+      headers: { "Cache-Control": "no-cache" },
+      signal,
+    });
+    const raw = await res.text();
+    let json: (AdminOverviewResponse & { error?: string }) | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as AdminOverviewResponse & { error?: string }) : null;
+    } catch {
+      json = null;
+    }
     if (!res.ok) {
-      throw new Error(json.error || `Failed to load admin overview (HTTP ${res.status})`);
+      throw new Error(json?.error || `Failed to load admin overview (HTTP ${res.status})`);
+    }
+    if (!json) {
+      throw new Error("Received empty response from /api/admin/overview.");
     }
     return json;
   }, []);
@@ -47,21 +62,42 @@ export function AdminClient() {
 
   useEffect(() => {
     let active = true;
-    loadOverview()
-      .then((json) => {
-        if (!active) return;
-        setData(json);
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : "Failed to load cluster overview.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
+
+    const runFetch = (attempt: number) => {
+      loadOverview(controller.signal)
+        .then((json) => {
+          if (!active) return;
+          setData(json);
+          setError(null);
+          setLoading(false);
+          // Auto-retry cleanly if Render free instance is still waking up
+          if (json.engine_standby && json.engine_error && attempt < 2) {
+            retryTimer = setTimeout(() => {
+              if (active) runFetch(attempt + 1);
+            }, (attempt + 1) * 2500);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!active || (err instanceof Error && err.name === "AbortError")) return;
+          if (attempt < 2) {
+            retryTimer = setTimeout(() => {
+              if (active) runFetch(attempt + 1);
+            }, (attempt + 1) * 2000);
+            return;
+          }
+          setError(err instanceof Error ? err.message : "Failed to load cluster overview.");
+          setLoading(false);
+        });
+    };
+
+    runFetch(0);
+
     return () => {
       active = false;
+      controller.abort();
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [loadOverview]);
 
@@ -154,14 +190,18 @@ export function AdminClient() {
       )}
 
       {loading && !data ? (
-        <div className="space-y-4 animate-pulse">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
+        <div className="space-y-4">
+          <div className="flex items-center justify-center rounded-lg border border-[#27272A] bg-[#111114] py-8">
+            <SutraLoader size="md" label="Loading cluster telemetry..." />
+          </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5 animate-pulse">
+            <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
             <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
             <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
             <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
             <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
           </div>
-          <div className="h-56 rounded-lg border border-[#27272A] bg-[#111114]" />
+          <div className="h-56 rounded-lg border border-[#27272A] bg-[#111114] animate-pulse" />
         </div>
       ) : (
         <>

@@ -138,9 +138,9 @@ db.upsert("${colName}", [{
   ];
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-        <div>
+    <div className="space-y-6 min-w-0 max-w-full">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between min-w-0">
+        <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
             Integrations & AI Agents
           </h1>
@@ -151,29 +151,34 @@ db.upsert("${colName}", [{
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-2 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-[#A1A1AA]">
-          <Cpu className="h-3.5 w-3.5 text-[#F59E0B]" aria-hidden="true" />
-          <span>Auth: Authorization: Bearer sk_sutra_...</span>
+        <div className="inline-flex shrink-0 max-w-full items-center gap-2 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-[#A1A1AA] overflow-hidden">
+          <Cpu className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+          <span
+            title="Auth: Authorization: Bearer sk_sutra_..."
+            className="whitespace-nowrap truncate max-w-full"
+          >
+            Auth: Authorization: Bearer sk_sutra_...
+          </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-5">
+      <div className="grid grid-cols-1 gap-5 min-w-0">
         {recipes.map((recipe) => {
           const Icon = recipe.icon;
           const highlighted = recipe.badgeTone === "amber";
           return (
             <article
               key={recipe.id}
-              className={`rounded-lg border bg-[#111114] overflow-hidden ${
+              className={`min-w-0 max-w-full rounded-lg border bg-[#111114] overflow-hidden ${
                 highlighted ? "border-[#F59E0B]/40" : "border-[#27272A]"
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#27272A] px-5 py-3.5">
-                <div className="flex items-start gap-3">
+                <div className="flex min-w-0 items-start gap-3">
                   <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#27272A] bg-[#09090B] text-[#F59E0B]">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-sm font-semibold text-[#FAFAFA]">
                         {recipe.title}
@@ -200,9 +205,11 @@ db.upsert("${colName}", [{
                 />
               </div>
 
-              <pre className="overflow-x-auto bg-[#09090B] p-5 font-mono text-xs leading-relaxed text-[#FAFAFA]">
-                <code>{recipe.code}</code>
-              </pre>
+              <div className="w-full max-w-full overflow-x-auto bg-[#09090B]">
+                <pre className="w-max min-w-full p-5 font-mono text-xs leading-relaxed text-[#FAFAFA]">
+                  <code>{recipe.code}</code>
+                </pre>
+              </div>
             </article>
           );
         })}

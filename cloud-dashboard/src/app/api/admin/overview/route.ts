@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { isAdminUser } from "@/lib/admin";
+
+export const maxDuration = 30;
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type {

@@ -293,7 +293,7 @@ export default function DocsPage() {
       <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-10 sm:px-6 lg:py-12">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
           {/* Sticky Left Section Navigation */}
-          <aside className="lg:col-span-3">
+          <aside className="lg:col-span-3 min-w-0">
             <div className="lg:sticky lg:top-24 space-y-6">
               <div>
                 <p className="font-mono text-[11px] uppercase tracking-wider text-[#F59E0B]">
@@ -312,12 +312,15 @@ export default function DocsPage() {
                 </nav>
               </div>
 
-              <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-2">
+              <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-2 overflow-hidden">
                 <div className="font-mono text-[11px] uppercase tracking-wider text-[#FAFAFA]">
                   Engine Endpoint
                 </div>
-                <div className="w-full max-w-full overflow-x-auto rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5">
-                  <code className="block font-mono text-[11px] text-[#F59E0B] whitespace-nowrap">
+                <div className="w-full max-w-full overflow-hidden rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5">
+                  <code
+                    title="Authorization: Bearer sk_sutra_..."
+                    className="block w-full truncate font-mono text-[11px] text-[#F59E0B]"
+                  >
                     Authorization: Bearer sk_sutra_...
                   </code>
                 </div>

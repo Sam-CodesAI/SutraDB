@@ -250,7 +250,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     const railMode = !isMobileDrawer && collapsed;
 
     return (
-      <div className="flex h-full flex-col justify-between p-3">
+      <div className="flex h-full flex-col justify-between overflow-y-auto p-3 pb-5">
         <div>
           <div
             className={`flex items-center pb-5 ${
@@ -348,7 +348,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           </nav>
         </div>
 
-        <div className="space-y-2 pt-4 border-t border-[#27272A]">
+        <div className="space-y-2 pt-4 pb-4 border-t border-[#27272A]">
           <EngineStatusCard collapsed={railMode} />
 
           {!railMode && (
@@ -368,7 +368,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 href="https://sutradb-playground.onrender.com"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="block rounded-md px-3 py-1 text-[11px] text-[#A1A1AA] hover:text-[#F59E0B] transition-colors"
+                className="block rounded-md px-3 py-1.5 text-[11px] text-[#A1A1AA] hover:text-[#F59E0B] transition-colors"
               >
                 Public Render Playground ↗
               </a>
@@ -587,7 +587,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
           {children}
         </main>
       </div>
