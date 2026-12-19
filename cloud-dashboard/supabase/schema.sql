@@ -112,6 +112,8 @@ create index if not exists upgrade_requests_user_created_idx
 create or replace function public.generate_workspace_slug(p_seed text, p_user_id uuid)
 returns text
 language plpgsql
+security definer
+set search_path = public
 as $$
 declare
   v_slug text;
@@ -129,13 +131,15 @@ begin
   loop
     if v_attempt = 0 then
       v_suffix := substr(replace(p_user_id::text, '-', ''), 1, 4);
-    else
+    elsif v_attempt < 25 then
       v_suffix := substr(replace(gen_random_uuid()::text, '-', ''), 1, 4);
+    else
+      v_suffix := substr(replace(gen_random_uuid()::text, '-', ''), 1, 8);
     end if;
     v_candidate := v_slug || '-' || v_suffix;
     exit when not exists (
       select 1 from public.profiles where tenant_namespace = v_candidate
-    ) or v_attempt >= 10;
+    ) or v_attempt >= 30;
     v_attempt := v_attempt + 1;
   end loop;
 
@@ -143,7 +147,7 @@ begin
 end;
 $$;
 
--- 5. Auto-provision tenant profile on OAuth or Email sign-up
+-- 5. Auto-provision tenant profile on OAuth (GitHub/Google) or Email sign-up
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
@@ -160,12 +164,18 @@ declare
   v_namespace text;
 begin
   v_username := coalesce(
-    new.raw_user_meta_data ->> 'user_name',
-    new.raw_user_meta_data ->> 'preferred_username',
-    new.raw_user_meta_data ->> 'name',
-    split_part(coalesce(new.email, ''), '@', 1)
+    nullif(trim(new.raw_user_meta_data ->> 'user_name'), ''),
+    nullif(trim(new.raw_user_meta_data ->> 'preferred_username'), ''),
+    nullif(trim(new.raw_user_meta_data ->> 'name'), ''),
+    nullif(split_part(coalesce(new.email, ''), '@', 1), '')
   );
-  v_full_name := trim(coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name', ''));
+  v_full_name := trim(
+    coalesce(
+      nullif(trim(new.raw_user_meta_data ->> 'full_name'), ''),
+      nullif(trim(new.raw_user_meta_data ->> 'name'), ''),
+      ''
+    )
+  );
   if v_full_name <> '' then
     v_first_name := split_part(v_full_name, ' ', 1);
     if position(' ' in v_full_name) > 0 then
@@ -174,10 +184,14 @@ begin
   end if;
 
   v_avatar := coalesce(
-    new.raw_user_meta_data ->> 'avatar_url',
-    new.raw_user_meta_data ->> 'picture'
+    nullif(trim(new.raw_user_meta_data ->> 'avatar_url'), ''),
+    nullif(trim(new.raw_user_meta_data ->> 'picture'), '')
   );
-  v_seed := coalesce(nullif(v_username, ''), split_part(coalesce(new.email, ''), '@', 1), 'workspace');
+  v_seed := coalesce(
+    v_username,
+    nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
+    'workspace'
+  );
   v_namespace := public.generate_workspace_slug(v_seed, new.id);
 
   insert into public.profiles (
@@ -197,11 +211,11 @@ begin
   )
   values (
     new.id,
-    nullif(v_username, ''),
-    nullif(v_avatar, ''),
+    v_username,
+    v_avatar,
     nullif(v_first_name, ''),
     nullif(v_last_name, ''),
-    coalesce(nullif(v_username, '') || '''s Workspace', 'Personal Workspace'),
+    coalesce(v_username || '''s Workspace', 'Personal Workspace'),
     v_namespace,
     'hobby',
     50000,
@@ -221,7 +235,38 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- 6. Guard profile updates: block quota/tier escalation & lock tenant_namespace once onboarded or keys exist
+-- 5b. Security-definer owner check (reads auth.users/identities directly; prevents RLS recursion & handle spoofing)
+create or replace function public.is_sutra_owner()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, auth
+as $$
+  select exists (
+    select 1
+    from auth.users u
+    where u.id = auth.uid()
+      and (
+        u.raw_user_meta_data ->> 'user_name' = 'Sam-CodesAI'
+        or exists (
+          select 1
+          from auth.identities i
+          where i.user_id = u.id
+            and i.provider = 'github'
+            and coalesce(
+              nullif(i.identity_data ->> 'user_name', ''),
+              nullif(i.identity_data ->> 'preferred_username', '')
+            ) = 'Sam-CodesAI'
+        )
+      )
+  );
+$$;
+
+revoke all on function public.is_sutra_owner() from public;
+grant execute on function public.is_sutra_owner() to authenticated;
+
+-- 6. Guard profile updates: block quota/tier escalation, handle spoofing & lock tenant_namespace once onboarded or keys exist
 create or replace function public.guard_profile_update()
 returns trigger
 language plpgsql
@@ -236,6 +281,12 @@ begin
       or new.max_collections is distinct from old.max_collections
       or new.max_qps is distinct from old.max_qps then
       raise exception 'Cannot modify tier or quota fields directly.';
+    end if;
+
+    if new.github_username is distinct from old.github_username
+      and lower(coalesce(new.github_username, '')) = 'sam-codesai'
+      and not public.is_sutra_owner() then
+      raise exception 'Reserved owner handle cannot be claimed.';
     end if;
 
     if new.tenant_namespace is distinct from old.tenant_namespace then
@@ -273,6 +324,12 @@ create policy "Users can view own profile"
   for select
   using (auth.uid() = id);
 
+drop policy if exists "Admin owner can view all profiles" on public.profiles;
+create policy "Admin owner can view all profiles"
+  on public.profiles
+  for select
+  using (public.is_sutra_owner());
+
 drop policy if exists "Users can insert own profile" on public.profiles;
 create policy "Users can insert own profile"
   on public.profiles
@@ -291,6 +348,12 @@ create policy "Users can view own api keys"
   on public.api_keys
   for select
   using (auth.uid() = user_id);
+
+drop policy if exists "Admin owner can view all api keys" on public.api_keys;
+create policy "Admin owner can view all api keys"
+  on public.api_keys
+  for select
+  using (public.is_sutra_owner());
 
 drop policy if exists "Users can insert own api keys" on public.api_keys;
 create policy "Users can insert own api keys"
@@ -327,11 +390,65 @@ drop policy if exists "Admin owner can view all upgrade requests" on public.upgr
 create policy "Admin owner can view all upgrade requests"
   on public.upgrade_requests
   for select
-  using (
-    exists (
-      select 1
-      from public.profiles p
-      where p.id = auth.uid()
-        and p.github_username = 'Sam-CodesAI'
-    )
-  );
+  using (public.is_sutra_owner());
+
+-- 8. Backfill any pre-existing auth.users rows missing a public.profiles row
+insert into public.profiles (
+  id,
+  github_username,
+  avatar_url,
+  first_name,
+  last_name,
+  workspace_name,
+  tenant_namespace,
+  tier,
+  max_docs,
+  max_collections,
+  max_qps,
+  theme_preference,
+  onboarding_completed
+)
+select
+  u.id,
+  coalesce(
+    nullif(trim(u.raw_user_meta_data ->> 'user_name'), ''),
+    nullif(trim(u.raw_user_meta_data ->> 'preferred_username'), ''),
+    nullif(trim(u.raw_user_meta_data ->> 'name'), ''),
+    nullif(split_part(coalesce(u.email, ''), '@', 1), '')
+  ),
+  coalesce(
+    nullif(trim(u.raw_user_meta_data ->> 'avatar_url'), ''),
+    nullif(trim(u.raw_user_meta_data ->> 'picture'), '')
+  ),
+  nullif(split_part(trim(coalesce(nullif(trim(u.raw_user_meta_data ->> 'full_name'), ''), nullif(trim(u.raw_user_meta_data ->> 'name'), ''), '')), ' ', 1), ''),
+  null,
+  coalesce(
+    coalesce(
+      nullif(trim(u.raw_user_meta_data ->> 'user_name'), ''),
+      nullif(trim(u.raw_user_meta_data ->> 'preferred_username'), ''),
+      nullif(trim(u.raw_user_meta_data ->> 'name'), ''),
+      nullif(split_part(coalesce(u.email, ''), '@', 1), '')
+    ) || '''s Workspace',
+    'Personal Workspace'
+  ),
+  public.generate_workspace_slug(
+    coalesce(
+      nullif(trim(u.raw_user_meta_data ->> 'user_name'), ''),
+      nullif(trim(u.raw_user_meta_data ->> 'preferred_username'), ''),
+      nullif(trim(u.raw_user_meta_data ->> 'name'), ''),
+      nullif(split_part(coalesce(u.email, ''), '@', 1), ''),
+      'workspace'
+    ),
+    u.id
+  ),
+  'hobby',
+  50000,
+  3,
+  10,
+  'dark',
+  false
+from auth.users u
+where not exists (
+  select 1 from public.profiles p where p.id = u.id
+)
+on conflict (id) do nothing;

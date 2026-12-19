@@ -1,7 +1,7 @@
 import { Suspense, type ReactNode } from "react";
 import { redirect } from "next/navigation";
 import { DashboardShell } from "@/components/DashboardShell";
-import { isAdminProfile } from "@/lib/admin";
+import { isAdminUser } from "@/lib/admin";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { getSutraPublicUrl } from "@/lib/sutradb";
 
@@ -21,7 +21,7 @@ async function OwnerAdminGate({ children }: { children: ReactNode }) {
   if (!auth) {
     redirect("/login");
   }
-  if (!isAdminProfile(auth.profile)) {
+  if (!isAdminUser(auth.user, auth.profile)) {
     redirect("/dashboard");
   }
 

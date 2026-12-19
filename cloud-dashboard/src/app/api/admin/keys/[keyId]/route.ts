@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { isAdminProfile } from "@/lib/admin";
+import { isAdminUser } from "@/lib/admin";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 
@@ -11,7 +11,7 @@ export async function DELETE(
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  if (!isAdminProfile(auth.profile)) {
+  if (!isAdminUser(auth.user, auth.profile)) {
     return NextResponse.json({ error: "Forbidden: owner admin access required" }, { status: 403 });
   }
 

@@ -1,25 +1,94 @@
 import { NextResponse } from "next/server";
-import { isAdminProfile } from "@/lib/admin";
+import { isAdminUser } from "@/lib/admin";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type {
   AdminKeyPolicyView,
   AdminOverviewResponse,
+  AdminUserSignupView,
   CollectionR2SyncItem,
   TenantUsageSnapshot,
   UpgradeRequestRow,
 } from "@/lib/types";
+
+interface ProfileSummaryRow {
+  id: string;
+  github_username: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  workspace_name: string | null;
+  tenant_namespace: string;
+  use_case: string | null;
+  tier: string;
+  onboarding_completed: boolean;
+  created_at: string;
+}
+
+interface ActiveKeyUserRow {
+  user_id: string;
+}
+
+function buildUsersList(
+  profiles: ProfileSummaryRow[],
+  activeKeyRows: ActiveKeyUserRow[],
+  tenants: TenantUsageSnapshot[],
+): AdminUserSignupView[] {
+  const keyCounts = new Map<string, number>();
+  for (const row of activeKeyRows) {
+    keyCounts.set(row.user_id, (keyCounts.get(row.user_id) ?? 0) + 1);
+  }
+  const tenantUsage = new Map<string, TenantUsageSnapshot>();
+  for (const t of tenants) {
+    tenantUsage.set(t.tenant_namespace, t);
+  }
+
+  return profiles.map((p) => {
+    const usage = tenantUsage.get(p.tenant_namespace);
+    return {
+      id: p.id,
+      github_username: p.github_username,
+      first_name: p.first_name,
+      last_name: p.last_name,
+      workspace_name: p.workspace_name,
+      tenant_namespace: p.tenant_namespace,
+      use_case: p.use_case,
+      tier: p.tier,
+      onboarding_completed: Boolean(p.onboarding_completed),
+      created_at: p.created_at,
+      active_keys_count: keyCounts.get(p.id) ?? 0,
+      docs_count: usage?.docs ?? 0,
+      collections_count: usage?.collections ?? 0,
+    };
+  });
+}
 
 export async function GET() {
   const auth = await getAuthenticatedProfile();
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  if (!isAdminProfile(auth.profile)) {
-    return NextResponse.json({ error: "Forbidden: owner admin access required" }, { status: 403 });
+  if (!isAdminUser(auth.user, auth.profile)) {
+    return NextResponse.json(
+      { error: "Forbidden: owner admin access required" },
+      { status: 403 },
+    );
   }
 
   const { supabase } = auth;
+  const profilesPromise = supabase
+    .from("profiles")
+    .select(
+      "id, github_username, first_name, last_name, workspace_name, tenant_namespace, use_case, tier, onboarding_completed, created_at",
+      { count: "exact" },
+    )
+    .order("created_at", { ascending: false })
+    .limit(100);
+
+  const activeKeysPromise = supabase
+    .from("api_keys")
+    .select("user_id")
+    .is("revoked_at", null);
+
   const upgradePromise = supabase
     .from("upgrade_requests")
     .select("*")
@@ -43,32 +112,52 @@ export async function GET() {
   try {
     adminKey = getSutraServerConfig().adminKey;
   } catch {
-    const { data: upgrades } = await upgradePromise;
+    const [profilesRes, activeKeysRes, upgradeRes] = await Promise.all([
+      profilesPromise,
+      activeKeysPromise,
+      upgradePromise,
+    ]);
+    const profiles = (profilesRes.data ?? []) as ProfileSummaryRow[];
     const payload: AdminOverviewResponse = {
       engine_online: false,
       engine_standby: true,
+      total_users: profilesRes.count ?? profiles.length,
+      users: buildUsersList(
+        profiles,
+        (activeKeysRes.data ?? []) as ActiveKeyUserRow[],
+        [],
+      ),
       cluster: emptyCluster,
       keys: [],
-      upgrade_requests: (upgrades ?? []) as UpgradeRequestRow[],
+      upgrade_requests: (upgradeRes.data ?? []) as UpgradeRequestRow[],
     };
     return NextResponse.json(payload, { status: 200 });
   }
 
   try {
-    const [{ data: upgrades }, usageRes, keysRes] = await Promise.all([
-      upgradePromise,
-      fetchSutraJson("/admin/usage", { method: "GET", bearerToken: adminKey }),
-      fetchSutraJson("/admin/keys", { method: "GET", bearerToken: adminKey }),
-    ]);
+    const [profilesRes, activeKeysRes, upgradeRes, usageRes, keysRes] =
+      await Promise.all([
+        profilesPromise,
+        activeKeysPromise,
+        upgradePromise,
+        fetchSutraJson("/admin/usage", { method: "GET", bearerToken: adminKey }),
+        fetchSutraJson("/admin/keys", { method: "GET", bearerToken: adminKey }),
+      ]);
+
+    const profiles = (profilesRes.data ?? []) as ProfileSummaryRow[];
+    const activeKeys = (activeKeysRes.data ?? []) as ActiveKeyUserRow[];
+    const upgrades = (upgradeRes.data ?? []) as UpgradeRequestRow[];
 
     if (usageRes.status !== 200 || keysRes.status !== 200) {
       const payload: AdminOverviewResponse = {
         engine_online: false,
         engine_standby: true,
         engine_error: `Engine returned usage HTTP ${usageRes.status}, keys HTTP ${keysRes.status}`,
+        total_users: profilesRes.count ?? profiles.length,
+        users: buildUsersList(profiles, activeKeys, []),
         cluster: emptyCluster,
         keys: [],
-        upgrade_requests: (upgrades ?? []) as UpgradeRequestRow[],
+        upgrade_requests: upgrades,
       };
       return NextResponse.json(payload, { status: 200 });
     }
@@ -103,6 +192,8 @@ export async function GET() {
     const payload: AdminOverviewResponse = {
       engine_online: true,
       engine_standby: false,
+      total_users: profilesRes.count ?? profiles.length,
+      users: buildUsersList(profiles, activeKeys, tenants),
       cluster: {
         tenants,
         total_collections: Number(usageBody.total_collections ?? 0),
@@ -116,19 +207,30 @@ export async function GET() {
         r2_collections,
       },
       keys: Array.isArray(keysBody.keys) ? keysBody.keys : [],
-      upgrade_requests: (upgrades ?? []) as UpgradeRequestRow[],
+      upgrade_requests: upgrades,
     };
 
     return NextResponse.json(payload, { status: 200 });
   } catch (err) {
-    const { data: upgrades } = await upgradePromise;
+    const [profilesRes, activeKeysRes, upgradeRes] = await Promise.all([
+      profilesPromise,
+      activeKeysPromise,
+      upgradePromise,
+    ]);
+    const profiles = (profilesRes.data ?? []) as ProfileSummaryRow[];
     const payload: AdminOverviewResponse = {
       engine_online: false,
       engine_standby: true,
       engine_error: err instanceof Error ? err.message : "Failed to reach SutraDB engine",
+      total_users: profilesRes.count ?? profiles.length,
+      users: buildUsersList(
+        profiles,
+        (activeKeysRes.data ?? []) as ActiveKeyUserRow[],
+        [],
+      ),
       cluster: emptyCluster,
       keys: [],
-      upgrade_requests: (upgrades ?? []) as UpgradeRequestRow[],
+      upgrade_requests: (upgradeRes.data ?? []) as UpgradeRequestRow[],
     };
     return NextResponse.json(payload, { status: 200 });
   }

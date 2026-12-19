@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { getAdminGithubUsername, isAdminUser } from "@/lib/admin";
 import { getAuthenticatedProfile, WORKSPACE_ID_RE } from "@/lib/supabase/server";
 import type { Profile, ThemePreference } from "@/lib/types";
 
@@ -72,6 +73,15 @@ export async function PATCH(request: NextRequest) {
     const val = typeof rawBody.github_username === "string" ? rawBody.github_username.trim() : "";
     if (val.length > 64) {
       return NextResponse.json({ error: "Username must be at most 64 characters." }, { status: 400 });
+    }
+    if (
+      val.toLowerCase() === getAdminGithubUsername().toLowerCase() &&
+      !isAdminUser(user, profile)
+    ) {
+      return NextResponse.json(
+        { error: "Forbidden: reserved handle cannot be claimed." },
+        { status: 403 },
+      );
     }
     updates.github_username = val || null;
   }

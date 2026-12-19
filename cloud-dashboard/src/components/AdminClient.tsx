@@ -94,6 +94,10 @@ export function AdminClient() {
   };
 
   const cluster = data?.cluster;
+  const users = data?.users ?? [];
+  const totalUsers = data?.total_users ?? users.length;
+  const onboardedUsers = users.filter((u) => u.onboarding_completed).length;
+  const userLookup = new Map(users.map((u) => [u.id, u]));
   const totalDiskMb = ((cluster?.total_disk_bytes ?? 0) / (1024 * 1024)).toFixed(2);
 
   return (
@@ -162,8 +166,21 @@ export function AdminClient() {
       ) : (
         <>
           {/* Global Cluster Telemetry */}
-          <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-lg border border-[#F59E0B]/30 bg-[#111114] p-4">
+              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+                <span>Total Users</span>
+                <Users className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+              </div>
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+                {totalUsers.toLocaleString()}
+              </div>
+              <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+                {onboardedUsers} / {users.length} onboarded
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Cluster Docs</span>
                 <Database className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -179,13 +196,13 @@ export function AdminClient() {
             <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Disk Footprint</span>
-                <Users className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <HardDrive className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
               </div>
               <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
                 {totalDiskMb} <span className="text-xs font-normal text-[#A1A1AA]">MB</span>
               </div>
               <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
-                {cluster?.tenants.length ?? 0} tenant namespace(s)
+                {cluster?.tenants.length ?? 0} active engine tenant(s)
               </p>
             </div>
 
@@ -198,7 +215,7 @@ export function AdminClient() {
                 {(cluster?.total_queries ?? 0).toLocaleString()}
               </div>
               <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
-                Active keys: {data?.keys.length ?? 0}
+                Engine keys: {data?.keys.length ?? 0}
               </p>
             </div>
 
@@ -222,6 +239,96 @@ export function AdminClient() {
                   ? new Date(cluster.r2_last_sync_ts * 1000).toISOString()
                   : "No remote ack yet"}
               </p>
+            </div>
+          </section>
+
+          {/* Recent Signups Table (Supabase profiles) */}
+          <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[#27272A] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Users className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-[#FAFAFA]">
+                  Recent Signups ({totalUsers.toLocaleString()})
+                </h2>
+              </div>
+              <span className="font-mono text-[11px] text-[#A1A1AA]">
+                Showing latest {users.length}
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+                  <tr>
+                    <th className="px-5 py-2.5 font-medium">User / Workspace</th>
+                    <th className="px-5 py-2.5 font-medium">Workspace ID</th>
+                    <th className="px-5 py-2.5 font-medium">Tier / Use Case</th>
+                    <th className="px-5 py-2.5 font-medium">Onboarding</th>
+                    <th className="px-5 py-2.5 font-medium">Keys / Usage</th>
+                    <th className="px-5 py-2.5 font-medium">Signed Up</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#27272A]">
+                  {users.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-5 py-6 text-center text-[#A1A1AA]">
+                        No user profiles visible yet (confirm owner RLS policy is applied in Supabase).
+                      </td>
+                    </tr>
+                  ) : (
+                    users.map((u) => {
+                      const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ");
+                      const label = u.github_username
+                        ? `@${u.github_username}`
+                        : fullName || u.id.slice(0, 8);
+                      return (
+                        <tr key={u.id} className="hover:bg-[#18181C]/60">
+                          <td className="px-5 py-3">
+                            <div className="font-medium text-[#FAFAFA]">{label}</div>
+                            <div className="text-[11px] text-[#A1A1AA]">
+                              {u.workspace_name || "Personal Workspace"}
+                            </div>
+                          </td>
+                          <td className="px-5 py-3 font-mono text-[#F59E0B]">
+                            {u.tenant_namespace}
+                          </td>
+                          <td className="px-5 py-3">
+                            <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#FAFAFA]">
+                              {u.tier}
+                            </span>
+                            {u.use_case && (
+                              <div className="mt-1 text-[11px] text-[#A1A1AA]">
+                                {u.use_case}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-5 py-3">
+                            {u.onboarding_completed ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#22C55E]/40 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[10px] text-[#22C55E]">
+                                Complete
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2 py-0.5 font-mono text-[10px] text-[#F59E0B]">
+                                Pending
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
+                            {u.active_keys_count} key(s) · {u.collections_count} col(s) ·{" "}
+                            {u.docs_count.toLocaleString()} docs
+                          </td>
+                          <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
+                            {new Date(u.created_at).toLocaleDateString("en-US", {
+                              month: "short",
+                              day: "numeric",
+                              year: "numeric",
+                            })}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
           </section>
 
@@ -407,19 +514,37 @@ export function AdminClient() {
                       </td>
                     </tr>
                   ) : (
-                    data!.upgrade_requests.map((req) => (
-                      <tr key={req.id} className="hover:bg-[#18181C]/60">
-                        <td className="px-5 py-3 font-mono text-[#A1A1AA]">{req.user_id}</td>
-                        <td className="px-5 py-3 font-mono text-[#F59E0B]">
-                          {req.target_tier}
-                        </td>
-                        <td className="px-5 py-3 text-[#FAFAFA] max-w-md">{req.use_case}</td>
-                        <td className="px-5 py-3 font-mono text-[#F59E0B]">{req.status}</td>
-                        <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
-                          {new Date(req.created_at).toLocaleDateString()}
-                        </td>
-                      </tr>
-                    ))
+                    data!.upgrade_requests.map((req) => {
+                      const matchedUser = userLookup.get(req.user_id);
+                      return (
+                        <tr key={req.id} className="hover:bg-[#18181C]/60">
+                          <td className="px-5 py-3">
+                            {matchedUser ? (
+                              <div>
+                                <div className="font-medium text-[#FAFAFA]">
+                                  {matchedUser.github_username
+                                    ? `@${matchedUser.github_username}`
+                                    : matchedUser.first_name || req.user_id.slice(0, 8)}
+                                </div>
+                                <div className="font-mono text-[11px] text-[#A1A1AA]">
+                                  {matchedUser.tenant_namespace}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="font-mono text-[#A1A1AA]">{req.user_id}</span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 font-mono text-[#F59E0B]">
+                            {req.target_tier}
+                          </td>
+                          <td className="px-5 py-3 text-[#FAFAFA] max-w-md">{req.use_case}</td>
+                          <td className="px-5 py-3 font-mono text-[#F59E0B]">{req.status}</td>
+                          <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
+                            {new Date(req.created_at).toLocaleDateString()}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

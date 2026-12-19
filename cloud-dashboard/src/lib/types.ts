@@ -111,10 +111,28 @@ export interface AdminKeyPolicyView {
   agent_id?: string | null;
 }
 
+export interface AdminUserSignupView {
+  id: string;
+  github_username: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  workspace_name: string | null;
+  tenant_namespace: string;
+  use_case: string | null;
+  tier: string;
+  onboarding_completed: boolean;
+  created_at: string;
+  active_keys_count: number;
+  docs_count: number;
+  collections_count: number;
+}
+
 export interface AdminOverviewResponse {
   engine_online: boolean;
   engine_standby: boolean;
   engine_error?: string;
+  total_users: number;
+  users: AdminUserSignupView[];
   cluster: {
     tenants: TenantUsageSnapshot[];
     total_collections: number;
