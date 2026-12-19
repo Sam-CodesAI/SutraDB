@@ -6,34 +6,61 @@ import { SutraLogo } from "@/components/SutraLogo";
 export const metadata = {
   title: "Documentation",
   description:
-    "SutraDB Cloud v6.2 developer documentation: Python, Node.js, and REST quickstarts, Time-Decay RRF, ISO-8601 filters, and AI Agent SKILL.md template.",
+    "SutraDB Cloud v6.3 developer documentation: Python, Node.js, sutradb-mcp, 1-line Embedder, Time-Decay RRF, TTL/superseding, and AI Agent SKILL.md template.",
 };
 
 const INSTALL_CMD = `# Python SDK (PyPI)
-pip install sutradb-core==6.2.0
+pip install sutradb-core==6.3.0
 
 # Node.js / TypeScript SDK (npm)
-npm install sutradb-core@6.2.0
+npm install sutradb-core@6.3.0
+
+# Official MCP Memory Server (Claude Desktop / Cursor / Windsurf)
+npx -y sutradb-mcp
 
 # Rust Core (crates.io)
 cargo add sutradb-core`;
 
-const QUICKSTART_PYTHON = `from sutradb import SutraClient
+const EMBEDDER_PYTHON_NODE = `# Python (zero extra dependencies — Gemini -> OpenAI -> $0 local fallback)
+from sutradb import Embedder
+vec = Embedder().embed("SutraDB agent memory")
 
+# Node.js / TypeScript (Node 18+ built-in fetch, zero extra npm deps)
+import { createEmbedder } from "sutradb-core"; // or "sutradb-core/embeddings"
+const vec = await createEmbedder().embed("SutraDB agent memory");`;
+
+const MCP_CLOUD_CONFIG = `{
+  "mcpServers": {
+    "sutradb": {
+      "command": "npx",
+      "args": ["-y", "sutradb-mcp"],
+      "env": {
+        "SUTRA_URL": "https://sutradb.onrender.com",
+        "SUTRA_API_KEY": "sk_sutra_your_key",
+        "SUTRA_NAMESPACE": "t_9f1a",
+        "SUTRA_COLLECTION": "agent_memory"
+      }
+    }
+  }
+}`;
+
+const QUICKSTART_PYTHON = `from sutradb import Embedder, SutraClient
+
+embedder = Embedder()  # auto: GEMINI_API_KEY -> OPENAI_API_KEY -> $0 local
 db = SutraClient("https://api.sutradb.dev", api_key="sk_sutra_your_key")
 
-db.create_collection("t_9f1a_docs", dimension=4, metric="cosine", enable_wal=True)
+db.create_collection("t_9f1a_docs", dimension=embedder.dimension, metric="cosine", enable_wal=True)
 
 db.insert("t_9f1a_docs", [
     {
         "id": "doc_1",
-        "vector": [0.92, 0.08, 0.0, 0.0],
+        "vector": embedder.embed("32x BQ-HNSW vector compression in Rust"),
         "text": "32x BQ-HNSW vector compression in Rust",
         "metadata": {"category": "storage", "published_at": "2026-04-01T10:00:00Z"},
     },
     {
         "id": "doc_2",
-        "vector": [0.10, 0.90, 0.0, 0.0],
+        "vector": embedder.embed("Cloudflare R2 WAL snapshot durability"),
         "text": "Cloudflare R2 WAL snapshot durability",
         "metadata": {"category": "durability", "published_at": "2026-03-15T08:30:00Z"},
     },
@@ -41,32 +68,33 @@ db.insert("t_9f1a_docs", [
 
 hits = db.query(
     "t_9f1a_docs",
-    vector=[0.90, 0.10, 0.0, 0.0],
+    vector=embedder.embed("BQ-HNSW durability"),
     text="BQ-HNSW durability",
     top_k=5,
     hybrid=True,
 )`;
 
-const QUICKSTART_NODE = `import { SutraClient } from "sutradb-core";
+const QUICKSTART_NODE = `import { SutraClient, createEmbedder } from "sutradb-core";
 
+const embedder = createEmbedder();
 const db = new SutraClient({
   baseUrl: "https://api.sutradb.dev",
   apiKey: "sk_sutra_your_key",
 });
 
-await db.createCollection("t_9f1a_docs", 4, { metric: "cosine", enableWal: true });
+await db.createCollection("t_9f1a_docs", embedder.dimension, { metric: "cosine", enableWal: true });
 
 await db.insert("t_9f1a_docs", [
   {
     id: "doc_1",
-    vector: [0.92, 0.08, 0.0, 0.0],
+    vector: await embedder.embed("32x BQ-HNSW vector compression in Rust"),
     text: "32x BQ-HNSW vector compression in Rust",
     metadata: { category: "storage", published_at: "2026-04-01T10:00:00Z" },
   },
 ]);
 
 const hits = await db.query("t_9f1a_docs", {
-  vector: [0.9, 0.1, 0.0, 0.0],
+  vector: await embedder.embed("BQ-HNSW compression"),
   text: "BQ-HNSW compression",
   topK: 5,
   hybrid: true,
@@ -110,8 +138,8 @@ curl -sS -X POST "https://api.sutradb.dev/collections" \\
     "enable_wal": true
   }'
 
-# 2. Insert documents (/insert, /documents, or /upsert)
-curl -sS -X POST "https://api.sutradb.dev/collections/t_9f1a_docs/insert" \\
+# 2. Upsert documents with optional v6.3 ttl_secs & logical_key superseding
+curl -sS -X POST "https://api.sutradb.dev/collections/t_9f1a_docs/upsert" \\
   -H "Authorization: Bearer sk_sutra_your_key" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -120,6 +148,8 @@ curl -sS -X POST "https://api.sutradb.dev/collections/t_9f1a_docs/insert" \\
         "id": "doc_1",
         "vector": [0.92, 0.08, 0.0, 0.0],
         "text": "Pre-filtered hybrid search in Rust",
+        "logical_key": "search_policy",
+        "ttl_secs": 2592000,
         "metadata": {"published_at": "2026-04-01T10:00:00Z", "env": "prod"}
       }
     ]
@@ -145,7 +175,7 @@ curl -sS -X POST "https://api.sutradb.dev/collections/t_9f1a_docs/query" \\
 
 const SKILL_MD_TEMPLATE = `---
 name: sutradb-cloud
-description: Integrate and query SutraDB Cloud (v6.2) collections via Python, Node.js, or REST HTTP.
+description: Integrate and query SutraDB Cloud (v6.3) collections via Python, Node.js, sutradb-mcp, or REST HTTP.
 ---
 
 # SutraDB Cloud Usage Rules
@@ -156,21 +186,26 @@ description: Integrate and query SutraDB Cloud (v6.2) collections via Python, No
 2. **Tenant Collection Prefixing:**
    - Every collection created or queried with a tenant API key must use the tenant prefix: \`<tenant_namespace>_<collection_name>\`.
    - Cross-namespace writes or reads return HTTP \`403 Forbidden\`.
-3. **Hybrid Search & Time-Decay:**
+3. **Agent Memory Lifecycle (v6.3):**
+   - Pass \`ttl_secs\` on \`POST /collections/{name}/upsert\` for ephemeral session notes (\`expires_at\` auto-enforced on queries and reclaimed on compaction).
+   - Pass \`logical_key\` or \`supersedes_id\` on \`/upsert\` to atomically tombstone superseded facts.
+   - Connect Claude Desktop, Cursor, or Windsurf via \`npx -y sutradb-mcp\` (\`SUTRA_URL\`, \`SUTRA_API_KEY\`, \`SUTRA_NAMESPACE\`).
+4. **Hybrid Search & Time-Decay:**
    - Default \`POST /collections/{name}/query\` omits \`use_ann\` (or sets \`None\`) so SutraDB auto-routes to HNSW when indexed.
    - Pass \`time_decay: { "field": "created_at", "scale_seconds": 86400, "curve": "exponential", "weight": 0.35 }\` for recency-aware agent memory.
-4. **Metadata Filters (Strict Validation):**
+5. **Metadata Filters (Strict Validation):**
    - Supported operators: \`$eq\`, \`$ne\`, \`$gt\`, \`$gte\`, \`$lt\`, \`$lte\`, \`$in\`, \`$nin\`, \`$contains\`, \`$all\`, \`$size\`, \`$exists\`, \`$regex\`, \`$geo_within\`, \`$geo_box\`, \`$and\`, \`$or\`, \`$not\` (max nesting depth 32).
    - ISO-8601 dates and 64-bit integers are indexed in range B-trees without f64 precision loss.
    - Any unknown \`$\`-prefixed operator returns HTTP \`400 Bad Request\`.
-5. **Quota Handling:**
+6. **Quota Handling:**
    - On HTTP \`429 Too Many Requests\`, honor the \`Retry-After\` header with exponential backoff.`;
 
 const SECTIONS = [
-  { id: "quickstart", label: "Quickstart (5 Minutes)" },
+  { id: "quickstart", label: "Quickstart & 1-Line Embedder" },
+  { id: "mcp-server", label: "MCP Memory Server (sutradb-mcp)" },
   { id: "hybrid-time-decay", label: "Hybrid Search & Time-Decay RRF" },
   { id: "filters", label: "Metadata & ISO-8601 Date Filters" },
-  { id: "rest-api", label: "REST API Reference" },
+  { id: "rest-api", label: "REST API & v6.3 Upsert Reference" },
   { id: "agent-skill", label: "AI Agent Skill (SKILL.md)" },
 ] as const;
 
@@ -224,7 +259,7 @@ export default function DocsPage() {
             </Link>
             <span className="hidden sm:inline-flex items-center gap-1.5 rounded border border-[#27272A] bg-[#111114] px-2 py-0.5 font-mono text-[11px] text-[#F59E0B]">
               <BookOpen className="h-3 w-3" aria-hidden="true" />
-              <span>Docs v6.2</span>
+              <span>Docs v6.3</span>
             </span>
           </div>
 
@@ -297,51 +332,83 @@ export default function DocsPage() {
           <main className="lg:col-span-9 space-y-14 min-w-0 max-w-full">
             <div className="border-b border-[#27272A] pb-6">
               <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">
-                SutraDB Cloud v6.2 Developer Guide
+                SutraDB Cloud v6.3 Developer Guide
               </p>
               <h1 className="mt-2 text-3xl font-semibold tracking-tight text-[#FAFAFA]">
                 Build with SutraDB Cloud
               </h1>
               <p className="mt-2 text-sm text-[#A1A1AA] max-w-2xl">
-                Connect in minutes using Python, Node.js, or standard REST HTTP. Built on mmap LSM
-                storage, BQ-HNSW vector compression, BM25 WAND, and Cloudflare R2 backups.
+                Connect in minutes using Python, Node.js, <code className="font-mono text-[#F59E0B]">sutradb-mcp</code>, or REST HTTP. Built on mmap LSM storage, BQ-HNSW compression, native TTL/superseding, and Cloudflare R2 backups.
               </p>
             </div>
 
             {/* 1. Quickstart */}
             <section id="quickstart" className="scroll-mt-24 space-y-5">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">01 / QUICKSTART</span>
+                <span className="font-mono text-xs text-[#F59E0B]">01 / QUICKSTART & EMBEDDER</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
-                  Quickstart (5 Minutes)
+                  Quickstart & 1-Line Embedder
                 </h2>
                 <p className="mt-1.5 text-sm text-[#A1A1AA]">
-                  Install the official v6.2 SDKs from PyPI, npm, or crates.io, create a WAL-backed
-                  collection prefixed with your <code className="font-mono text-[#F59E0B]">tenant_namespace</code>, insert documents, and run a hybrid query.
+                  Install the official v6.3 SDKs from PyPI, npm, or crates.io, generate vectors
+                  with the zero-dependency <code className="font-mono text-[#F59E0B]">Embedder</code>{" "}
+                  / <code className="font-mono text-[#F59E0B]">createEmbedder</code> helper (Gemini → OpenAI → $0 local deterministic fallback), and query under your{" "}
+                  <code className="font-mono text-[#F59E0B]">tenant_namespace</code> prefix.
                 </p>
               </div>
 
               <CodeCard
-                title="Install SDK Packages"
+                title="Install SDKs & MCP Server"
                 code={INSTALL_CMD}
                 ariaLabel="Copy SDK installation commands"
               />
               <CodeCard
-                title="Python (sutradb-core==6.2.0)"
+                title="1-Line Zero-Dependency Embedder (Python & Node)"
+                code={EMBEDDER_PYTHON_NODE}
+                ariaLabel="Copy 1-line Embedder snippet"
+              />
+              <CodeCard
+                title="Python (sutradb-core==6.3.0)"
                 code={QUICKSTART_PYTHON}
                 ariaLabel="Copy Python quickstart snippet"
               />
               <CodeCard
-                title="Node.js / TypeScript (sutradb-core@6.2.0)"
+                title="Node.js / TypeScript (sutradb-core@6.3.0)"
                 code={QUICKSTART_NODE}
                 ariaLabel="Copy Node.js quickstart snippet"
+              />
+            </section>
+
+            {/* 2. Official MCP Memory Server */}
+            <section id="mcp-server" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">02 / MCP SERVER</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  Official MCP Server (<code className="font-mono text-[#F59E0B]">sutradb-mcp@0.2.1</code>)
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  Run <code className="font-mono">npx -y sutradb-mcp</code> in Claude Desktop,
+                  Cursor, or Windsurf for persistent <code className="font-mono">remember</code>,{" "}
+                  <code className="font-mono">recall</code>, <code className="font-mono">correct</code>,
+                  and <code className="font-mono">forget</code> tools with <code className="font-mono">ttl_secs</code>,{" "}
+                  <code className="font-mono">supersedes_id</code>, and <code className="font-mono">logical_key</code>.
+                  Omit env vars for $0 local embedded storage, or set <code className="font-mono">SUTRA_URL</code>{" "}
+                  + <code className="font-mono">SUTRA_API_KEY</code> + <code className="font-mono">SUTRA_NAMESPACE</code>{" "}
+                  for SutraDB Cloud.
+                </p>
+              </div>
+
+              <CodeCard
+                title="claude_desktop_config.json / ~/.cursor/mcp.json"
+                code={MCP_CLOUD_CONFIG}
+                ariaLabel="Copy sutradb-mcp Cloud configuration"
               />
             </section>
 
             {/* 2. Hybrid Search & Time-Decay RRF */}
             <section id="hybrid-time-decay" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">02 / RANKING</span>
+                <span className="font-mono text-xs text-[#F59E0B]">03 / RANKING</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   Hybrid Search & Time-Decay RRF
                 </h2>
@@ -394,7 +461,7 @@ export default function DocsPage() {
             {/* 3. Metadata & ISO-8601 Date Filters */}
             <section id="filters" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">03 / FILTERING</span>
+                <span className="font-mono text-xs text-[#F59E0B]">04 / FILTERING</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   Metadata & ISO-8601 Date Filters
                 </h2>
@@ -439,34 +506,38 @@ export default function DocsPage() {
             {/* 4. REST API Reference */}
             <section id="rest-api" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">04 / HTTP API</span>
-                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">REST API Reference</h2>
+                <span className="font-mono text-xs text-[#F59E0B]">05 / HTTP API</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  REST API & v6.3 Upsert Reference
+                </h2>
                 <p className="mt-1.5 text-sm text-[#A1A1AA]">
                   Send <code className="font-mono text-[#F59E0B]">Authorization: Bearer &lt;key&gt;</code>{" "}
-                  on every call. Responses include <code className="font-mono">X-Request-Id</code>{" "}
-                  for tracing and structured RFC 7807 error details on invalid filters (400),
-                  cross-tenant violations (403), or QPS spikes (429 with{" "}
-                  <code className="font-mono">Retry-After</code>).
+                  on every call. In v6.3, <code className="font-mono">POST /collections/{"{name}"}/upsert</code>{" "}
+                  supports <code className="font-mono text-[#F59E0B]">ttl_secs</code>,{" "}
+                  <code className="font-mono text-[#F59E0B]">logical_key</code>, and{" "}
+                  <code className="font-mono text-[#F59E0B]">supersedes_id</code>, while{" "}
+                  <code className="font-mono">POST /admin/keys</code> accepts{" "}
+                  <code className="font-mono">agent_id</code> and <code className="font-mono">expires_in_secs</code>.
                 </p>
               </div>
 
               <CodeCard
-                title="cURL End-to-End Flow (/collections, /insert, /query)"
+                title="cURL End-to-End Flow (/collections, /upsert, /query)"
                 code={REST_CURL}
                 ariaLabel="Copy REST cURL workflow"
               />
             </section>
 
-            {/* 5. AI Agent Skill (SKILL.md) */}
+            {/* 6. AI Agent Skill (SKILL.md) */}
             <section id="agent-skill" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">05 / AI CODING AGENTS</span>
+                <span className="font-mono text-xs text-[#F59E0B]">06 / AI CODING AGENTS</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   AI Agent Skill (<code className="font-mono text-[#F59E0B]">SKILL.md</code>)
                 </h2>
                 <p className="mt-1.5 text-sm text-[#A1A1AA]">
                   Drop this Markdown skill into Cursor rules, Claude Code, or Antigravity so your
-                  coding assistant always generates accurate SutraDB v6.2 payloads and headers.
+                  coding assistant always generates accurate SutraDB v6.3 payloads and headers.
                 </p>
               </div>
 

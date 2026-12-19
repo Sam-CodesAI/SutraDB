@@ -267,7 +267,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 <div className="leading-tight">
                   <div className="text-sm font-semibold tracking-tight">SutraDB</div>
                   <div className="font-mono text-[10px] uppercase tracking-wider text-[#F59E0B]">
-                    Cloud v6.2
+                    Cloud v6.3
                   </div>
                 </div>
               )}

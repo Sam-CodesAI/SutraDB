@@ -369,6 +369,7 @@ async fn handle_connection(
                 };
 
                 let req_origin = req.headers.get("origin").cloned();
+                let is_head = method_log == "HEAD";
                 let mut audit = RequestAudit::new(req_id);
                 let resp = route_request(&service, req, &mut audit).await;
                 if resp.status_code >= 400 {
@@ -384,6 +385,7 @@ async fn handle_connection(
                     req_origin.as_deref(),
                     &audit.req_id,
                     auth_enabled,
+                    is_head,
                 )
                 .await;
                 emit_json_access_log(&audit, &method_log, &path_log, resp.status_code, start.elapsed());
@@ -396,7 +398,7 @@ async fn handle_connection(
             Err(early_resp) => {
                 let req_id = uuid::Uuid::new_v4().to_string();
                 let auth_enabled = service.auth_registry().requires_auth();
-                let _ = write_http_response(&mut stream, &early_resp, false, None, &req_id, auth_enabled).await;
+                let _ = write_http_response(&mut stream, &early_resp, false, None, &req_id, auth_enabled, false).await;
                 let audit = RequestAudit::new(req_id);
                 emit_json_access_log(&audit, "BAD_REQUEST", "/", early_resp.status_code, Duration::ZERO);
                 break;
@@ -758,6 +760,7 @@ async fn write_http_response(
     req_origin: Option<&str>,
     req_id: &str,
     auth_enabled: bool,
+    suppress_body: bool,
 ) -> std::io::Result<()> {
     let conn_val = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
@@ -790,7 +793,7 @@ async fn write_http_response(
 
     tokio::time::timeout(WRITE_TIMEOUT, async {
         stream.write_all(head.as_bytes()).await?;
-        if !resp.body.is_empty() {
+        if !suppress_body && !resp.body.is_empty() {
             stream.write_all(&resp.body).await?;
         }
         stream.flush().await
@@ -1395,7 +1398,7 @@ async fn route_request(
 
     match (req.method.as_str(), seg_refs.as_slice()) {
         // Minimal public health endpoint leaking zero collection counts or keys
-        ("GET", []) | ("GET", ["health"]) => {
+        ("GET" | "HEAD", []) | ("GET" | "HEAD", ["health"]) => {
             HttpResponse::json(200, &serde_json::json!({ "status": "ok" }))
         }
 
@@ -3491,5 +3494,72 @@ mod tests {
         )
         .await;
         assert_eq!(cross_up.status_code, 403);
+    }
+
+    #[tokio::test]
+    async fn test_head_health_and_root_public_without_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_cfg = crate::grpc::AuthConfig::from_parts(
+            Some("sk_sutra_admin_head_test_secret_123"),
+            None,
+        )
+        .unwrap();
+        let svc =
+            crate::grpc::SutraGrpcService::with_auth(Some(dir.path().to_path_buf()), auth_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            super::handle_connection(stream, svc, rx).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(
+            &mut client,
+            b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut client, &mut tmp)
+                .await
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before HEAD /health headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                assert_eq!(
+                    pos + 4,
+                    buf.len(),
+                    "HEAD /health must not transmit any response body bytes"
+                );
+                let head_str = std::str::from_utf8(&buf).unwrap();
+                assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(head_str.contains("Content-Length: 15\r\n"));
+                break;
+            }
+        }
+
+        // Next keep-alive request HEAD / on same socket with Connection: close
+        tokio::io::AsyncWriteExt::write_all(
+            &mut client,
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut rest)
+            .await
+            .unwrap();
+        let rest_str = std::str::from_utf8(&rest).unwrap();
+        assert!(rest_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(rest_str.ends_with("\r\n\r\n"), "HEAD / must end cleanly with empty body");
+
+        let _ = tx.send(true);
+        let _ = srv.await;
     }
 }

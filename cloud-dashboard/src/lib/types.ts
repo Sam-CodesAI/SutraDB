@@ -28,6 +28,8 @@ export interface ApiKeyRow {
   key_prefix: string;
   name: string;
   role?: ApiKeyRole;
+  agent_id?: string | null;
+  expires_at?: number | null;
   revoked_at: string | null;
   created_at: string;
 }
@@ -106,6 +108,7 @@ export interface AdminKeyPolicyView {
   max_docs: number | null;
   max_collections: number | null;
   expires_at: number | null;
+  agent_id?: string | null;
 }
 
 export interface AdminOverviewResponse {

@@ -1,22 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
-import { fetchSutraJson, resolveTenantCollection } from "@/lib/sutradb";
+import {
+  deterministicSeedVector,
+  fetchSutraJson,
+  resolveTenantCollection,
+} from "@/lib/sutradb";
 
 const SEED_DIMENSION = 128;
-
-function deterministicNormalizedVector(seedPhase: number, biasIndex: number): number[] {
-  const vec = new Array<number>(SEED_DIMENSION).fill(0);
-  let sumSq = 0;
-  for (let i = 0; i < SEED_DIMENSION; i++) {
-    const base = Math.sin((i + 1) * (seedPhase + 1) * 0.37) * 0.25 + Math.cos(i * 0.19) * 0.1;
-    const peak = i >= biasIndex && i < biasIndex + 8 ? 1.0 : 0.0;
-    const val = base + peak;
-    vec[i] = val;
-    sumSq += val * val;
-  }
-  const norm = Math.sqrt(sumSq) || 1;
-  return vec.map((v) => Math.round((v / norm) * 100_000) / 100_000);
-}
 
 function isoHoursAgo(hours: number): string {
   return new Date(Date.now() - hours * 3600 * 1000).toISOString();
@@ -83,10 +73,47 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const upsertPath = `/collections/${encodeURIComponent(resolved.name)}/upsert`;
+
+    // Stage 1: Upsert a legacy logical_key record that Stage 2 will atomically supersede
+    const stalePreRes = await fetchSutraJson(upsertPath, {
+      method: "POST",
+      bearerToken: apiKey,
+      body: {
+        documents: [
+          {
+            id: "doc_policy_legacy",
+            vector: deterministicSeedVector(SEED_DIMENSION, 2, 4),
+            text: "Legacy unquantized scan policy (superseded by v6.3 BQ-HNSW + Time-Decay RRF).",
+            logical_key: "memory_policy",
+            metadata: {
+              topic: "ranking",
+              tier: "legacy",
+              created_at: isoHoursAgo(48),
+            },
+          },
+        ],
+      },
+    });
+
+    if (stalePreRes.status < 200 || stalePreRes.status >= 300) {
+      const errObj = stalePreRes.data as { error?: string; detail?: string } | null;
+      return NextResponse.json(
+        {
+          error:
+            errObj?.error ||
+            errObj?.detail ||
+            `Failed to upsert initial seed doc (HTTP ${stalePreRes.status})`,
+        },
+        { status: stalePreRes.status >= 400 ? stalePreRes.status : 502 },
+      );
+    }
+
+    // Stage 2: Upsert 5 permanent docs (atomically superseding logical_key=memory_policy) + 1 TTL scratchpad
     const sampleDocs = [
       {
         id: "doc_bq_hnsw_1",
-        vector: deterministicNormalizedVector(1, 0),
+        vector: deterministicSeedVector(SEED_DIMENSION, 1, 0),
         text: "SutraDB BQ-HNSW compresses 1536-dimensional embeddings 32x using 1-bit binary quantization and SIMD Hamming search for 0.18ms filtered retrieval.",
         metadata: {
           topic: "quantization",
@@ -96,8 +123,9 @@ export async function POST(request: NextRequest) {
       },
       {
         id: "doc_time_decay_2",
-        vector: deterministicNormalizedVector(2, 4),
+        vector: deterministicSeedVector(SEED_DIMENSION, 2, 4),
         text: "Hybrid Time-Decay RRF blends dense ANN rank, BM25 lexical score, and exponential or gaussian recency curves cleanly in one query.",
+        logical_key: "memory_policy",
         metadata: {
           topic: "ranking",
           tier: "hybrid",
@@ -106,7 +134,7 @@ export async function POST(request: NextRequest) {
       },
       {
         id: "doc_r2_cas_3",
-        vector: deterministicNormalizedVector(3, 16),
+        vector: deterministicSeedVector(SEED_DIMENSION, 3, 16),
         text: "Cloudflare R2 durability writes immutable versioned CRC32 tombstones, rotated SWB2 WAL segments, and manifest conditional CAS checks.",
         metadata: {
           topic: "durability",
@@ -116,7 +144,7 @@ export async function POST(request: NextRequest) {
       },
       {
         id: "doc_roaring_dates_4",
-        vector: deterministicNormalizedVector(4, 32),
+        vector: deterministicSeedVector(SEED_DIMENSION, 4, 32),
         text: "Secondary RoaringBitmap B-tree indexes evaluate ISO-8601 RFC-3339 date ranges and full 64-bit Snowflake integer filters before graph traversal.",
         metadata: {
           topic: "filtering",
@@ -126,7 +154,7 @@ export async function POST(request: NextRequest) {
       },
       {
         id: "doc_lru_pool_5",
-        vector: deterministicNormalizedVector(5, 48),
+        vector: deterministicSeedVector(SEED_DIMENSION, 5, 48),
         text: "Pin-counted LRU CollectionPool opens zero WALs at startup, enforces OS flock locks, and hibernates idle tenant graphs under RAM caps.",
         metadata: {
           topic: "multi-tenancy",
@@ -134,16 +162,25 @@ export async function POST(request: NextRequest) {
           created_at: isoHoursAgo(24 * 60),
         },
       },
+      {
+        id: "doc_session_ttl_6",
+        vector: deterministicSeedVector(SEED_DIMENSION, 6, 4),
+        text: "Ephemeral session memory note demonstrating native v6.3 ttl_secs=300 auto-expiration for short-lived agent scratchpads.",
+        ttl_secs: 300,
+        logical_key: "session_scratchpad",
+        metadata: {
+          topic: "ttl",
+          tier: "ephemeral",
+          created_at: isoHoursAgo(0.1),
+        },
+      },
     ];
 
-    const insertRes = await fetchSutraJson(
-      `/collections/${encodeURIComponent(resolved.name)}/insert`,
-      {
-        method: "POST",
-        bearerToken: apiKey,
-        body: { documents: sampleDocs },
-      },
-    );
+    const insertRes = await fetchSutraJson(upsertPath, {
+      method: "POST",
+      bearerToken: apiKey,
+      body: { documents: sampleDocs },
+    });
 
     if (insertRes.status < 200 || insertRes.status >= 300) {
       const errObj = insertRes.data as { error?: string; detail?: string } | null;
@@ -152,20 +189,28 @@ export async function POST(request: NextRequest) {
           error:
             errObj?.error ||
             errObj?.detail ||
-            `Failed to insert sample docs (HTTP ${insertRes.status})`,
+            `Failed to upsert sample docs (HTTP ${insertRes.status})`,
         },
         { status: insertRes.status >= 400 ? insertRes.status : 502 },
       );
     }
 
-    const insertData = insertRes.data as { inserted?: number; total_count?: number } | null;
+    const insertData = insertRes.data as {
+      inserted?: number;
+      upserted?: number;
+      total_count?: number;
+    } | null;
 
     return NextResponse.json(
       {
         collection: resolved.name,
         created: createRes.status === 201,
-        inserted: insertData?.inserted ?? sampleDocs.length,
+        inserted: insertData?.upserted ?? insertData?.inserted ?? sampleDocs.length,
         total_count: insertData?.total_count ?? sampleDocs.length,
+        superseded_id: "doc_policy_legacy",
+        superseded_logical_key: "memory_policy",
+        ttl_doc_id: "doc_session_ttl_6",
+        ttl_secs: 300,
         query_vector: sampleDocs[1].vector,
       },
       { status: 200 },

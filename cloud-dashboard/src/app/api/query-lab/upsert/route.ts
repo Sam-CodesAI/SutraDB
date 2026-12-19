@@ -1,0 +1,168 @@
+import { NextResponse, type NextRequest } from "next/server";
+import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import {
+  deterministicSeedVector,
+  fetchSutraJson,
+  resolveTenantCollection,
+} from "@/lib/sutradb";
+
+interface QuickUpsertInput {
+  apiKey?: unknown;
+  collectionSuffix?: unknown;
+  id?: unknown;
+  text?: unknown;
+  ttl_secs?: unknown;
+  logical_key?: unknown;
+  supersedes_id?: unknown;
+}
+
+export async function POST(request: NextRequest) {
+  const auth = await getAuthenticatedProfile();
+  if (!auth) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  let body: QuickUpsertInput;
+  try {
+    body = (await request.json()) as QuickUpsertInput;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON request body." }, { status: 400 });
+  }
+
+  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  if (!apiKey || /[\r\n]/.test(apiKey)) {
+    return NextResponse.json(
+      { error: "Paste your sk_sutra_... API key first." },
+      { status: 400 },
+    );
+  }
+
+  const suffix =
+    typeof body.collectionSuffix === "string" && body.collectionSuffix.trim()
+      ? body.collectionSuffix.trim()
+      : "docs";
+  const resolved = resolveTenantCollection(auth.profile.tenant_namespace, suffix);
+  if (!resolved.ok) {
+    return NextResponse.json({ error: resolved.error }, { status: 400 });
+  }
+
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text) {
+    return NextResponse.json({ error: "Document 'text' is required." }, { status: 400 });
+  }
+
+  const docId =
+    typeof body.id === "string" && body.id.trim()
+      ? body.id.trim()
+      : `mem_${Date.now()}`;
+
+  let ttlSecs: number | undefined;
+  if (body.ttl_secs !== undefined && body.ttl_secs !== null && body.ttl_secs !== "") {
+    const parsed =
+      typeof body.ttl_secs === "number" ? body.ttl_secs : Number(body.ttl_secs);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      return NextResponse.json(
+        { error: "'ttl_secs' must be a non-negative integer." },
+        { status: 400 },
+      );
+    }
+    ttlSecs = parsed;
+  }
+
+  const logicalKey =
+    typeof body.logical_key === "string" && body.logical_key.trim()
+      ? body.logical_key.trim()
+      : undefined;
+  const supersedesId =
+    typeof body.supersedes_id === "string" && body.supersedes_id.trim()
+      ? body.supersedes_id.trim()
+      : undefined;
+
+  try {
+    const statsRes = await fetchSutraJson(
+      `/collections/${encodeURIComponent(resolved.name)}/stats`,
+      { method: "GET", bearerToken: apiKey },
+    );
+    if (statsRes.status < 200 || statsRes.status >= 300) {
+      const errObj = statsRes.data as { error?: string; detail?: string } | null;
+      return NextResponse.json(
+        {
+          error:
+            errObj?.error ||
+            errObj?.detail ||
+            `Collection '${resolved.name}' unavailable (HTTP ${statsRes.status}). Seed or create it first.`,
+        },
+        { status: statsRes.status >= 400 ? statsRes.status : 502 },
+      );
+    }
+
+    const stats = (statsRes.data ?? {}) as { dimension?: unknown };
+    const dimension =
+      typeof stats.dimension === "number" && stats.dimension >= 1
+        ? stats.dimension
+        : 128;
+
+    const doc: Record<string, unknown> = {
+      id: docId,
+      vector: deterministicSeedVector(dimension, text.length % 17, 4),
+      text,
+      metadata: {
+        source: "query-lab-upsert",
+        created_at: new Date().toISOString(),
+      },
+    };
+    if (ttlSecs !== undefined) doc.ttl_secs = ttlSecs;
+    if (logicalKey) doc.logical_key = logicalKey;
+    if (supersedesId) doc.supersedes_id = supersedesId;
+
+    const upsertRes = await fetchSutraJson(
+      `/collections/${encodeURIComponent(resolved.name)}/upsert`,
+      {
+        method: "POST",
+        bearerToken: apiKey,
+        body: { documents: [doc] },
+      },
+    );
+
+    const upsertBody = (upsertRes.data ?? {}) as {
+      error?: string;
+      detail?: string;
+      upserted?: number;
+      total_count?: number;
+    };
+    if (upsertRes.status < 200 || upsertRes.status >= 300) {
+      return NextResponse.json(
+        {
+          error:
+            upsertBody.error ||
+            upsertBody.detail ||
+            `Upsert failed (HTTP ${upsertRes.status})`,
+        },
+        { status: upsertRes.status >= 400 ? upsertRes.status : 502 },
+      );
+    }
+
+    return NextResponse.json(
+      {
+        collection: resolved.name,
+        id: docId,
+        ttl_secs: ttlSecs ?? null,
+        logical_key: logicalKey ?? null,
+        supersedes_id: supersedesId ?? null,
+        upserted: upsertBody.upserted ?? 1,
+        total_count: upsertBody.total_count ?? null,
+      },
+      { status: 200 },
+    );
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? `Failed to upsert document: ${err.message}`
+            : "Failed to upsert document",
+      },
+      { status: 502 },
+    );
+  }
+}

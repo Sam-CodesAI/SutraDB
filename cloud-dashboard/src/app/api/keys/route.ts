@@ -5,16 +5,25 @@ import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
 const HOBBY_MAX_ACTIVE_KEYS = 2;
 const ALLOWED_ROLES = new Set<ApiKeyRole>(["read", "admin"]);
+const MAX_EXPIRES_IN_SECS = 315_360_000; // 10 years
 
 interface CreateKeyUpstreamBody {
   api_key?: string;
   key_id?: string;
   key_prefix?: string;
+  agent_id?: string | null;
+  expires_at?: number | null;
   error?: string;
   detail?: string;
 }
 
-export async function GET() {
+interface AdminKeyMetadataEntry {
+  key_id?: string;
+  agent_id?: string | null;
+  expires_at?: number | null;
+}
+
+export async function GET(request: NextRequest) {
   const auth = await getAuthenticatedProfile();
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -31,7 +40,50 @@ export async function GET() {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ keys: (data ?? []) as ApiKeyRow[] }, { status: 200 });
+  const rows = (data ?? []) as ApiKeyRow[];
+  const wantEnrich = request.nextUrl.searchParams.get("enrich") === "1";
+  if (!wantEnrich || rows.length === 0) {
+    return NextResponse.json({ keys: rows }, { status: 200 });
+  }
+
+  // Non-blocking optional engine metadata hydration (agent_id, expires_at)
+  const metadataByKeyId: Record<
+    string,
+    { agent_id: string | null; expires_at: number | null }
+  > = {};
+  try {
+    const adminKey = getSutraServerConfig().adminKey;
+    const ownedIds = new Set(rows.map((r) => r.sutra_key_id));
+    const upstream = await fetchSutraJson("/admin/keys", {
+      method: "GET",
+      bearerToken: adminKey,
+      timeoutMs: 8_000,
+    });
+    if (upstream.status === 200 && upstream.data && typeof upstream.data === "object") {
+      const list = (upstream.data as { keys?: AdminKeyMetadataEntry[] }).keys;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item.key_id === "string" && ownedIds.has(item.key_id)) {
+            metadataByKeyId[item.key_id] = {
+              agent_id: typeof item.agent_id === "string" ? item.agent_id : null,
+              expires_at: typeof item.expires_at === "number" ? item.expires_at : null,
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail soft when engine is standby/offline
+  }
+
+  const enriched = rows.map((row) => {
+    const meta = metadataByKeyId[row.sutra_key_id];
+    return meta
+      ? { ...row, agent_id: meta.agent_id, expires_at: meta.expires_at }
+      : row;
+  });
+
+  return NextResponse.json({ keys: enriched, metadataByKeyId }, { status: 200 });
 }
 
 export async function POST(request: NextRequest) {
@@ -42,9 +94,19 @@ export async function POST(request: NextRequest) {
 
   const { supabase, user, profile } = auth;
 
-  let body: { name?: unknown; role?: unknown } = {};
+  let body: {
+    name?: unknown;
+    role?: unknown;
+    agent_id?: unknown;
+    expires_in_secs?: unknown;
+  } = {};
   try {
-    body = (await request.json()) as { name?: unknown; role?: unknown };
+    body = (await request.json()) as {
+      name?: unknown;
+      role?: unknown;
+      agent_id?: unknown;
+      expires_in_secs?: unknown;
+    };
   } catch {
     body = {};
   }
@@ -67,6 +129,45 @@ export async function POST(request: NextRequest) {
       );
     }
     keyRole = body.role as ApiKeyRole;
+  }
+
+  let agentId: string | undefined;
+  if (body.agent_id !== undefined && body.agent_id !== null) {
+    if (typeof body.agent_id !== "string") {
+      return NextResponse.json(
+        { error: "'agent_id' must be a string." },
+        { status: 400 },
+      );
+    }
+    const trimmedAgent = body.agent_id.trim();
+    if (trimmedAgent.length > 0) {
+      if (trimmedAgent.length > 64 || /[\x00-\x1f\x7f]/.test(trimmedAgent)) {
+        return NextResponse.json(
+          { error: "'agent_id' must be at most 64 printable characters." },
+          { status: 400 },
+        );
+      }
+      agentId = trimmedAgent;
+    }
+  }
+
+  let expiresInSecs: number | undefined;
+  if (body.expires_in_secs !== undefined && body.expires_in_secs !== null && body.expires_in_secs !== "") {
+    const parsedTtl =
+      typeof body.expires_in_secs === "number"
+        ? body.expires_in_secs
+        : Number(body.expires_in_secs);
+    if (
+      !Number.isInteger(parsedTtl) ||
+      parsedTtl < 1 ||
+      parsedTtl > MAX_EXPIRES_IN_SECS
+    ) {
+      return NextResponse.json(
+        { error: "'expires_in_secs' must be an integer >= 1 (max 10 years)." },
+        { status: 400 },
+      );
+    }
+    expiresInSecs = parsedTtl;
   }
 
   const { count, error: countError } = await supabase
@@ -99,19 +200,27 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const upstreamBody: Record<string, unknown> = {
+    role: keyRole,
+    tenant_namespace: profile.tenant_namespace,
+    prefixes: [`${profile.tenant_namespace}_`],
+    max_qps: profile.max_qps,
+    max_docs: profile.max_docs,
+    max_collections: profile.max_collections,
+  };
+  if (agentId) {
+    upstreamBody.agent_id = agentId;
+  }
+  if (expiresInSecs !== undefined) {
+    upstreamBody.expires_in_secs = expiresInSecs;
+  }
+
   let upstream;
   try {
     upstream = await fetchSutraJson("/admin/keys", {
       method: "POST",
       bearerToken: sutraConfig.adminKey,
-      body: {
-        role: keyRole,
-        tenant_namespace: profile.tenant_namespace,
-        prefixes: [`${profile.tenant_namespace}_`],
-        max_qps: profile.max_qps,
-        max_docs: profile.max_docs,
-        max_collections: profile.max_collections,
-      },
+      body: upstreamBody,
     });
   } catch (err) {
     return NextResponse.json(
@@ -144,6 +253,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // Keep Supabase columns backward-compatible with v6.2 schema; agent_id & expires_at live on engine
   const { data: insertedRow, error: insertError } = await supabase
     .from("api_keys")
     .insert({
@@ -172,9 +282,22 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const computedExpiresAt =
+    typeof minted.expires_at === "number"
+      ? minted.expires_at
+      : expiresInSecs !== undefined
+        ? Math.floor(Date.now() / 1000) + expiresInSecs
+        : null;
+
+  const keyWithMeta: ApiKeyRow = {
+    ...(insertedRow as ApiKeyRow),
+    agent_id: minted.agent_id ?? agentId ?? null,
+    expires_at: computedExpiresAt,
+  };
+
   return NextResponse.json(
     {
-      key: insertedRow as ApiKeyRow,
+      key: keyWithMeta,
       api_key: minted.api_key,
     },
     { status: 201 },

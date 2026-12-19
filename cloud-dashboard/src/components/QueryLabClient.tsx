@@ -273,6 +273,15 @@ export function QueryLabClient() {
 
   const [seeding, setSeeding] = useState(false);
   const [seedMessage, setSeedMessage] = useState<string | null>(null);
+  const [upsertOpen, setUpsertOpen] = useState(false);
+  const [upsertId, setUpsertId] = useState("mem_custom_1");
+  const [upsertText, setUpsertText] = useState(
+    "User prefers Rust over Python for vector index pipelines",
+  );
+  const [upsertLogicalKey, setUpsertLogicalKey] = useState("memory_policy");
+  const [upsertTtlSecs, setUpsertTtlSecs] = useState("300");
+  const [upserting, setUpserting] = useState(false);
+  const [upsertMessage, setUpsertMessage] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [clientError, setClientError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ResponseViewMode>("cards");
@@ -308,6 +317,10 @@ export function QueryLabClient() {
         collection?: string;
         inserted?: number;
         total_count?: number;
+        superseded_id?: string;
+        superseded_logical_key?: string;
+        ttl_doc_id?: string;
+        ttl_secs?: number;
         query_vector?: number[];
         error?: string;
       };
@@ -320,7 +333,13 @@ export function QueryLabClient() {
         setVectorEnabled(true);
       }
       setSeedMessage(
-        `Seeded ${data.inserted ?? 5} sample docs into ${data.collection ?? fullCollectionPreview} (128d + created_at timestamps).`,
+        `Seeded ${data.total_count ?? data.inserted ?? 6} active docs into ${
+          data.collection ?? fullCollectionPreview
+        } via /upsert — superseded '${
+          data.superseded_id ?? "doc_policy_legacy"
+        }' (logical_key: ${data.superseded_logical_key ?? "memory_policy"}) + added ${
+          data.ttl_secs ?? 300
+        }s TTL note (${data.ttl_doc_id ?? "doc_session_ttl_6"}).`,
       );
       void refreshUsage();
     } catch (err) {
@@ -329,6 +348,56 @@ export function QueryLabClient() {
       );
     } finally {
       setSeeding(false);
+    }
+  };
+
+  const handleQuickUpsert = async () => {
+    setClientError(null);
+    setUpsertMessage(null);
+    if (!apiKey.trim()) {
+      setClientError("Paste your sk_sutra_... key above first to run v6.3 upsert.");
+      return;
+    }
+    if (!upsertText.trim()) {
+      setClientError("Enter memory text before calling /upsert.");
+      return;
+    }
+
+    setUpserting(true);
+    try {
+      const res = await fetch("/api/query-lab/upsert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey: apiKey.trim(),
+          collectionSuffix: collectionSuffix.trim() || "docs",
+          id: upsertId.trim() || undefined,
+          text: upsertText.trim(),
+          logical_key: upsertLogicalKey.trim() || undefined,
+          ttl_secs: upsertTtlSecs.trim() ? Number(upsertTtlSecs.trim()) : undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        id?: string;
+        collection?: string;
+        ttl_secs?: number | null;
+        logical_key?: string | null;
+        error?: string;
+      };
+      if (!res.ok) {
+        setClientError(data.error || `Failed to upsert doc (HTTP ${res.status})`);
+        return;
+      }
+      setUpsertMessage(
+        `Upserted '${data.id}' into ${data.collection}${
+          data.logical_key ? ` · logical_key=${data.logical_key} (supersedes prior)` : ""
+        }${data.ttl_secs !== null && data.ttl_secs !== undefined ? ` · ttl_secs=${data.ttl_secs}` : ""}`,
+      );
+      void refreshUsage();
+    } catch (err) {
+      setClientError(err instanceof Error ? err.message : "Failed to upsert memory.");
+    } finally {
+      setUpserting(false);
     }
   };
 
@@ -555,9 +624,79 @@ export function QueryLabClient() {
               <span>
                 {seeding
                   ? `Creating & Seeding ${fullCollectionPreview}...`
-                  : "Create & Seed 5 Sample Docs"}
+                  : "Create & Seed v6.3 Sample Docs (TTL + Supersede)"}
               </span>
             </button>
+
+            <div className="rounded-md border border-[#27272A] bg-[#09090B]">
+              <button
+                type="button"
+                onClick={() => setUpsertOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+              >
+                <span>Write / Supersede Memory (v6.3 `ttl_secs` &amp; `logical_key`)</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${upsertOpen ? "rotate-180 text-[#F59E0B]" : ""}`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              {upsertOpen && (
+                <div className="border-t border-[#27272A] p-3 space-y-2.5">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={upsertId}
+                      onChange={(e) => setUpsertId(e.target.value)}
+                      placeholder="Doc ID"
+                      aria-label="Upsert document ID"
+                      className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                    />
+                    <input
+                      type="text"
+                      value={upsertLogicalKey}
+                      onChange={(e) => setUpsertLogicalKey(e.target.value)}
+                      placeholder="logical_key (optional)"
+                      aria-label="Logical key to supersede"
+                      className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#F59E0B]"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={upsertTtlSecs}
+                      onChange={(e) => setUpsertTtlSecs(e.target.value)}
+                      placeholder="ttl_secs (e.g. 300)"
+                      aria-label="TTL seconds"
+                      className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FAFAFA]"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      value={upsertText}
+                      onChange={(e) => setUpsertText(e.target.value)}
+                      placeholder="Updated agent memory text..."
+                      aria-label="Upsert memory text"
+                      className="flex-1 rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-[#FAFAFA]"
+                    />
+                    <button
+                      type="button"
+                      disabled={upserting || seeding}
+                      onClick={() => void handleQuickUpsert()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded border border-[#F59E0B]/50 bg-[#F59E0B]/15 px-3 py-1.5 text-xs font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {upserting && (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      )}
+                      <span>Upsert Doc</span>
+                    </button>
+                  </div>
+                  {upsertMessage && (
+                    <p className="font-mono text-[11px] text-[#86EFAC]">{upsertMessage}</p>
+                  )}
+                </div>
+              )}
+            </div>
 
             {seedMessage && (
               <div
@@ -957,7 +1096,7 @@ export function QueryLabClient() {
                 <p className="mt-3 font-mono text-[#FAFAFA]">Ready for live query execution</p>
                 <p className="mt-1 max-w-sm">
                   Paste your <code className="text-[#F59E0B]">sk_sutra_...</code> key,
-                  click <strong>Create & Seed 5 Sample Docs</strong>, and execute hybrid
+                  click <strong>Create & Seed v6.3 Sample Docs (TTL + Supersede)</strong>, and execute hybrid
                   ranking.
                 </p>
               </div>

@@ -57,7 +57,7 @@ export default function OpenGraphImage() {
               SutraDB Cloud
             </span>
             <span style={{ fontSize: "16px", color: "#F59E0B", fontFamily: "monospace" }}>
-              v6.2.0 · Managed Hybrid Vector Engine
+              v6.3.0 · Managed Hybrid Vector Engine
             </span>
           </div>
         </div>

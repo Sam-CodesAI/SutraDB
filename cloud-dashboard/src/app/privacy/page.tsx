@@ -102,7 +102,7 @@ export default function PrivacyPage() {
               <strong className="text-[#FAFAFA]">Mumbai (ap-south-1)</strong> with Row-Level Security
               (RLS) scoped strictly to <code className="font-mono">auth.uid()</code>. Vector
               collections run on a dedicated cloud VPS running{" "}
-              <code className="font-mono">sutradb-server v6.2</code> with durable LSM segment,
+              <code className="font-mono">sutradb-server v6.3</code> with durable LSM segment,
               SWB2 WAL, and CRC32 tombstone snapshots synced to Cloudflare R2 object storage.
             </p>
           </section>

@@ -6,6 +6,7 @@ import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   Bot,
+  Braces,
   Check,
   KeyRound,
   Loader2,
@@ -18,10 +19,18 @@ import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
-import { buildAgentSkillMarkdown } from "@/lib/agentSkill";
+import { buildAgentSkillMarkdown, buildMcpConfigJson } from "@/lib/agentSkill";
 import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
 const HOBBY_MAX_ACTIVE = 2;
+
+const EXPIRY_PRESETS = [
+  { label: "Never (no expiration)", value: "" },
+  { label: "1 hour", value: "3600" },
+  { label: "24 hours", value: "86400" },
+  { label: "7 days", value: "604800" },
+  { label: "30 days", value: "2592000" },
+] as const;
 
 export function KeysClient() {
   const { profile, sutraPublicUrl, refreshUsage } = useDashboard();
@@ -36,11 +45,14 @@ export function KeysClient() {
   const [modalOpen, setModalOpen] = useState(() => searchParams.get("create") === "1");
   const [keyName, setKeyName] = useState("");
   const [keyRole, setKeyRole] = useState<ApiKeyRole>("admin");
+  const [agentId, setAgentId] = useState("");
+  const [expiresInSecs, setExpiresInSecs] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [mintedSecret, setMintedSecret] = useState<string | null>(null);
   const [mintedRole, setMintedRole] = useState<ApiKeyRole>("admin");
   const [skillCopied, setSkillCopied] = useState(false);
+  const [mcpCopied, setMcpCopied] = useState(false);
   const [savedChecked, setSavedChecked] = useState(false);
 
   // Revoke + 5s Undo State
@@ -63,6 +75,37 @@ export function KeysClient() {
         if (!active) return;
         setKeys(rows);
         setError(null);
+        // Non-blocking background metadata hydration (agent_id, expires_at)
+        if (rows.length > 0) {
+          void fetch("/api/keys?enrich=1", { method: "GET", cache: "no-store" })
+            .then(async (r) => {
+              if (!r.ok) return null;
+              return (await r.json()) as {
+                metadataByKeyId?: Record<
+                  string,
+                  { agent_id: string | null; expires_at: number | null }
+                >;
+              };
+            })
+            .then((metaPayload) => {
+              const map = metaPayload?.metadataByKeyId;
+              if (!active || !map) return;
+              setKeys((prev) =>
+                prev.map((row) =>
+                  map[row.sutra_key_id]
+                    ? {
+                        ...row,
+                        agent_id: map[row.sutra_key_id].agent_id,
+                        expires_at: map[row.sutra_key_id].expires_at,
+                      }
+                    : row,
+                ),
+              );
+            })
+            .catch(() => {
+              // Ignore optional enrichment failure when engine is standby
+            });
+        }
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -81,9 +124,12 @@ export function KeysClient() {
     setModalOpen(false);
     setKeyName("");
     setKeyRole("admin");
+    setAgentId("");
+    setExpiresInSecs("");
     setCreateError(null);
     setMintedSecret(null);
     setSkillCopied(false);
+    setMcpCopied(false);
     setSavedChecked(false);
   }, [mintedSecret, savedChecked]);
 
@@ -108,13 +154,21 @@ export function KeysClient() {
     setCreateError(null);
 
     try {
+      const payload: Record<string, unknown> = {
+        name: keyName.trim() || "Production Key",
+        role: keyRole,
+      };
+      if (agentId.trim()) {
+        payload.agent_id = agentId.trim();
+      }
+      if (expiresInSecs) {
+        payload.expires_in_secs = Number(expiresInSecs);
+      }
+
       const res = await fetch("/api/keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: keyName.trim() || "Production Key",
-          role: keyRole,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json()) as {
         key?: ApiKeyRow;
@@ -129,11 +183,14 @@ export function KeysClient() {
       setMintedSecret(data.api_key);
       setMintedRole(keyRole);
       setSkillCopied(false);
+      setMcpCopied(false);
       setSavedChecked(false);
       toast({
         variant: "success",
         title: "API Key created",
-        description: `${data.key.name} (${keyRole === "read" ? "Read-Only" : "Full Access"})`,
+        description: `${data.key.name} (${keyRole === "read" ? "Read-Only" : "Full Access"}${
+          data.key.agent_id ? ` · agent:${data.key.agent_id}` : ""
+        })`,
       });
       void refreshUsage();
     } catch (err) {
@@ -142,6 +199,29 @@ export function KeysClient() {
       );
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleCopyMcpConfig = async () => {
+    if (!mintedSecret) return;
+    const mcpJson = buildMcpConfigJson({
+      publicUrl: sutraPublicUrl,
+      tenantNamespace: profile.tenant_namespace,
+      apiKey: mintedSecret,
+      defaultCollection: "agent_memory",
+    });
+    try {
+      await navigator.clipboard.writeText(mcpJson);
+      setMcpCopied(true);
+      toast({
+        variant: "success",
+        title: "MCP JSON copied (sutradb-mcp)",
+        description:
+          "Paste into claude_desktop_config.json, ~/.cursor/mcp.json, or Windsurf.",
+      });
+      setTimeout(() => setMcpCopied(false), 2000);
+    } catch {
+      toast({ variant: "error", title: "Failed to copy MCP JSON to clipboard." });
     }
   };
 
@@ -326,8 +406,26 @@ export function KeysClient() {
                       key={key.id}
                       className={`hover:bg-[#18181C]/60 ${pendingRevoke ? "opacity-50" : ""}`}
                     >
-                      <td className="px-5 py-3.5 font-medium text-[#FAFAFA]">
-                        {key.name}
+                      <td className="px-5 py-3.5">
+                        <div className="font-medium text-[#FAFAFA]">{key.name}</div>
+                        {(key.agent_id || typeof key.expires_at === "number") && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[#A1A1AA]">
+                            {key.agent_id && (
+                              <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[#FAFAFA]">
+                                agent:{key.agent_id}
+                              </span>
+                            )}
+                            {typeof key.expires_at === "number" && (
+                              <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5">
+                                exp{" "}
+                                {new Date(key.expires_at * 1000).toLocaleDateString(
+                                  "en-US",
+                                  { month: "short", day: "numeric", year: "numeric" },
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="px-5 py-3.5">
                         <span
@@ -500,6 +598,46 @@ export function KeysClient() {
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="api-key-agent-id"
+                      className="block text-xs font-medium text-[#A1A1AA]"
+                    >
+                      Agent ID (optional)
+                    </label>
+                    <input
+                      id="api-key-agent-id"
+                      type="text"
+                      maxLength={64}
+                      value={agentId}
+                      onChange={(e) => setAgentId(e.target.value)}
+                      placeholder="e.g. cursor-planner"
+                      className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="api-key-expiry"
+                      className="block text-xs font-medium text-[#A1A1AA]"
+                    >
+                      Expiration
+                    </label>
+                    <select
+                      id="api-key-expiry"
+                      value={expiresInSecs}
+                      onChange={(e) => setExpiresInSecs(e.target.value)}
+                      className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                    >
+                      {EXPIRY_PRESETS.map((opt) => (
+                        <option key={opt.label} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
                 {createError && (
                   <div
                     role="alert"
@@ -560,18 +698,35 @@ export function KeysClient() {
                 </label>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyAgentSkill()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 cursor-pointer"
-                  >
-                    {skillCopied ? (
-                      <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
-                    ) : (
-                      <Bot className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>{skillCopied ? "Copied SKILL.md" : "Copy AI Agent Skill"}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyMcpConfig()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-2 text-xs font-medium text-[#22C55E] hover:bg-[#22C55E]/20 cursor-pointer whitespace-nowrap"
+                    >
+                      {mcpCopied ? (
+                        <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                      ) : (
+                        <Braces className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {mcpCopied ? "Copied MCP JSON" : "Copy MCP JSON (sutradb-mcp)"}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAgentSkill()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 cursor-pointer whitespace-nowrap"
+                    >
+                      {skillCopied ? (
+                        <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                      ) : (
+                        <Bot className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{skillCopied ? "Copied SKILL.md" : "Copy AI Agent Skill"}</span>
+                    </button>
+                  </div>
 
                   <button
                     type="button"

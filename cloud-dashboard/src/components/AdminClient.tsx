@@ -309,7 +309,24 @@ export function AdminClient() {
 
                       return (
                         <tr key={k.key_id} className="hover:bg-[#18181C]/60">
-                          <td className="px-5 py-3 text-[#FAFAFA]">{k.key_id}</td>
+                          <td className="px-5 py-3 text-[#FAFAFA]">
+                            <div>{k.key_id}</div>
+                            {(k.agent_id || typeof k.expires_at === "number") && (
+                              <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-[#A1A1AA]">
+                                {k.agent_id && (
+                                  <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[#FAFAFA]">
+                                    agent:{k.agent_id}
+                                  </span>
+                                )}
+                                {typeof k.expires_at === "number" && (
+                                  <span>
+                                    exp{" "}
+                                    {new Date(k.expires_at * 1000).toISOString().slice(0, 16)}Z
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
                           <td className="px-5 py-3 text-[#F59E0B]">{k.key_prefix}</td>
                           <td className="px-5 py-3 text-[#FAFAFA]">{k.role}</td>
                           <td className="px-5 py-3 text-[#A1A1AA]">

@@ -293,7 +293,7 @@ export default function LandingPage() {
             <div className="lg:col-span-6 space-y-6">
               <div className="inline-flex items-center gap-2 rounded-full border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3 py-1 text-xs font-medium text-[#FDE68A]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" aria-hidden="true" />
-                <span>Engine v6.2 · Free 50K-Doc Hobby Tier</span>
+                <span>Engine v6.3 · Free 50K-Doc Hobby Tier</span>
               </div>
 
               <h1 className="text-3xl font-semibold tracking-tight text-[#FAFAFA] sm:text-5xl sm:leading-[1.08]">
@@ -348,7 +348,7 @@ export default function LandingPage() {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="hidden sm:inline font-mono text-[11px] text-[#A1A1AA]">
-                      pip install sutradb-core==6.2.0
+                      pip install sutradb-core==6.3.0
                     </span>
                     <CopyButton
                       value={HERO_QUICKSTART}
@@ -497,7 +497,7 @@ export default function LandingPage() {
                   Start free, scale predictably
                 </h2>
                 <p className="mt-2 text-sm text-[#A1A1AA]">
-                  Every plan runs on the same compiled Rust v6.2 core with forced namespace isolation
+                  Every plan runs on the same compiled Rust v6.3 core with forced namespace isolation
                   and Cloudflare R2 durability.
                 </p>
               </div>

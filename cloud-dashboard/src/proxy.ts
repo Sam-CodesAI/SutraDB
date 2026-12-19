@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 const PROTECTED_PREFIXES = ["/dashboard", "/admin", "/onboarding", "/mfa-verify"];
 const AUTH_ENTRY_PATHS = new Set(["/login", "/signup", "/verify-email"]);
+const PUBLIC_SHORTCIRCUIT_PATHS = new Set(["/", "/docs", "/privacy", "/terms"]);
 
 function isProtectedPath(pathname: string): boolean {
   return PROTECTED_PREFIXES.some(
@@ -10,12 +11,38 @@ function isProtectedPath(pathname: string): boolean {
   );
 }
 
+function hasSupabaseAuthCookie(request: NextRequest): boolean {
+  return request.cookies
+    .getAll()
+    .some((cookie) => cookie.name.startsWith("sb-") && cookie.name.includes("-auth-token"));
+}
+
 export async function proxy(request: NextRequest) {
+  const { pathname } = request.nextUrl;
+
+  if (pathname.startsWith("/api/") || pathname.startsWith("/auth/")) {
+    return NextResponse.next({ request });
+  }
+
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
 
   if (!url || !anonKey) {
     return NextResponse.next({ request });
+  }
+
+  const hasSessionCookie = hasSupabaseAuthCookie(request);
+
+  if (!hasSessionCookie) {
+    if (isProtectedPath(pathname)) {
+      const loginUrl = request.nextUrl.clone();
+      loginUrl.pathname = "/login";
+      loginUrl.searchParams.set("next", pathname);
+      return NextResponse.redirect(loginUrl);
+    }
+    if (PUBLIC_SHORTCIRCUIT_PATHS.has(pathname) || AUTH_ENTRY_PATHS.has(pathname)) {
+      return NextResponse.next({ request });
+    }
   }
 
   let response = NextResponse.next({ request });
@@ -39,12 +66,6 @@ export async function proxy(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
-  const { pathname } = request.nextUrl;
-
-  if (pathname.startsWith("/api/") || pathname.startsWith("/auth/")) {
-    return response;
-  }
-
   if (!user) {
     if (isProtectedPath(pathname)) {
       const loginUrl = request.nextUrl.clone();
@@ -55,8 +76,20 @@ export async function proxy(request: NextRequest) {
     return response;
   }
 
-  // Enforce TOTP AAL2 when enrolled before entering workspace/onboarding
-  const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+  const needsProfileCheck = isProtectedPath(pathname) || AUTH_ENTRY_PATHS.has(pathname);
+
+  // Run TOTP AAL2 check and onboarding profile lookup concurrently once user is known
+  const [{ data: aal }, profileLookup] = await Promise.all([
+    supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+    needsProfileCheck
+      ? supabase
+          .from("profiles")
+          .select("onboarding_completed")
+          .eq("id", user.id)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
   const needsMfa = aal?.currentLevel === "aal1" && aal?.nextLevel === "aal2";
 
   if (needsMfa) {
@@ -81,16 +114,8 @@ export async function proxy(request: NextRequest) {
   }
 
   // Enforce onboarding completion for new users on /dashboard* and /admin*
-  if (
-    isProtectedPath(pathname) ||
-    AUTH_ENTRY_PATHS.has(pathname)
-  ) {
-    const { data: profileRow } = await supabase
-      .from("profiles")
-      .select("onboarding_completed")
-      .eq("id", user.id)
-      .maybeSingle();
-
+  if (needsProfileCheck) {
+    const profileRow = profileLookup.data;
     const onboarded =
       typeof profileRow?.onboarding_completed === "boolean"
         ? profileRow.onboarding_completed
@@ -99,7 +124,11 @@ export async function proxy(request: NextRequest) {
           : true;
 
     if (!onboarded) {
-      if (pathname.startsWith("/dashboard") || pathname.startsWith("/admin") || AUTH_ENTRY_PATHS.has(pathname)) {
+      if (
+        pathname.startsWith("/dashboard") ||
+        pathname.startsWith("/admin") ||
+        AUTH_ENTRY_PATHS.has(pathname)
+      ) {
         const onboardUrl = request.nextUrl.clone();
         onboardUrl.pathname = "/onboarding";
         onboardUrl.searchParams.delete("next");

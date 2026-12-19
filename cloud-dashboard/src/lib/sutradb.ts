@@ -1,4 +1,4 @@
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
 const COLLECTION_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export interface SutraServerConfig {
@@ -55,6 +55,26 @@ export function resolveTenantCollection(
   }
 
   return { ok: true, name: fullName };
+}
+
+export function deterministicSeedVector(
+  dimension: number,
+  seedPhase: number,
+  biasIndex: number,
+): number[] {
+  const dim = Math.max(1, Math.min(dimension, 65_536));
+  const vec = new Array<number>(dim).fill(0);
+  let sumSq = 0;
+  for (let i = 0; i < dim; i++) {
+    const base =
+      Math.sin((i + 1) * (seedPhase + 1) * 0.37) * 0.25 + Math.cos(i * 0.19) * 0.1;
+    const peak = i >= biasIndex % dim && i < (biasIndex % dim) + 8 ? 1.0 : 0.0;
+    const val = base + peak;
+    vec[i] = val;
+    sumSq += val * val;
+  }
+  const norm = Math.sqrt(sumSq) || 1;
+  return vec.map((v) => Math.round((v / norm) * 100_000) / 100_000);
 }
 
 export interface SutraFetchResult {

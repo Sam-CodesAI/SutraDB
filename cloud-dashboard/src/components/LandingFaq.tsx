@@ -22,7 +22,7 @@ const FAQ_ITEMS: FaqItem[] = [
   {
     question: "Can I self-host SutraDB instead of using SutraDB Cloud?",
     answer:
-      "Yes. SutraDB Core is open source and ships native binaries on PyPI (sutradb-core==6.2.0), npm (sutradb-core@6.2.0), and crates.io (sutradb-core). You can run embedded in-process databases or self-host sutradb-server with --features cloud-r2 on your own infrastructure.",
+      "Yes. SutraDB Core is open source and ships native binaries on PyPI (sutradb-core==6.3.0), npm (sutradb-core@6.3.0), and crates.io (sutradb-core). You can run embedded in-process databases or self-host sutradb-server with --features cloud-r2 on your own infrastructure.",
   },
   {
     question: "Does SutraDB generate embeddings or do I bring my own?",

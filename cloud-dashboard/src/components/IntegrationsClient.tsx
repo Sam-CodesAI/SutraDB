@@ -3,7 +3,7 @@
 import { Blocks, Bot, Code2, Cpu, Sparkles, Terminal } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
-import { buildAgentSkillMarkdown } from "@/lib/agentSkill";
+import { buildAgentSkillMarkdown, buildMcpConfigJson } from "@/lib/agentSkill";
 
 interface RecipeCard {
   id: string;
@@ -24,7 +24,7 @@ export function IntegrationsClient() {
       id: "agent-skill-md",
       title: "AI Agent Skill (SKILL.md — Cursor / Claude Code / Windsurf / Antigravity)",
       subtitle:
-        "Drop this markdown file into your coding agent so it uses exact SutraDB v6.2 headers, Workspace ID prefixes, and filter operators.",
+        "Drop this markdown file into your coding agent so it uses exact SutraDB v6.3 headers, Workspace ID prefixes, and filter operators.",
       badge: "Copy AI Agent Skill",
       badgeTone: "amber",
       icon: Bot,
@@ -36,18 +36,19 @@ export function IntegrationsClient() {
     },
     {
       id: "python-sdk",
-      title: "Python SDK (sutradb-core==6.2.0)",
-      subtitle: "Hybrid dense + BM25 search with Time-Decay RRF & ISO-8601 date filtering.",
+      title: "Python SDK (sutradb-core==6.3.0)",
+      subtitle: "Hybrid dense + BM25 search with Time-Decay RRF, 1-line Embedder, & ISO-8601 date filtering.",
       badge: "Recommended",
       badgeTone: "green",
       icon: Terminal,
-      code: `# pip install sutradb-core==6.2.0
-from sutradb import SutraClient
+      code: `# pip install sutradb-core==6.3.0
+from sutradb import Embedder, SutraClient
 
+vec = Embedder().embed("distributed vector compaction")  # Gemini -> OpenAI -> $0 local
 db = SutraClient("${sutraPublicUrl}", api_key="sk_sutra_your_key")
 hits = db.query(
     "${colName}",
-    vector=[0.91, 0.09, 0.0, 0.0],
+    vector=vec,
     text="distributed vector compaction",
     filter={"created_at": {"$gte": "2026-01-01T00:00:00Z"}},
     time_decay={
@@ -61,19 +62,20 @@ hits = db.query(
     },
     {
       id: "node-sdk",
-      title: "Node.js / TypeScript (sutradb-core@6.2.0)",
-      subtitle: "Typed zero-overhead HTTP client for Next.js Route Handlers and Edge APIs.",
+      title: "Node.js / TypeScript (sutradb-core@6.3.0)",
+      subtitle: "Typed zero-dependency HTTP client + createEmbedder for Next.js Route Handlers and Edge APIs.",
       icon: Code2,
-      code: `// npm install sutradb-core@6.2.0
-import { SutraClient } from "sutradb-core";
+      code: `// npm install sutradb-core@6.3.0
+import { SutraClient, createEmbedder } from "sutradb-core";
 
+const vec = await createEmbedder().embed("distributed vector compaction");
 const db = new SutraClient({
   baseUrl: "${sutraPublicUrl}",
   apiKey: process.env.SUTRADB_API_KEY!,
 });
 
 const hits = await db.query("${colName}", {
-  vector: [0.91, 0.09, 0.0, 0.0],
+  vector: vec,
   text: "distributed vector compaction",
   topK: 5,
   timeDecay: { field: "created_at", scaleSeconds: 86400, curve: "exponential", weight: 0.65 },
@@ -81,25 +83,17 @@ const hits = await db.query("${colName}", {
     },
     {
       id: "mcp-agents",
-      title: "AI Agents (MCP Server)",
-      subtitle: "Connect Cursor or Claude Desktop directly to your isolated tenant namespace.",
-      badge: "Preview / Coming Soon",
-      badgeTone: "amber",
+      title: "AI Agents (MCP Server — sutradb-mcp@0.2.1)",
+      subtitle: "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp (local $0 or SutraDB Cloud with TTL & superseding).",
+      badge: "Live on npm",
+      badgeTone: "green",
       icon: Bot,
-      code: `// ~/.cursor/mcp.json or claude_desktop_config.json (Preview / Coming Soon)
-{
-  "mcpServers": {
-    "sutradb-cloud": {
-      "command": "npx",
-      "args": ["-y", "@sutradb/mcp-server@preview"],
-      "env": {
-        "SUTRADB_URL": "${sutraPublicUrl}",
-        "SUTRADB_API_KEY": "sk_sutra_your_key",
-        "SUTRADB_DEFAULT_COLLECTION": "${colName}"
-      }
-    }
-  }
-}`,
+      code: `// claude_desktop_config.json, ~/.cursor/mcp.json, or Windsurf mcp_config.json
+${buildMcpConfigJson({
+  publicUrl: sutraPublicUrl,
+  tenantNamespace: profile.tenant_namespace,
+  defaultCollection: "agent_memory",
+})}`,
     },
     {
       id: "langchain-llamaindex",
