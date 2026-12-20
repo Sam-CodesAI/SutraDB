@@ -32,9 +32,10 @@ struct Args {
     allow_insecure_no_auth: bool,
 }
 
-fn env_flag_true(key: &str) -> bool {
-    std::env::var(key)
-        .ok()
+const NON_LOOPBACK_TLS_WARNING: &str = "WARN: sutradb-server is listening on a non-loopback address without native TLS; put a TLS-terminating reverse proxy (Caddy, Nginx, Cloudflare, Render) in front so Bearer API keys are never sent in plaintext. Set SUTRA_BEHIND_TLS_PROXY=1 to silence this warning.";
+
+fn is_truthy_env(value: Option<&str>) -> bool {
+    value
         .map(|s| {
             matches!(
                 s.trim().to_ascii_lowercase().as_str(),
@@ -42,6 +43,22 @@ fn env_flag_true(key: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn env_flag_true(key: &str) -> bool {
+    is_truthy_env(std::env::var(key).ok().as_deref())
+}
+
+fn has_non_loopback_listener(grpc_addr: SocketAddr, bridge_addr: Option<SocketAddr>) -> bool {
+    !grpc_addr.ip().is_loopback() || bridge_addr.is_some_and(|b| !b.ip().is_loopback())
+}
+
+fn should_warn_plaintext_non_loopback(
+    grpc_addr: SocketAddr,
+    bridge_addr: Option<SocketAddr>,
+    behind_tls_proxy: Option<&str>,
+) -> bool {
+    has_non_loopback_listener(grpc_addr, bridge_addr) && !is_truthy_env(behind_tls_proxy)
 }
 
 async fn shutdown_signal() {
@@ -105,13 +122,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let service = SutraGrpcService::new(Some(args.data_dir.clone()));
     let hydrated_count = service.hydrate_r2_catalog_if_empty().await;
-    let binds_non_loopback = !addr.ip().is_loopback()
-        || bridge_listener
-            .as_ref()
-            .is_some_and(|(b, _)| !b.ip().is_loopback());
+    let bridge_addr = bridge_listener.as_ref().map(|(b, _)| *b);
+    let binds_non_loopback = has_non_loopback_listener(addr, bridge_addr);
 
     if binds_non_loopback && !service.auth_registry().is_enabled() && !allow_insecure {
         service.set_fail_closed(true);
+    }
+
+    if should_warn_plaintext_non_loopback(
+        addr,
+        bridge_addr,
+        std::env::var("SUTRA_BEHIND_TLS_PROXY").ok().as_deref(),
+    ) {
+        eprintln!("{}", NON_LOOPBACK_TLS_WARNING);
     }
 
     println!("========================================================");
@@ -206,4 +229,54 @@ async fn grpc_rx_wait(
     rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), tokio::sync::watch::error::RecvError> {
     rx.changed().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warns_only_on_non_loopback_listeners() {
+        let lo_grpc: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+        let lo_bridge: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let pub_grpc: SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        let pub_bridge: SocketAddr = "0.0.0.0:8765".parse().unwrap();
+        let v6_lo: SocketAddr = "[::1]:50051".parse().unwrap();
+
+        assert!(!should_warn_plaintext_non_loopback(lo_grpc, None, None));
+        assert!(!should_warn_plaintext_non_loopback(
+            lo_grpc,
+            Some(lo_bridge),
+            None
+        ));
+        assert!(!should_warn_plaintext_non_loopback(v6_lo, None, None));
+        assert!(should_warn_plaintext_non_loopback(pub_grpc, None, None));
+        assert!(should_warn_plaintext_non_loopback(
+            lo_grpc,
+            Some(pub_bridge),
+            None
+        ));
+    }
+
+    #[test]
+    fn tls_proxy_env_flag_silences_warning_case_insensitively() {
+        let lo_grpc: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+        let pub_bridge: SocketAddr = "0.0.0.0:8765".parse().unwrap();
+
+        for truthy in ["1", "true", "TRUE", "Yes", " yes "] {
+            assert!(!should_warn_plaintext_non_loopback(
+                lo_grpc,
+                Some(pub_bridge),
+                Some(truthy)
+            ));
+        }
+
+        for falsy in ["", "0", "false", "no"] {
+            assert!(should_warn_plaintext_non_loopback(
+                lo_grpc,
+                Some(pub_bridge),
+                Some(falsy)
+            ));
+        }
+    }
 }

@@ -42,7 +42,8 @@ RUN chmod 0755 /usr/local/bin/sutradb-server
 USER 10001:10001
 
 ENV PORT=8765 \
-    SUTRA_DATA_DIR=/tmp/sutra-data
+    SUTRA_DATA_DIR=/tmp/sutra-data \
+    SUTRA_BEHIND_TLS_PROXY=1
 
 EXPOSE 8765
 

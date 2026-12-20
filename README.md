@@ -760,6 +760,21 @@ kubectl apply -f k8s/sutradb-statefulset.yaml
 kubectl rollout status statefulset/sutradb -n sutradb
 ```
 
+### 4. Security & TLS (Self-Hosting)
+
+`sutradb-server` serves plain HTTP/gRPC by design (keeping the binary lean with zero native TLS bloat) — matching **SutraDB Cloud** on Render, which terminates HTTPS at the edge while keeping gRPC bound to loopback `127.0.0.1:50051`. Public self-hosted deployments **must** sit behind a TLS-terminating reverse proxy (Caddy, Nginx, Cloudflare, or Render) so `Authorization: Bearer sk_sutra_...` API keys are never transmitted in plaintext.
+
+Pass `--http-bridge-addr 127.0.0.1:8765` (matching `Dockerfile.cloud` and `sutradb/server.py`; `sutradb-server` has no built-in default HTTP bridge port, and gRPC defaults to `:50051`), then front it with a minimal 4-line `Caddyfile`:
+
+```caddyfile
+api.example.com {
+    reverse_proxy 127.0.0.1:8765
+    header -Server
+}
+```
+
+When a container or host must bind to `0.0.0.0` behind a TLS-terminating reverse proxy (for example `Dockerfile.cloud` on Render), `sutradb-server` logs a startup warning unless you explicitly set `SUTRA_BEHIND_TLS_PROXY=1` (already enabled in `Dockerfile.cloud`).
+
 ---
 
 ## 🧪 Test Suite
