@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useState, type KeyboardEvent } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Terminal } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
+import { SlidingTabPill } from "@/components/motion";
 
 type QuickstartId = "mcp" | "python" | "node" | "rust";
 
@@ -97,6 +99,7 @@ let mut col = NativeCollection::new(
 ];
 
 export function LandingQuickstart() {
+  const reduced = useReducedMotion();
   const [activeId, setActiveId] = useState<QuickstartId>("mcp");
   const current = TABS.find((t) => t.id === activeId) ?? TABS[0];
 
@@ -131,13 +134,19 @@ export function LandingQuickstart() {
                 aria-controls={`qs-panel-${tab.id}`}
                 onClick={() => setActiveId(tab.id)}
                 onKeyDown={(e) => onKeyDown(e, idx)}
-                className={`rounded-lg px-2.5 py-1 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`relative rounded-lg px-2.5 py-1 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? "border border-[var(--brand)]/40 bg-[var(--brand)]/12 text-[var(--brand)]"
-                    : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                    ? "text-[var(--brand)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text)]"
                 }`}
               >
-                {tab.label}
+                {active && (
+                  <SlidingTabPill
+                    layoutId="quickstart-tab-pill"
+                    className="border border-[var(--brand)]/40 bg-[var(--brand)]/12"
+                  />
+                )}
+                <span className="relative z-10">{tab.label}</span>
               </button>
             );
           })}
@@ -171,9 +180,22 @@ export function LandingQuickstart() {
         aria-labelledby={`qs-tab-${current.id}`}
         className="w-full max-w-full overflow-x-auto bg-[var(--canvas)]"
       >
-        <pre className="w-max min-w-full p-4 sm:p-5 font-mono text-xs leading-relaxed text-[var(--text)]">
-          <code>{current.code}</code>
-        </pre>
+        <AnimatePresence mode="wait">
+          <motion.pre
+            key={current.id}
+            initial={reduced ? false : { opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? undefined : { opacity: 0, y: -4 }}
+            transition={
+              reduced
+                ? { duration: 0 }
+                : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }
+            }
+            className="w-max min-w-full p-4 sm:p-5 font-mono text-xs leading-relaxed text-[var(--text)]"
+          >
+            <code>{current.code}</code>
+          </motion.pre>
+        </AnimatePresence>
       </div>
     </div>
   );

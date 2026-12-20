@@ -6,5 +6,6 @@ export {
   type NavItem,
 } from "@/components/marketing/MobileNavDrawer";
 export { ProductConsolePreview } from "@/components/marketing/ProductConsolePreview";
+export { HeroSpatialStage, type HeroSpatialStageProps } from "@/components/marketing/HeroSpatialStage";
 export { RetrievalFlow } from "@/components/marketing/RetrievalFlow";
 export { BenchmarkExplorer } from "@/components/marketing/BenchmarkExplorer";

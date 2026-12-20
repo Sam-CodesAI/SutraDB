@@ -14,18 +14,22 @@ import {
   HardDrive,
   KeyRound,
   Plug,
-  Sparkles,
   Terminal,
 } from "lucide-react";
 import { LandingFaq } from "@/components/LandingFaq";
 import { LandingQuickstart } from "@/components/LandingQuickstart";
 import {
   BenchmarkExplorer,
+  HeroSpatialStage,
   MarketingFooter,
   MarketingHeader,
-  ProductConsolePreview,
   RetrievalFlow,
 } from "@/components/marketing";
+import {
+  SpringItem,
+  SpringStagger,
+  TiltSpotlightCard,
+} from "@/components/motion";
 import {
   Eyebrow,
   PrimaryButton,
@@ -230,54 +234,8 @@ export default function LandingPage() {
       <MarketingHeader />
 
       <main className="flex-1">
-        {/* 1. Hero — Architectural Grid + Aurora strictly inside Hero, NO Reveal above fold */}
-        <section className="relative overflow-hidden border-b border-[var(--line)]">
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 bg-arch-grid opacity-80"
-          />
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 -top-24 h-[460px] aurora-drift"
-          />
-
-          <div className="relative mx-auto max-w-[1240px] px-4 pt-12 pb-16 sm:px-6 lg:pt-20 lg:pb-20">
-            <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-center lg:gap-12">
-              <div className="lg:col-span-6 space-y-6 min-w-0">
-                <Eyebrow>MEMORY INFRASTRUCTURE FOR AI APPLICATIONS</Eyebrow>
-
-                <h1 className="text-[clamp(2.6rem,5.4vw,4.55rem)] font-semibold leading-[1.03] tracking-[-0.038em] text-[var(--text)]">
-                  Give your AI apps memory that lasts.
-                </h1>
-
-                <p className="max-w-xl text-base leading-relaxed text-[var(--text-secondary)] sm:text-[17px]">
-                  Hybrid vector and BM25 retrieval, time-aware ranking, and durable agent
-                  memory—powered by Rust and available locally or through SutraDB Cloud.
-                </p>
-
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <PrimaryButton href="/login" size="lg">
-                    <span>Start building</span>
-                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                  </PrimaryButton>
-                  <SecondaryButton href={PLAYGROUND_URL} external size="lg">
-                    <Sparkles className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
-                    <span>Open the playground</span>
-                    <ExternalLink className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
-                  </SecondaryButton>
-                </div>
-
-                <p className="font-mono text-xs text-[var(--text-tertiary)]">
-                  Open-source core · Local-first development · MCP server · Managed cloud
-                </p>
-              </div>
-
-              <div className="lg:col-span-6 min-w-0">
-                <ProductConsolePreview />
-              </div>
-            </div>
-          </div>
-        </section>
+        {/* 1. Cinematic Spatial Hero (Client Stage preserves page.tsx as a Server Component) */}
+        <HeroSpatialStage playgroundUrl={PLAYGROUND_URL} />
 
         {/* 2. Quiet Trust Strip */}
         <section
@@ -357,12 +315,12 @@ export default function LandingPage() {
               description="Start locally inside your process with zero infrastructure, wire persistent tools into AI IDEs, or isolate multi-tenant namespaces in SutraDB Cloud."
             />
 
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
-              {WAYS_TO_BUILD.map((card, idx) => {
+            <SpringStagger className="grid grid-cols-1 gap-5 md:grid-cols-3">
+              {WAYS_TO_BUILD.map((card) => {
                 const Icon = card.icon;
                 return (
-                  <Reveal key={card.eyebrow} delayMs={idx * 70}>
-                    <SurfaceCard spotlight hover className="flex h-full flex-col justify-between p-6">
+                  <SpringItem key={card.eyebrow} className="h-full">
+                    <TiltSpotlightCard className="flex h-full flex-col justify-between p-6">
                       <div className="space-y-4">
                         <div className="flex items-center justify-between gap-2">
                           <span
@@ -387,11 +345,11 @@ export default function LandingPage() {
                       <div className="mt-6 border-t border-[var(--line)] pt-3 font-mono text-[11px] text-[var(--text-tertiary)]">
                         {card.meta}
                       </div>
-                    </SurfaceCard>
-                  </Reveal>
+                    </TiltSpotlightCard>
+                  </SpringItem>
                 );
               })}
-            </div>
+            </SpringStagger>
 
             {/* Concise 4-item core value row */}
             <Reveal delayMs={120}>
@@ -463,12 +421,12 @@ export default function LandingPage() {
               description="Four tightly scoped stages take every request from SHA-256 auth to durable object-storage snapshots."
             />
 
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-              {ARCHITECTURE_STAGES.map((stage, idx) => {
+            <SpringStagger className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+              {ARCHITECTURE_STAGES.map((stage) => {
                 const Icon = stage.icon;
                 return (
-                  <Reveal key={stage.step} delayMs={idx * 65}>
-                    <div className="flex h-full flex-col rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-5">
+                  <SpringItem key={stage.step} className="h-full">
+                    <TiltSpotlightCard className="flex h-full flex-col p-5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[11px] font-semibold text-[var(--brand)]">
                           STAGE {stage.step}
@@ -494,11 +452,11 @@ export default function LandingPage() {
                           {stage.details}
                         </p>
                       </details>
-                    </div>
-                  </Reveal>
+                    </TiltSpotlightCard>
+                  </SpringItem>
                 );
               })}
-            </div>
+            </SpringStagger>
           </div>
         </section>
 
@@ -623,14 +581,13 @@ export default function LandingPage() {
               </Link>
             </div>
 
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-              {PRICING_TIERS.map((tier, idx) => (
-                <Reveal key={tier.name} delayMs={idx * 65}>
-                  <div
-                    className={`flex h-full flex-col justify-between rounded-2xl p-6 ${
-                      tier.featured
-                        ? "specular-top border border-[var(--brand)]/45 bg-[var(--surface-1)]"
-                        : "border border-[var(--line)] bg-[var(--canvas-raised)]"
+            <SpringStagger className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+              {PRICING_TIERS.map((tier) => (
+                <SpringItem key={tier.name} className="h-full">
+                  <TiltSpotlightCard
+                    featured={tier.featured}
+                    className={`flex h-full flex-col justify-between p-6 ${
+                      tier.featured ? "" : "bg-[var(--canvas-raised)]"
                     }`}
                   >
                     <div className="space-y-5">
@@ -686,10 +643,10 @@ export default function LandingPage() {
                         </SecondaryButton>
                       )}
                     </div>
-                  </div>
-                </Reveal>
+                  </TiltSpotlightCard>
+                </SpringItem>
               ))}
-            </div>
+            </SpringStagger>
           </div>
         </section>
 

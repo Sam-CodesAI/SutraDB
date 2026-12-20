@@ -281,6 +281,48 @@ body {
   box-shadow: var(--specular-top), var(--specular-shadow);
 }
 
+/* Metallic silver -> cyan specular gradient for Hero focal headline phrase */
+.text-specular-gradient {
+  background: linear-gradient(125deg, #F3F7FC 0%, #B8EDF5 46%, #64D8E8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+html.light .text-specular-gradient {
+  background: linear-gradient(125deg, #0B1220 0%, #0E7490 58%, #0284C7 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Volumetric top light cone inside Hero backdrop */
+.hero-light-cone {
+  background:
+    radial-gradient(ellipse 68% 48% at 50% -6%, rgba(100, 216, 232, 0.14), transparent 70%),
+    conic-gradient(
+      from 180deg at 50% -18%,
+      transparent 132deg,
+      rgba(100, 216, 232, 0.08) 166deg,
+      rgba(154, 140, 255, 0.06) 196deg,
+      transparent 230deg
+    );
+  filter: blur(22px);
+}
+
+html.light .hero-light-cone {
+  background:
+    radial-gradient(ellipse 66% 46% at 50% -6%, rgba(14, 116, 144, 0.11), transparent 70%),
+    conic-gradient(
+      from 180deg at 50% -18%,
+      transparent 136deg,
+      rgba(14, 116, 144, 0.06) 170deg,
+      rgba(109, 40, 217, 0.04) 196deg,
+      transparent 226deg
+    );
+  filter: blur(22px);
+}
+
 /* Pointer-tracking spotlight surface overlay using --mx / --my CSS variables */
 .spotlight-card {
   position: relative;

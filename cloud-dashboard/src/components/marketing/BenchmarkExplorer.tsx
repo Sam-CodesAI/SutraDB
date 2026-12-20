@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import { ExternalLink, Info } from "lucide-react";
+import { AnimatedMetric, SlidingTabPill } from "@/components/motion";
 import { StatusPill } from "@/components/ui/StatusPill";
 
 type MetricTabId = "filter5" | "filter1" | "cold" | "hybrid";
@@ -450,13 +452,65 @@ const METRIC_TABS: readonly { id: MetricTabId; label: string }[] = [
 ];
 
 export function BenchmarkExplorer() {
+  const reduced = useReducedMotion();
   const [scale, setScale] = useState<ScaleId>("full");
   const [metric, setMetric] = useState<MetricTabId>("filter5");
 
   const active = DATA[scale][metric];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
+      {/* Living Benchmarks Highlight Strip (verified 2026-12-20 v6.3.0 / 6d6577e) */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
+          <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--brand)]">
+            <AnimatedMetric value={0.372} decimals={3} suffix=" ms" />
+          </div>
+          <div className="mt-1 text-xs font-medium text-[var(--text)]">
+            5%-Filtered FP32 P50
+          </div>
+          <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
+            50K × 768d · 100.00% R@10
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
+          <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--amber)]">
+            <AnimatedMetric value={63.2} decimals={1} suffix="×" />
+          </div>
+          <div className="mt-1 text-xs font-medium text-[var(--text)]">
+            Faster vs. v6.2.0
+          </div>
+          <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
+            23.496 ms → 0.372 ms P50
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
+          <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--success)]">
+            <AnimatedMetric value={100.0} decimals={1} suffix="%" />
+          </div>
+          <div className="mt-1 text-xs font-medium text-[var(--text)]">
+            Hybrid Agent Hit@1
+          </div>
+          <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
+            2.5K × 384d · 0.356 ms P50
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
+          <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--text)]">
+            <AnimatedMetric value={49.4} decimals={1} suffix=" ms" />
+          </div>
+          <div className="mt-1 text-xs font-medium text-[var(--text)]">
+            Cold BQ Restart
+          </div>
+          <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
+            FP32: 55.5 ms · 142.4 MiB RSS
+          </p>
+        </div>
+      </div>
+
       {/* Controls Row */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div
@@ -473,13 +527,19 @@ export function BenchmarkExplorer() {
                 role="tab"
                 aria-selected={isSelected}
                 onClick={() => setMetric(tab.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`relative rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   isSelected
-                    ? "border border-[var(--brand)]/35 bg-[var(--brand)]/12 text-[var(--brand)]"
-                    : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text)]"
+                    ? "text-[var(--brand)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text)]"
                 }`}
               >
-                {tab.label}
+                {isSelected && (
+                  <SlidingTabPill
+                    layoutId="bench-metric-pill"
+                    className="border border-[var(--brand)]/35 bg-[var(--brand)]/12"
+                  />
+                )}
+                <span className="relative z-10">{tab.label}</span>
               </button>
             );
           })}
@@ -495,25 +555,37 @@ export function BenchmarkExplorer() {
               type="button"
               aria-pressed={scale === "full"}
               onClick={() => setScale("full")}
-              className={`rounded-lg px-2.5 py-1 transition-colors cursor-pointer ${
+              className={`relative rounded-lg px-2.5 py-1 transition-colors cursor-pointer ${
                 scale === "full"
-                  ? "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--line-strong)]"
-                  : "border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
+                  ? "text-[var(--text)]"
+                  : "text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
               }`}
             >
-              full (50K×768d)
+              {scale === "full" && (
+                <SlidingTabPill
+                  layoutId="bench-scale-pill"
+                  className="border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                />
+              )}
+              <span className="relative z-10">full (50K×768d)</span>
             </button>
             <button
               type="button"
               aria-pressed={scale === "quick"}
               onClick={() => setScale("quick")}
-              className={`rounded-lg px-2.5 py-1 transition-colors cursor-pointer ${
+              className={`relative rounded-lg px-2.5 py-1 transition-colors cursor-pointer ${
                 scale === "quick"
-                  ? "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--line-strong)]"
-                  : "border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
+                  ? "text-[var(--text)]"
+                  : "text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
               }`}
             >
-              quick (10K×384d)
+              {scale === "quick" && (
+                <SlidingTabPill
+                  layoutId="bench-scale-pill"
+                  className="border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                />
+              )}
+              <span className="relative z-10">quick (10K×384d)</span>
             </button>
           </div>
         </div>
@@ -556,9 +628,15 @@ export function BenchmarkExplorer() {
                   </div>
 
                   <div className="h-2 w-full overflow-hidden rounded-full border border-[var(--line)] bg-[var(--canvas)]">
-                    <div
-                      className={`h-full w-full origin-left rounded-full transition-transform duration-500 ease-out motion-reduce:transition-none ${barColor}`}
-                      style={{ transform: `scaleX(${ratio})` }}
+                    <motion.div
+                      initial={reduced ? false : { scaleX: 0 }}
+                      animate={{ scaleX: ratio }}
+                      transition={
+                        reduced
+                          ? { duration: 0 }
+                          : { type: "spring", stiffness: 210, damping: 28, mass: 0.7 }
+                      }
+                      className={`h-full w-full origin-left rounded-full ${barColor}`}
                     />
                   </div>
 

@@ -1,11 +1,13 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import { Clock, Database, Search, Sparkles, Tag } from "lucide-react";
+import { SlidingTabPill } from "@/components/motion";
 import { StatusPill } from "@/components/ui/StatusPill";
 
 type SignalMode = "dense" | "bm25" | "decay";
-type PresetId = "exact-id" | "deploy-region" | "expired-notes";
+export type PresetId = "exact-id" | "deploy-region" | "expired-notes";
 
 interface DemoRecord {
   id: string;
@@ -181,7 +183,12 @@ function computeScore(record: DemoRecord, enabled: Record<SignalMode, boolean>):
   return Math.min(0.99, Math.max(0.05, decayed));
 }
 
-export function ProductConsolePreview() {
+export interface ProductConsolePreviewProps {
+  onPresetSelect?: (presetId: PresetId) => void;
+}
+
+export function ProductConsolePreview({ onPresetSelect }: ProductConsolePreviewProps = {}) {
+  const reduced = useReducedMotion();
   const [presetId, setPresetId] = useState<PresetId>("exact-id");
   const [signals, setSignals] = useState<Record<SignalMode, boolean>>({
     dense: true,
@@ -189,7 +196,39 @@ export function ProductConsolePreview() {
     decay: true,
   });
 
+  // Brief live typing reveal on initial mount only; cancels if user switches presets
+  const initialQuery = PRESETS[0].query;
+  const [typedLength, setTypedLength] = useState<number>(initialQuery.length);
+  const [hasTypedOnce, setHasTypedOnce] = useState(false);
+  const typingCancelledRef = useRef(false);
+
+  useEffect(() => {
+    if (reduced || hasTypedOnce || typingCancelledRef.current) return;
+    let cursor = 0;
+    const step = window.setInterval(() => {
+      if (typingCancelledRef.current) {
+        window.clearInterval(step);
+        return;
+      }
+      cursor += 1;
+      setTypedLength(cursor);
+      if (cursor >= initialQuery.length) {
+        window.clearInterval(step);
+        setHasTypedOnce(true);
+      }
+    }, 34);
+    const kick = window.setTimeout(() => {
+      if (!typingCancelledRef.current) setTypedLength(1);
+    }, 120);
+    return () => {
+      window.clearInterval(step);
+      window.clearTimeout(kick);
+    };
+  }, [reduced, hasTypedOnce, initialQuery.length]);
+
   const preset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0];
+  const isTyping = !reduced && presetId === "exact-id" && !hasTypedOnce;
+  const displayedQuery = isTyping ? preset.query.slice(0, typedLength) : preset.query;
 
   const ranked = useMemo(() => {
     return preset.records
@@ -204,6 +243,14 @@ export function ProductConsolePreview() {
       });
   }, [preset, signals]);
 
+  const handleSelectPreset = (nextId: PresetId) => {
+    typingCancelledRef.current = true;
+    setHasTypedOnce(true);
+    setTypedLength(PRESETS[0].query.length);
+    setPresetId(nextId);
+    onPresetSelect?.(nextId);
+  };
+
   const toggleSignal = (mode: SignalMode) => {
     setSignals((prev) => {
       const next = { ...prev, [mode]: !prev[mode] };
@@ -212,14 +259,15 @@ export function ProductConsolePreview() {
       }
       return next;
     });
+    onPresetSelect?.(presetId);
   };
 
   return (
-    <div className="border-beam specular-top rounded-2xl bg-[var(--canvas-raised)]">
+    <div className="border-beam specular-top rounded-2xl bg-[var(--canvas-raised)]/92 backdrop-blur-md">
       {/* Inner wrapper holds overflow-hidden so .border-beam::before is never clipped */}
       <div className="overflow-hidden rounded-[inherit]">
         {/* Window Chrome */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-1)] px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-1)]/90 px-4 py-2.5">
           <div className="flex items-center gap-2 min-w-0">
             <div className="flex items-center gap-1.5 shrink-0" aria-hidden="true">
               <span className="h-2.5 w-2.5 rounded-full bg-[var(--line-strong)]" />
@@ -237,34 +285,52 @@ export function ProductConsolePreview() {
           </StatusPill>
         </div>
 
-        {/* Preset Query Tabs */}
-        <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--line)] bg-[var(--canvas)]/70 px-3 py-2">
+        {/* Preset Query Tabs with shared layoutId glass pill */}
+        <div
+          role="tablist"
+          aria-label="Demo query presets"
+          className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--line)] bg-[var(--canvas)]/70 px-3 py-2"
+        >
           {PRESETS.map((item) => {
             const active = item.id === presetId;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setPresetId(item.id)}
-                className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleSelectPreset(item.id)}
+                className={`relative rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? "border-[var(--brand)]/40 bg-[var(--brand)]/12 text-[var(--brand)]"
-                    : "border-transparent text-[var(--text-tertiary)] hover:bg-[var(--surface-1)] hover:text-[var(--text-secondary)]"
+                    ? "text-[var(--brand)]"
+                    : "text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
                 }`}
               >
-                {item.label}
+                {active && (
+                  <SlidingTabPill
+                    layoutId="console-preset-pill"
+                    className="border border-[var(--brand)]/40 bg-[var(--brand)]/12"
+                  />
+                )}
+                <span className="relative z-10">{item.label}</span>
               </button>
             );
           })}
         </div>
 
         {/* Query Bar + Signal Mode Pills */}
-        <div className="space-y-3 border-b border-[var(--line)] bg-[var(--canvas)] p-4">
+        <div className="space-y-3 border-b border-[var(--line)] bg-[var(--canvas)]/88 p-4">
           <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line-strong)] bg-[var(--surface-1)] px-3 py-2.5">
             <div className="flex min-w-0 items-center gap-2">
               <Search className="h-3.5 w-3.5 shrink-0 text-[var(--brand)]" aria-hidden="true" />
               <span className="truncate font-mono text-xs text-[var(--text)]">
-                {preset.query}
+                {displayedQuery}
+                {isTyping && (
+                  <span
+                    aria-hidden="true"
+                    className="ml-0.5 inline-block h-3.5 w-[2px] align-middle bg-[var(--brand)] animate-pulse"
+                  />
+                )}
               </span>
             </div>
             <span className="shrink-0 rounded-md border border-[var(--success)]/30 bg-[var(--success)]/10 px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold text-[var(--success)]">
@@ -306,20 +372,22 @@ export function ProductConsolePreview() {
         </div>
 
         {/* Ranked Memory Results */}
-        <div className="divide-y divide-[var(--line)] bg-[var(--canvas-raised)]">
+        <div className="divide-y divide-[var(--line)] bg-[var(--canvas-raised)]/95">
           {ranked.map(({ record, score }, index) => {
             const isExpired = record.status === "expired";
-            const pct = isExpired ? 0 : Math.round(score * 100);
+            const ratio = isExpired ? 0 : Math.max(0.04, Math.min(1, score));
             const barColor =
               index === 0 && !isExpired
                 ? "bg-[var(--brand)]"
                 : record.status === "superseded"
                   ? "bg-[var(--text-tertiary)]"
-                  : "bg-[var(--violet)]/80";
+                  : "bg-[var(--violet)]/85";
 
             return (
-              <div
+              <motion.div
                 key={record.id}
+                layout={!reduced}
+                transition={{ type: "spring", stiffness: 360, damping: 32 }}
                 className={`p-3.5 transition-opacity duration-200 ${
                   isExpired ? "opacity-55 bg-[var(--canvas)]/50" : ""
                 }`}
@@ -386,19 +454,25 @@ export function ProductConsolePreview() {
                     className="h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-[var(--surface-2)]"
                     aria-hidden="true"
                   >
-                    <div
-                      className={`h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none ${barColor}`}
-                      style={{ width: `${pct}%` }}
+                    <motion.div
+                      initial={false}
+                      animate={{ scaleX: ratio }}
+                      transition={
+                        reduced
+                          ? { duration: 0 }
+                          : { type: "spring", stiffness: 260, damping: 28 }
+                      }
+                      className={`h-full w-full origin-left rounded-full ${barColor}`}
                     />
                   </div>
                 </div>
-              </div>
+              </motion.div>
             );
           })}
         </div>
 
         {/* Footer Pipeline Mini-Indicator */}
-        <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--surface-1)]/65 px-4 py-2 font-mono text-[10px] text-[var(--text-tertiary)]">
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--surface-1)]/75 px-4 py-2 font-mono text-[10px] text-[var(--text-tertiary)]">
           <span className="inline-flex items-center gap-1.5 truncate">
             <Sparkles className="h-3 w-3 shrink-0 text-[var(--brand)]" aria-hidden="true" />
             <span className="truncate">

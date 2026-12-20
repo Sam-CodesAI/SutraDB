@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowDown, CheckCircle2, Clock, FileText, GitMerge, Sparkles } from "lucide-react";
+import { SlidingTabPill } from "@/components/motion";
 import { StatusPill } from "@/components/ui/StatusPill";
 
 type PipelineMode = "vector" | "hybrid" | "decay";
@@ -67,6 +69,7 @@ const MODES: readonly ModeOutcome[] = [
 ];
 
 export function RetrievalFlow() {
+  const reduced = useReducedMotion();
   const [mode, setMode] = useState<PipelineMode>("decay");
   const outcome = MODES.find((m) => m.id === mode) ?? MODES[2];
 
@@ -93,13 +96,19 @@ export function RetrievalFlow() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => setMode(item.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`relative rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   active
-                    ? "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--line-strong)]"
-                    : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text)]"
+                    ? "text-[var(--text)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text)]"
                 }`}
               >
-                {item.label}
+                {active && (
+                  <SlidingTabPill
+                    layoutId="retrieval-mode-pill"
+                    className="border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                  />
+                )}
+                <span className="relative z-10">{item.label}</span>
               </button>
             );
           })}
@@ -346,49 +355,64 @@ export function RetrievalFlow() {
         </div>
 
         {/* Concrete Flipped Outcome Card */}
-        <div className="mt-6 grid grid-cols-1 gap-4 border-t border-[var(--line)] pt-5 lg:grid-cols-12 lg:items-center">
-          <div className="lg:col-span-6 space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-xs font-semibold text-[var(--text)]">
-                Top Result: {outcome.topId}
-              </span>
-              <StatusPill tone={outcome.topBadgeTone} dot>
-                {outcome.topBadge}
-              </StatusPill>
-            </div>
-            <p className="text-sm font-medium text-[var(--text)]">{outcome.topText}</p>
-            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{outcome.reason}</p>
-          </div>
-
-          <div className="lg:col-span-6 divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
-            {outcome.rows.map((row, idx) => (
-              <div
-                key={row.id}
-                className={`flex items-center justify-between gap-3 px-3.5 py-2 font-mono text-[11px] ${
-                  row.active ? "bg-[var(--success)]/8" : ""
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span className="tabular-nums text-[var(--text-tertiary)]">#{idx + 1}</span>
-                  <span className="truncate font-medium text-[var(--text)]">{row.id}</span>
-                  <span className="hidden sm:inline truncate text-[var(--text-tertiary)]">
-                    {row.tag}
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-3 tabular-nums">
-                  <span className="text-[var(--text-tertiary)]">{row.age}</span>
-                  <span
-                    className={`font-semibold ${
-                      row.active ? "text-[var(--success)]" : "text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {row.score}
-                  </span>
-                </div>
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={outcome.id}
+            initial={reduced ? false : { opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? undefined : { opacity: 0, y: -6 }}
+            transition={
+              reduced
+                ? { duration: 0 }
+                : { duration: 0.24, ease: [0.22, 1, 0.36, 1] }
+            }
+            className="mt-6 grid grid-cols-1 gap-4 border-t border-[var(--line)] pt-5 lg:grid-cols-12 lg:items-center"
+          >
+            <div className="lg:col-span-6 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-xs font-semibold text-[var(--text)]">
+                  Top Result: {outcome.topId}
+                </span>
+                <StatusPill tone={outcome.topBadgeTone} dot>
+                  {outcome.topBadge}
+                </StatusPill>
               </div>
-            ))}
-          </div>
-        </div>
+              <p className="text-sm font-medium text-[var(--text)]">{outcome.topText}</p>
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                {outcome.reason}
+              </p>
+            </div>
+
+            <div className="lg:col-span-6 divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
+              {outcome.rows.map((row, idx) => (
+                <div
+                  key={row.id}
+                  className={`flex items-center justify-between gap-3 px-3.5 py-2 font-mono text-[11px] ${
+                    row.active ? "bg-[var(--success)]/8" : ""
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="tabular-nums text-[var(--text-tertiary)]">#{idx + 1}</span>
+                    <span className="truncate font-medium text-[var(--text)]">{row.id}</span>
+                    <span className="hidden sm:inline truncate text-[var(--text-tertiary)]">
+                      {row.tag}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3 tabular-nums">
+                    <span className="text-[var(--text-tertiary)]">{row.age}</span>
+                    <span
+                      className={`font-semibold ${
+                        row.active ? "text-[var(--success)]" : "text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {row.score}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </motion.div>
+        </AnimatePresence>
       </div>
     </div>
   );

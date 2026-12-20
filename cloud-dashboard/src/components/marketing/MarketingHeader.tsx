@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { ArrowRight, ExternalLink, Menu } from "lucide-react";
 import { SutraLogo } from "@/components/SutraLogo";
 import { MobileNavDrawer, type NavItem } from "@/components/marketing/MobileNavDrawer";
+import { ScrollProgressBar } from "@/components/motion";
 import { PrimaryButton, SecondaryButton } from "@/components/ui";
 
 const NAV_ITEMS: readonly NavItem[] = [
@@ -25,7 +26,7 @@ export function MarketingHeader() {
 
   useEffect(() => {
     const onScroll = () => {
-      setScrolled(window.scrollY > 12);
+      setScrolled(window.scrollY > 18);
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
@@ -34,13 +35,19 @@ export function MarketingHeader() {
   return (
     <>
       <header
-        className={`sticky top-0 z-40 transition-all duration-200 ${
+        className={`sticky top-0 z-40 transition-all duration-300 ${
           scrolled
-            ? "border-b border-[var(--line-strong)] bg-[var(--canvas)]/88 backdrop-blur-xl shadow-lg shadow-black/25"
+            ? "px-3 pt-2.5 sm:px-4"
             : "border-b border-[var(--line)] bg-[var(--canvas)]/72 backdrop-blur-md"
         }`}
       >
-        <div className="mx-auto flex h-16 max-w-[1240px] items-center justify-between gap-4 px-4 sm:px-6">
+        <div
+          className={`relative mx-auto flex h-16 max-w-[1240px] items-center justify-between gap-4 px-4 transition-all duration-300 sm:px-6 ${
+            scrolled
+              ? "overflow-hidden rounded-2xl border border-[var(--line-strong)] bg-[var(--canvas)]/78 backdrop-blur-xl shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_16px_44px_-18px_rgba(0,0,0,0.62)]"
+              : ""
+          }`}
+        >
           {/* Left: Brand Mark */}
           <Link
             href="/"
@@ -122,6 +129,8 @@ export function MarketingHeader() {
               <Menu className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+
+          <ScrollProgressBar />
         </div>
       </header>
 
