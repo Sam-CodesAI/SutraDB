@@ -1,9 +1,35 @@
 interface SutraLogoProps {
   size?: number;
   className?: string;
+  tone?: "brand" | "amber";
 }
 
-export function SutraLogo({ size = 32, className = "" }: SutraLogoProps) {
+function getLogoPalette(tone: "brand" | "amber") {
+  if (tone === "amber") {
+    return {
+      hexFill: "#111114",
+      hexStroke: "#27272A",
+      thread: "#F59E0B",
+      bridge: "#FDE68A",
+      nodeBg: "#09090B",
+    };
+  }
+  return {
+    hexFill: "var(--surface-1)",
+    hexStroke: "var(--line-strong)",
+    thread: "var(--brand)",
+    bridge: "#CCF6FC",
+    nodeBg: "var(--canvas)",
+  };
+}
+
+export function SutraLogo({
+  size = 32,
+  className = "",
+  tone = "brand",
+}: SutraLogoProps) {
+  const c = getLogoPalette(tone);
+
   return (
     <svg
       width={size}
@@ -16,15 +42,15 @@ export function SutraLogo({ size = 32, className = "" }: SutraLogoProps) {
     >
       <polygon
         points="118,50 158,73 158,119 118,142 78,119 78,73"
-        fill="#111114"
-        stroke="#27272A"
+        fill={c.hexFill}
+        stroke={c.hexStroke}
         strokeWidth="1.5"
         strokeLinejoin="round"
       />
       <path
         d="M 140 72 L 106 72 C 92 72 92 96 108 96 L 128 96 C 144 96 144 120 130 120 L 96 120"
         fill="none"
-        stroke="#F59E0B"
+        stroke={c.thread}
         strokeWidth="6.5"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -32,7 +58,7 @@ export function SutraLogo({ size = 32, className = "" }: SutraLogoProps) {
       <path
         d="M 108 96 L 128 96"
         fill="none"
-        stroke="#FDE68A"
+        stroke={c.bridge}
         strokeWidth="2"
         strokeLinecap="round"
       />
@@ -40,24 +66,24 @@ export function SutraLogo({ size = 32, className = "" }: SutraLogoProps) {
         cx="140"
         cy="72"
         r="5.5"
-        fill="#09090B"
-        stroke="#F59E0B"
+        fill={c.nodeBg}
+        stroke={c.thread}
         strokeWidth="2.5"
       />
       <circle
         cx="118"
         cy="96"
         r="6.5"
-        fill="#F59E0B"
-        stroke="#09090B"
+        fill={c.thread}
+        stroke={c.nodeBg}
         strokeWidth="2"
       />
       <circle
         cx="96"
         cy="120"
         r="5.5"
-        fill="#09090B"
-        stroke="#F59E0B"
+        fill={c.nodeBg}
+        stroke={c.thread}
         strokeWidth="2.5"
       />
     </svg>
@@ -68,6 +94,7 @@ interface SutraLoaderProps {
   label?: string;
   size?: "sm" | "md" | "lg";
   className?: string;
+  tone?: "brand" | "amber";
 }
 
 const LOADER_SIZES: Record<NonNullable<SutraLoaderProps["size"]>, number> = {
@@ -80,8 +107,10 @@ export function SutraLoader({
   label = "Loading SutraDB Cloud...",
   size = "md",
   className = "",
+  tone = "brand",
 }: SutraLoaderProps) {
   const px = LOADER_SIZES[size];
+  const c = getLogoPalette(tone);
 
   return (
     <div
@@ -99,8 +128,8 @@ export function SutraLoader({
       >
         <polygon
           points="118,50 158,73 158,119 118,142 78,119 78,73"
-          fill="#111114"
-          stroke="#27272A"
+          fill={c.hexFill}
+          stroke={c.hexStroke}
           strokeWidth="1.5"
           strokeLinejoin="round"
         />
@@ -109,18 +138,18 @@ export function SutraLoader({
         <path
           d="M 140 72 L 106 72 C 92 72 92 96 108 96 L 128 96 C 144 96 144 120 130 120 L 96 120"
           fill="none"
-          stroke="#F59E0B"
-          strokeOpacity="0.25"
+          stroke={c.thread}
+          strokeOpacity="0.24"
           strokeWidth="6.5"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
 
-        {/* Animated Saffron Pulse Traveling Along S-Thread */}
+        {/* Animated Signal Pulse Along S-Thread */}
         <path
           d="M 140 72 L 106 72 C 92 72 92 96 108 96 L 128 96 C 144 96 144 120 130 120 L 96 120"
           fill="none"
-          stroke="#F59E0B"
+          stroke={c.thread}
           strokeWidth="6.5"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -131,7 +160,7 @@ export function SutraLoader({
         <path
           d="M 108 96 L 128 96"
           fill="none"
-          stroke="#FDE68A"
+          stroke={c.bridge}
           strokeWidth="2"
           strokeLinecap="round"
         />
@@ -141,8 +170,8 @@ export function SutraLoader({
           cx="140"
           cy="72"
           r="5.5"
-          fill="#09090B"
-          stroke="#F59E0B"
+          fill={c.nodeBg}
+          stroke={c.thread}
           strokeWidth="2.5"
           className="sutra-node-seq-1"
         />
@@ -150,8 +179,8 @@ export function SutraLoader({
           cx="118"
           cy="96"
           r="6.5"
-          fill="#F59E0B"
-          stroke="#09090B"
+          fill={c.thread}
+          stroke={c.nodeBg}
           strokeWidth="2"
           className="sutra-node-seq-2"
         />
@@ -159,15 +188,15 @@ export function SutraLoader({
           cx="96"
           cy="120"
           r="5.5"
-          fill="#09090B"
-          stroke="#F59E0B"
+          fill={c.nodeBg}
+          stroke={c.thread}
           strokeWidth="2.5"
           className="sutra-node-seq-3"
         />
       </svg>
 
       {label && (
-        <span className="font-mono text-xs text-[#A1A1AA]">{label}</span>
+        <span className="font-mono text-xs text-[var(--text-secondary)]">{label}</span>
       )}
     </div>
   );

@@ -19,23 +19,23 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL("https://sutradb-cloud.vercel.app"),
   title: {
-    default: "SutraDB Cloud — Hybrid Vector + BM25 Search at 32× Less RAM",
+    default: "SutraDB Cloud — Memory Infrastructure for AI Applications",
     template: "%s · SutraDB Cloud",
   },
   description:
-    "Managed Rust hybrid vector + BM25 database with 0.18ms RoaringBitmap filtering, Time-Decay RRF, 32× BQ-HNSW compression, and Cloudflare R2 durability.",
+    "Hybrid vector and BM25 retrieval, time-aware ranking, and durable agent memory—0.197 ms 1%-filtered and 0.372 ms 5%-filtered on 50K × 768d, local or managed cloud.",
   openGraph: {
-    title: "SutraDB Cloud — Hybrid Vector + BM25 Search at 32× Less RAM",
+    title: "SutraDB Cloud — Memory Infrastructure for AI Applications",
     description:
-      "Provision an isolated namespace in seconds. Sub-millisecond filtered hybrid search backed by Rust SIMD and Cloudflare R2 WAL durability.",
+      "Provision an isolated namespace in seconds. Sub-millisecond filtered hybrid search backed by Rust SIMD, TTL/superseding, and Cloudflare R2 durability.",
     siteName: "SutraDB Cloud",
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
-    title: "SutraDB Cloud — Hybrid Vector + BM25 Search at 32× Less RAM",
+    title: "SutraDB Cloud — Memory Infrastructure for AI Applications",
     description:
-      "0.18ms 1%-filtered hybrid retrieval, Time-Decay RRF, and Cloudflare R2 durability.",
+      "0.372 ms 5%-filtered hybrid retrieval, 100% Hybrid Hit@1, Time-Decay RRF, and Cloudflare R2 durability.",
   },
 };
 
@@ -51,7 +51,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
-      <body className="min-h-full bg-[#09090B] text-[#FAFAFA] font-sans flex flex-col selection:bg-[#F59E0B]/30 selection:text-[#FAFAFA]">
+      <body className="min-h-full bg-[var(--canvas)] text-[var(--text)] font-sans flex flex-col selection:bg-[var(--brand)]/25 selection:text-[var(--text)]">
         <ThemeProvider>
           <ToastProvider>{children}</ToastProvider>
         </ThemeProvider>

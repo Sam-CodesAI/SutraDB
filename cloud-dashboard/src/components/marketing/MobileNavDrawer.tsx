@@ -25,6 +25,7 @@ export function MobileNavDrawer({
   playgroundUrl,
 }: MobileNavDrawerProps) {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -40,6 +41,22 @@ export function MobileNavDrawer({
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === "Tab" && panelRef.current) {
+        const focusables = panelRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -57,18 +74,20 @@ export function MobileNavDrawer({
       aria-modal="true"
       aria-label="Site navigation"
       aria-hidden={!open}
+      inert={!open}
       className={`fixed inset-0 z-50 md:hidden transition-opacity duration-300 ${
         open ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"
       }`}
     >
       <div
-        className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+        className="fixed inset-0 bg-[var(--dialog-backdrop)] backdrop-blur-sm"
         onClick={onClose}
         aria-hidden="true"
       />
 
       <div
-        className={`fixed inset-y-0 right-0 flex w-full max-w-[320px] flex-col border-l border-[var(--line-strong)] bg-[var(--canvas-raised)] shadow-2xl shadow-black/70 transition-transform duration-300 ease-out motion-reduce:transition-none ${
+        ref={panelRef}
+        className={`fixed inset-y-0 right-0 flex w-full max-w-[320px] flex-col border-l border-[var(--line-strong)] bg-[var(--canvas-raised)] shadow-2xl shadow-black/50 transition-transform duration-300 ease-out motion-reduce:transition-none ${
           open ? "translate-x-0" : "translate-x-full"
         }`}
       >

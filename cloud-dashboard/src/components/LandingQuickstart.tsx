@@ -111,9 +111,9 @@ export function LandingQuickstart() {
   }, []);
 
   return (
-    <div className="min-w-0 max-w-full rounded-xl border border-white/[0.1] bg-[#111114] shadow-2xl shadow-black/70 overflow-hidden">
+    <div className="min-w-0 max-w-full rounded-2xl border border-[var(--line)] bg-[var(--canvas-raised)] overflow-hidden">
       {/* Tab Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0D0D10] px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-1)] px-3 py-2">
         <div
           role="tablist"
           aria-label="Quickstart language"
@@ -131,10 +131,10 @@ export function LandingQuickstart() {
                 aria-controls={`qs-panel-${tab.id}`}
                 onClick={() => setActiveId(tab.id)}
                 onKeyDown={(e) => onKeyDown(e, idx)}
-                className={`rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`rounded-lg px-2.5 py-1 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? "border border-[#F59E0B]/40 bg-[#F59E0B]/15 text-[#F59E0B]"
-                    : "border border-transparent text-[#A1A1AA] hover:bg-[#18181C] hover:text-[#FAFAFA]"
+                    ? "border border-[var(--brand)]/40 bg-[var(--brand)]/12 text-[var(--brand)]"
+                    : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
                 }`}
               >
                 {tab.label}
@@ -147,19 +147,19 @@ export function LandingQuickstart() {
           value={current.code}
           label="Copy"
           ariaLabel={`Copy ${current.label} quickstart snippet`}
-          className="py-1 px-2 text-[11px] shrink-0"
+          className="py-1 px-2 text-[11px] shrink-0 !border-[var(--line)] !bg-[var(--surface-2)] !text-[var(--text)] hover:!border-[var(--line-strong)] hover:!bg-[var(--surface-3)]"
         />
       </div>
 
       {/* Install Command Strip */}
-      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#09090B]/80 px-4 py-2">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--canvas)]/85 px-4 py-2">
         <div className="flex items-center gap-2 min-w-0">
-          <Terminal className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
-          <code className="truncate font-mono text-[11px] text-[#FAFAFA]">
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--brand)]" aria-hidden="true" />
+          <code className="truncate font-mono text-[11px] text-[var(--text)]">
             {current.installCmd}
           </code>
         </div>
-        <span className="hidden sm:inline font-mono text-[10px] text-[#71717A] shrink-0">
+        <span className="hidden sm:inline font-mono text-[10px] text-[var(--text-tertiary)] shrink-0">
           {current.filename}
         </span>
       </div>
@@ -169,9 +169,9 @@ export function LandingQuickstart() {
         role="tabpanel"
         id={`qs-panel-${current.id}`}
         aria-labelledby={`qs-tab-${current.id}`}
-        className="w-full max-w-full overflow-x-auto bg-[#09090B]"
+        className="w-full max-w-full overflow-x-auto bg-[var(--canvas)]"
       >
-        <pre className="w-max min-w-full p-4 sm:p-5 font-mono text-xs leading-relaxed text-[#FAFAFA]">
+        <pre className="w-max min-w-full p-4 sm:p-5 font-mono text-xs leading-relaxed text-[var(--text)]">
           <code>{current.code}</code>
         </pre>
       </div>

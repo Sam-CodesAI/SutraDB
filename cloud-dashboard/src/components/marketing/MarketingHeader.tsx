@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { ArrowRight, ExternalLink, Menu } from "lucide-react";
 import { SutraLogo } from "@/components/SutraLogo";
 import { MobileNavDrawer, type NavItem } from "@/components/marketing/MobileNavDrawer";
@@ -18,6 +19,7 @@ const NAV_ITEMS: readonly NavItem[] = [
 const PLAYGROUND_URL = "https://sutradb-playground.onrender.com";
 
 export function MarketingHeader() {
+  const pathname = usePathname();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
@@ -57,15 +59,31 @@ export function MarketingHeader() {
 
           {/* Center: Desktop Nav */}
           <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-1">
-            {NAV_ITEMS.map((item) => (
-              <Link
-                key={item.href}
-                href={item.href}
-                className="rounded-[9px] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text)] whitespace-nowrap"
-              >
-                {item.label}
-              </Link>
-            ))}
+            {NAV_ITEMS.map((item) => {
+              const isRouteActive =
+                !item.href.startsWith("/#") &&
+                (pathname === item.href || pathname.startsWith(`${item.href}/`));
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  aria-current={isRouteActive ? "page" : undefined}
+                  className={`relative rounded-[9px] px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    isRouteActive
+                      ? "bg-[var(--brand)]/10 text-[var(--brand)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  {isRouteActive && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-3 -bottom-[13px] h-[2px] rounded-full bg-[var(--brand)]"
+                    />
+                  )}
+                </Link>
+              );
+            })}
           </nav>
 
           {/* Right: Actions + Mobile Drawer Trigger */}

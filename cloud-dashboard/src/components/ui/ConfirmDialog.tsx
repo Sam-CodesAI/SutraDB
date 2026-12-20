@@ -30,6 +30,7 @@ export function ConfirmDialog({
   const titleId = useId();
   const descId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -45,6 +46,22 @@ export function ConfirmDialog({
       if (e.key === "Escape" && !loading) {
         e.preventDefault();
         onCancel();
+        return;
+      }
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -60,8 +77,8 @@ export function ConfirmDialog({
 
   const confirmClasses =
     tone === "danger"
-      ? "bg-[var(--danger)] text-[#190509] hover:opacity-90"
-      : "bg-[var(--brand)] text-[var(--canvas)] hover:bg-[var(--brand-strong)]";
+      ? "bg-[var(--danger)] text-[var(--on-danger)] hover:opacity-90"
+      : "btn-primary-brand bg-[var(--brand)] text-[var(--canvas)] hover:bg-[var(--brand-strong)]";
 
   return (
     <div
@@ -72,12 +89,15 @@ export function ConfirmDialog({
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
     >
       <div
-        className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+        className="fixed inset-0 bg-[var(--dialog-backdrop)] backdrop-blur-sm"
         onClick={loading ? undefined : onCancel}
         aria-hidden="true"
       />
 
-      <div className="relative z-10 w-full max-w-md rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-3)] p-6 shadow-2xl shadow-black/60">
+      <div
+        ref={dialogRef}
+        className="relative z-10 w-full max-w-md rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-3)] p-6 shadow-2xl shadow-black/50"
+      >
         <button
           type="button"
           onClick={onCancel}

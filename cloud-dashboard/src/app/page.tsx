@@ -3,20 +3,38 @@ import {
   ArrowRight,
   Award,
   Check,
-  Clock,
+  ChevronRight,
   Cloud,
+  Code2,
+  Cpu,
+  Database,
   ExternalLink,
   Filter,
   GitMerge,
+  HardDrive,
   KeyRound,
-  Layers,
-  ShieldCheck,
+  Plug,
   Sparkles,
-  Zap,
+  Terminal,
 } from "lucide-react";
 import { LandingFaq } from "@/components/LandingFaq";
 import { LandingQuickstart } from "@/components/LandingQuickstart";
-import { SutraLogo } from "@/components/SutraLogo";
+import {
+  BenchmarkExplorer,
+  MarketingFooter,
+  MarketingHeader,
+  ProductConsolePreview,
+  RetrievalFlow,
+} from "@/components/marketing";
+import {
+  Eyebrow,
+  PrimaryButton,
+  Reveal,
+  SecondaryButton,
+  SectionHeading,
+  StatusPill,
+  SurfaceCard,
+} from "@/components/ui";
 
 export const metadata = {
   openGraph: {
@@ -25,133 +43,133 @@ export const metadata = {
   },
 };
 
-const BENCHMARK_HIGHLIGHTS = [
+const PLAYGROUND_URL = "https://sutradb-playground.onrender.com";
+const GLAMA_URL = "https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB";
+const MCP_URL = "https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp";
+const RELEASE_URL = "https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.3.0";
+
+const WAYS_TO_BUILD = [
   {
-    metric: "0.372 ms",
-    label: "5%-Filtered FP32 HNSW",
-    detail: "0.428 ms P99 · 100.00% R@10 · 63.2× faster than v6.2.0",
-    accent: "text-[#F59E0B]",
+    icon: Cpu,
+    eyebrow: "Embedded Core",
+    tone: "text-[var(--violet)]",
+    title: "Zero-network in-process speed",
+    description:
+      "Import sutradb-core directly in Python, Node.js, or Rust with zero containers, zero background daemons, and mmap LSM persistence.",
+    meta: "PyPI · npm · crates.io · MIT",
   },
   {
-    metric: "0.197 ms",
-    label: "1%-Filtered FP32 HNSW",
-    detail: "100.00% R@10 · vs. 32.204 ms ChromaDB & 1.221 ms Qdrant",
-    accent: "text-[#F59E0B]",
+    icon: Cloud,
+    eyebrow: "SutraDB Cloud",
+    tone: "text-[var(--brand)]",
+    title: "Managed multi-tenant namespaces",
+    description:
+      "Provision SHA-256 Bearer API keys with tenant prefix ACLs, per-key QPS token buckets, short-lived agent credentials, and object-storage durability.",
+    meta: "Free Hobby: 50K docs · 3 collections",
   },
   {
-    metric: "100.0%",
-    label: "Hybrid Agent Memory Hit@1",
-    detail: "100.0% R@5 at 0.356 ms · vs. 20.0% / 48.0% dense-only",
-    accent: "text-[#22C55E]",
-  },
-  {
-    metric: "49.4 ms",
-    label: "Cold Open + 1st Query (BQ)",
-    detail: "142.4 MiB RSS (4.6 MiB heap) · FP32: 55.5 ms / 194.5 MiB",
-    accent: "text-[#FAFAFA]",
+    icon: Plug,
+    eyebrow: "MCP Server",
+    tone: "text-[var(--success)]",
+    title: "Drop-in memory for coding agents",
+    description:
+      "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp for remember, recall, correct, and forget tools locally or on Cloud.",
+    meta: "sutradb-mcp@0.2.1 · Glama Rated A",
   },
 ];
 
-interface LatencyBarRow {
-  label: string;
-  tag: string;
-  valueMs: number;
-  display: string;
-  secondary: string;
-  barPct: number;
-  tone: "amber" | "green" | "muted" | "danger";
-}
-
-const FILTER_5PCT_BARS: LatencyBarRow[] = [
+const CORE_VALUES = [
   {
-    label: "SutraDB v6.3.0 (FP32 HNSW)",
-    tag: "Embedded",
-    valueMs: 0.372,
-    display: "0.372 ms",
-    secondary: "0.428 ms P99 · 100.00% Recall@10",
-    barPct: 2,
-    tone: "amber",
+    title: "Hybrid retrieval",
+    description: "Combine semantic similarity and lexical BM25 relevance in a single query.",
   },
   {
-    label: "Qdrant v1.20.4 (Docker gRPC)",
-    tag: "Client-Server",
-    valueMs: 1.469,
-    display: "1.469 ms",
-    secondary: "3.131 ms P99 · 100.00% Recall@10",
-    barPct: 5,
-    tone: "muted",
+    title: "Persistent agent memory",
+    description: "Store, recall, correct, and expire memories with explicit TTL and superseding controls.",
   },
   {
-    label: "SutraDB v6.2.0 (Previous Baseline)",
-    tag: "Embedded",
-    valueMs: 23.496,
-    display: "23.496 ms",
-    secondary: "25.820 ms P99 · 100.00% Recall@10",
-    barPct: 79,
-    tone: "muted",
+    title: "Time-aware ranking",
+    description: "Bring recent and relevant context forward with exponential, linear, or Gaussian decay.",
   },
   {
-    label: "ChromaDB 1.5.9 (PersistentClient)",
-    tag: "Embedded",
-    valueMs: 29.655,
-    display: "29.655 ms",
-    secondary: "34.376 ms P99 · 99.80% Recall@10",
-    barPct: 100,
-    tone: "muted",
+    title: "Built for developers",
+    description: "Native SDKs for Python, Node.js, Rust, REST HTTP, and the official MCP server.",
   },
 ];
 
-const BENCHMARK_TABLE = [
-  {
-    workload: "5%-Filtered HNSW (50K × 768d)",
-    sutra: "0.372 ms · 100.00% R@10",
-    qdrant: "1.469 ms · 100.00% R@10",
-    chroma: "29.655 ms · 99.80% R@10",
-  },
-  {
-    workload: "1%-Filtered HNSW (50K × 768d)",
-    sutra: "0.197 ms · 100.00% R@10",
-    qdrant: "1.221 ms · 100.00% R@10",
-    chroma: "32.204 ms · 99.60% R@10",
-  },
-  {
-    workload: "Hybrid Agent Memory (2.5K × 384d)",
-    sutra: "100.0% Hit@1 · 0.356 ms",
-    qdrant: "20.0% Hit@1 · 0.973 ms*",
-    chroma: "20.0% Hit@1 · 1.650 ms*",
-  },
-  {
-    workload: "Cold Open + 1st Query (50K × 768d)",
-    sutra: "55.5 ms FP32 / 49.4 ms BQ",
-    qdrant: "914.2 ms (Docker)",
-    chroma: "321.2 ms (SQLite)",
-  },
-];
-
-const PIPELINE_STEPS = [
+const ARCHITECTURE_STAGES = [
   {
     step: "01",
-    title: "Auth & Isolation",
-    detail:
-      "Validate SHA-256 Bearer key, expiration (expires_in_secs), tenant_namespace prefix ACL, and token-bucket 429 limits.",
+    icon: KeyRound,
+    title: "Authenticate & isolate",
+    summary: "SHA-256 Bearer key verification, optional expiry, and strict tenant prefix ACLs.",
+    details:
+      "Keys are hashed with SHA-256 in memory and persisted with metadata only. Optional agent_id and expires_in_secs bound short-lived credentials. Every collection path is enforced under ${tenant_namespace}_ with HTTP 403 on cross-tenant access and token-bucket HTTP 429 rate limiting.",
   },
   {
     step: "02",
-    title: "RoaringBitmap + BQ-HNSW + BM25",
-    detail:
-      "Filter out expired TTL docs and apply 64-bit i64 / ISO-8601 range masks before probing HNSW and WAND-pruned BM25.",
+    icon: Filter,
+    title: "Filter & retrieve",
+    summary: "RoaringBitmap masks, TTL pruning, HNSW / 32× BQ-HNSW, and WAND-pruned BM25.",
+    details:
+      "Expired documents (expires_at <= now) are excluded before scoring and tombstoned during compaction. Metadata supports 64-bit i64 and RFC 3339 / ISO-8601 range B-trees without f64 precision loss. Unknown $ operators fail closed with HTTP 400 Bad Request.",
   },
   {
     step: "03",
-    title: "RRF + Time-Decay",
-    detail:
-      "Fuse dense and lexical ranks with Reciprocal Rank Fusion and optional exponential, linear, or Gaussian recency weights.",
+    icon: GitMerge,
+    title: "Fuse & rank",
+    summary: "Reciprocal Rank Fusion blends dense and lexical ranks plus optional Time-Decay.",
+    details:
+      "RRF merges ranked dense and BM25 lists using configurable rrf_constant and alpha weights (respecting explicit 0.0 modality weights). Optional time_decay multiplies fused scores via exponential, linear, or Gaussian curves; missing timestamps receive a neutral 0.5 factor.",
   },
   {
     step: "04",
-    title: "LSM + R2 / B2 Durability",
-    detail:
-      "Persist rotated SWB2 binary WAL frames, CRC32 tombstones, and object-storage backups behind edge TLS termination.",
+    icon: HardDrive,
+    title: "Persist & recover",
+    summary: "Immutable LSM segments, binary SWB2 WALs, CRC32 tombstones, and R2/B2 sync.",
+    details:
+      "Writes append to CRC32-framed SWB2 WAL files and flush into immutable LSM segments with versioned tombstones. When configured via --features cloud-r2, rotated WALs, segments, and __meta/keys.json sync asynchronously to Cloudflare R2 or Backblaze B2 behind edge TLS termination.",
+  },
+];
+
+const WORKFLOW_STEPS = [
+  { step: "01", title: "Install", detail: "npx -y sutradb-mcp, pip, npm, or cargo" },
+  { step: "02", title: "Create collection", detail: "Choose dimension, cosine metric & WAL" },
+  { step: "03", title: "Upsert memories", detail: "Attach text, metadata, ttl_secs & logical_key" },
+  { step: "04", title: "Query hybrid", detail: "Filter + RRF + Time-Decay in one call" },
+];
+
+const INTEGRATIONS = [
+  {
+    name: "Python",
+    pkg: "sutradb-core==6.3.0",
+    detail: "Embedded PyO3 engine, SutraClient, and zero-dependency Embedder.",
+    href: "https://pypi.org/project/sutradb-core/",
+  },
+  {
+    name: "Node.js / TS",
+    pkg: "sutradb-core@6.3.0",
+    detail: "Native N-API bindings (glibc / node:22-slim), SutraClient, and createEmbedder.",
+    href: "https://www.npmjs.com/package/sutradb-core",
+  },
+  {
+    name: "Rust",
+    pkg: 'sutradb-core = "6.3.0"',
+    detail: "Core LSM, SIMD cosine, HNSW/BQ, and Tonic gRPC + HTTP bridge server.",
+    href: "https://crates.io/crates/sutradb-core",
+  },
+  {
+    name: "MCP Server",
+    pkg: "sutradb-mcp@0.2.1",
+    detail: "5 stdio tools for Claude Desktop, Cursor, and Windsurf. Glama Rated A.",
+    href: MCP_URL,
+  },
+  {
+    name: "REST HTTP",
+    pkg: "Bearer sk_sutra_...",
+    detail: "Simple JSON endpoints for /collections, /upsert, /query, and /admin/keys.",
+    href: "/docs#rest-api",
+    internal: true,
   },
 ];
 
@@ -159,754 +177,565 @@ const PRICING_TIERS = [
   {
     name: "Hobby",
     price: "$0",
-    period: "/forever",
-    highlight: false,
+    period: "/ forever",
+    bestFor: "Side projects, prototypes, and local-to-cloud agent memory",
+    featured: false,
     badge: "Free Tier",
-    description: "Built for side projects, RAG prototypes, and agent memory experiments.",
-    features: [
-      "Up to 50,000 documents",
-      "3 isolated collections",
-      "10 QPS per API key (max 2 keys)",
-      "Hybrid RRF + TTL + superseding + MCP",
-      "Object-storage snapshot durability",
+    groups: [
+      { label: "Documents", value: "Up to 50,000" },
+      { label: "Collections", value: "3 isolated" },
+      { label: "Throughput", value: "10 QPS / key (max 2 keys)" },
+      { label: "Durability", value: "WAL + object-storage snapshots" },
     ],
-    ctaLabel: "Start Free on Cloud",
-    ctaHref: "/login",
+    ctaLabel: "Start free",
+    ctaHref: "/login?next=/onboarding",
   },
   {
     name: "Pro",
     price: "$19",
-    period: "/month",
-    highlight: true,
+    period: "/ month",
+    bestFor: "Production AI apps needing higher headroom and burst capacity",
+    featured: true,
     badge: "Recommended",
-    description: "For production AI apps requiring higher throughput and collection headroom.",
-    features: [
-      "Up to 1,000,000 documents",
-      "25 isolated collections",
-      "50 QPS burst capacity",
-      "32× BQ-HNSW & ColBERT MaxSim reranking",
-      "Priority email & engineering support",
+    groups: [
+      { label: "Documents", value: "Up to 1,000,000" },
+      { label: "Collections", value: "25 isolated" },
+      { label: "Throughput", value: "50 QPS burst capacity" },
+      { label: "Durability & Support", value: "32× BQ-HNSW, ColBERT & priority email" },
     ],
-    ctaLabel: "Start with Hobby, Request Pro",
-    ctaHref: "/login",
+    ctaLabel: "Start free, request Pro",
+    ctaHref: "/login?next=/dashboard/upgrade",
   },
   {
     name: "Scale",
     price: "$79",
-    period: "/month",
-    highlight: false,
+    period: "/ month",
+    bestFor: "Multi-million vector workloads with dedicated backup prefixes",
+    featured: false,
     badge: "High Throughput",
-    description: "Multi-million vector workloads with predictable low-latency SLAs.",
-    features: [
-      "Up to 5,000,000 documents",
-      "Unlimited collections",
-      "Custom QPS & burst quotas",
-      "Dedicated R2/B2 backup prefix",
-      "Direct migration onboarding",
+    groups: [
+      { label: "Documents", value: "Up to 5,000,000" },
+      { label: "Collections", value: "Unlimited" },
+      { label: "Throughput", value: "Custom QPS & burst quotas" },
+      { label: "Durability & Support", value: "Dedicated R2/B2 prefix & onboarding" },
     ],
-    ctaLabel: "Talk to Us via Cloud",
-    ctaHref: "/login",
+    ctaLabel: "Request Scale access",
+    ctaHref: "/login?next=/dashboard/upgrade",
   },
 ];
 
-const RESULTS_URL =
-  "https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/reproducible/RESULTS.md";
-const GLAMA_URL = "https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB";
-
 export default function LandingPage() {
   return (
-    <div className="min-h-screen bg-[#09090B] text-[#FAFAFA] flex flex-col overflow-x-clip">
-      {/* Sticky Top Navbar */}
-      <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#09090B]/85 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-          <div className="flex items-center gap-7 min-w-0">
-            <Link href="/" className="flex items-center gap-2.5 shrink-0 hover:opacity-95">
-              <SutraLogo size={32} />
-              <span className="text-sm font-semibold tracking-tight text-[#FAFAFA]">
-                SutraDB Cloud
-              </span>
-            </Link>
-
-            <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-6">
-              <a
-                href="#features"
-                className="text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] transition-colors"
-              >
-                Architecture
-              </a>
-              <a
-                href="#benchmarks"
-                className="text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] transition-colors"
-              >
-                Benchmarks
-              </a>
-              <Link
-                href="/docs"
-                className="text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] transition-colors"
-              >
-                Docs
-              </Link>
-              <a
-                href="#pricing"
-                className="text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] transition-colors"
-              >
-                Pricing
-              </a>
-            </nav>
-          </div>
-
-          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-            <a
-              href="https://sutradb-playground.onrender.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hidden sm:inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] transition-colors hover:text-[#F59E0B] whitespace-nowrap"
-            >
-              <span>Live Playground</span>
-              <ExternalLink className="h-3 w-3" aria-hidden="true" />
-            </a>
-            <Link
-              href="/login"
-              className="inline-flex items-center rounded-md border border-white/[0.08] bg-[#111114] px-3 py-1.5 text-xs font-medium text-[#FAFAFA] transition-colors hover:border-white/[0.16] hover:bg-[#18181C] whitespace-nowrap shrink-0"
-            >
-              Sign In
-            </Link>
-            <Link
-              href="/login"
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-1.5 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] whitespace-nowrap shrink-0"
-            >
-              <span>Start Free</span>
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </Link>
-          </div>
-        </div>
-      </header>
+    <div className="min-h-screen bg-[var(--canvas)] text-[var(--text)] flex flex-col overflow-x-clip">
+      <MarketingHeader />
 
       <main className="flex-1">
-        {/* Hero Section with Subtle Saffron Radial Glow */}
-        <section className="relative overflow-hidden border-b border-white/[0.08]">
+        {/* 1. Hero — Architectural Grid + Aurora strictly inside Hero, NO Reveal above fold */}
+        <section className="relative overflow-hidden border-b border-[var(--line)]">
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-[440px] bg-[radial-gradient(ellipse_65%_55%_at_50%_-12%,rgba(245,158,11,0.14),transparent_70%)]"
+            className="pointer-events-none absolute inset-0 bg-arch-grid opacity-80"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 -top-24 h-[460px] aurora-drift"
           />
 
-          <div className="relative mx-auto max-w-6xl px-4 pt-12 pb-14 sm:px-6 lg:pt-20 lg:pb-18">
-            <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-center">
+          <div className="relative mx-auto max-w-[1240px] px-4 pt-12 pb-16 sm:px-6 lg:pt-20 lg:pb-20">
+            <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-center lg:gap-12">
               <div className="lg:col-span-6 space-y-6 min-w-0">
-                <div className="inline-flex items-center gap-2 rounded-full border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3 py-1 text-xs font-medium text-[#FDE68A]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" aria-hidden="true" />
-                  <span className="font-mono">v6.3.0 · Free 50K-Doc Hobby Tier</span>
-                </div>
+                <Eyebrow>MEMORY INFRASTRUCTURE FOR AI APPLICATIONS</Eyebrow>
 
-                <h1 className="text-3xl font-semibold tracking-tight text-[#FAFAFA] sm:text-5xl sm:leading-[1.06]">
-                  The Context & Memory Engine for{" "}
-                  <span className="text-[#F59E0B]">AI Agents</span>
+                <h1 className="text-[clamp(2.6rem,5.4vw,4.55rem)] font-semibold leading-[1.03] tracking-[-0.038em] text-[var(--text)]">
+                  Give your AI apps memory that lasts.
                 </h1>
 
-                <p className="text-base leading-relaxed text-[#A1A1AA] max-w-xl">
-                  Rust hybrid vector + BM25 + Time-Decay RRF search with native TTL, atomic
-                  superseding, and short-lived per-agent keys. Run{" "}
-                  <strong className="font-medium text-[#FAFAFA]">$0 locally</strong> via{" "}
-                  <code className="font-mono text-[#F59E0B]">npx -y sutradb-mcp</code> or sync to
-                  SutraDB Cloud.
+                <p className="max-w-xl text-base leading-relaxed text-[var(--text-secondary)] sm:text-[17px]">
+                  Hybrid vector and BM25 retrieval, time-aware ranking, and durable agent
+                  memory—powered by Rust and available locally or through SutraDB Cloud.
                 </p>
 
-                <div className="flex flex-wrap items-center gap-3">
-                  <Link
-                    href="/login"
-                    className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-5 py-2.5 text-sm font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] whitespace-nowrap shrink-0"
-                  >
-                    <span>Start Free on Cloud</span>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <PrimaryButton href="/login" size="lg">
+                    <span>Start building</span>
                     <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                  </Link>
-                  <a
-                    href="https://sutradb-playground.onrender.com"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 rounded-md border border-white/[0.1] bg-[#111114] px-4 py-2.5 text-sm font-medium text-[#FAFAFA] transition-colors hover:border-[#F59E0B]/45 hover:bg-[#18181C] whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-                    <span>Live Playground</span>
-                    <ExternalLink className="h-3.5 w-3.5 text-[#A1A1AA]" aria-hidden="true" />
-                  </a>
+                  </PrimaryButton>
+                  <SecondaryButton href={PLAYGROUND_URL} external size="lg">
+                    <Sparkles className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                    <span>Open the playground</span>
+                    <ExternalLink className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
+                  </SecondaryButton>
                 </div>
 
-                {/* Clean Wrapping Trust Strip */}
-                <div
-                  aria-label="Release and ecosystem links"
-                  className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-mono"
-                >
-                  <a
-                    href="https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.3.0"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2.5 py-1 text-[#FAFAFA] hover:border-[#F59E0B]/40 transition-colors whitespace-nowrap"
-                  >
-                    <span>v6.3.0 (MIT)</span>
-                  </a>
-                  <a
-                    href={GLAMA_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[#22C55E]/30 bg-[#22C55E]/10 px-2.5 py-1 text-[#22C55E] hover:border-[#22C55E]/60 transition-colors whitespace-nowrap"
-                  >
-                    <Award className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span>Glama Rated A</span>
-                  </a>
-                  <a
-                    href="https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2.5 py-1 text-[#A1A1AA] hover:border-[#F59E0B]/40 hover:text-[#FAFAFA] transition-colors whitespace-nowrap"
-                  >
-                    <span>Official MCP Registry · v0.2.1</span>
-                  </a>
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2.5 py-1 text-[#A1A1AA] whitespace-nowrap">
-                    <a
-                      href="https://pypi.org/project/sutradb-core/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-[#F59E0B] transition-colors"
-                    >
-                      PyPI
-                    </a>
-                    <span className="text-[#52525B]" aria-hidden="true">
-                      /
-                    </span>
-                    <a
-                      href="https://www.npmjs.com/package/sutradb-core"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-[#F59E0B] transition-colors"
-                    >
-                      npm
-                    </a>
-                    <span className="text-[#52525B]" aria-hidden="true">
-                      /
-                    </span>
-                    <a
-                      href="https://crates.io/crates/sutradb-core"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-[#F59E0B] transition-colors"
-                    >
-                      crates.io
-                    </a>
-                  </span>
-                </div>
+                <p className="font-mono text-xs text-[var(--text-tertiary)]">
+                  Open-source core · Local-first development · MCP server · Managed cloud
+                </p>
               </div>
 
-              {/* Interactive Quickstart Switcher */}
               <div className="lg:col-span-6 min-w-0">
-                <LandingQuickstart />
+                <ProductConsolePreview />
               </div>
             </div>
           </div>
         </section>
 
-        {/* Verified v6.3.0 Reproducible Benchmarks */}
-        <section id="benchmarks" className="border-b border-white/[0.08] bg-[#0B0B0E] py-16 scroll-mt-16">
-          <div className="mx-auto max-w-6xl px-4 sm:px-6 space-y-10">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-              <div className="max-w-2xl">
-                <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">
-                  Reproducible Benchmarks · v6.3.0
-                </p>
-                <h2 className="mt-2 text-2xl font-semibold tracking-tight text-[#FAFAFA] sm:text-3xl">
-                  Sub-millisecond filtered & hybrid recall
-                </h2>
-              </div>
+        {/* 2. Quiet Trust Strip */}
+        <section
+          aria-label="Verified releases and registries"
+          className="border-b border-[var(--line)] bg-[var(--canvas-raised)]"
+        >
+          <div className="mx-auto flex max-w-[1240px] flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6 text-xs font-mono">
+            <span className="text-[var(--text-tertiary)]">Verified open-source ecosystem</span>
+            <div className="flex flex-wrap items-center gap-2">
               <a
-                href={RESULTS_URL}
+                href={RELEASE_URL}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 font-mono text-xs text-[#F59E0B] hover:underline whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] hover:border-[var(--line-strong)] hover:text-[var(--text)] transition-colors whitespace-nowrap"
               >
-                <span>View full RESULTS.md</span>
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>v6.3.0 (MIT)</span>
               </a>
-            </div>
-
-            {/* 4 Highlight Cards */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {BENCHMARK_HIGHLIGHTS.map((item) => (
-                <div
-                  key={item.label}
-                  className="rounded-xl border border-white/[0.08] bg-[#111114] p-5 transition-colors hover:border-[#F59E0B]/35"
+              <a
+                href={GLAMA_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--success)]/35 bg-[var(--success)]/10 px-3 py-1 text-[var(--success)] hover:border-[var(--success)]/60 transition-colors whitespace-nowrap"
+              >
+                <Award className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Glama Rated A</span>
+              </a>
+              <a
+                href={MCP_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] hover:border-[var(--brand)]/40 hover:text-[var(--brand)] transition-colors whitespace-nowrap"
+              >
+                <span>Official MCP Registry · v0.2.1</span>
+              </a>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] whitespace-nowrap">
+                <a
+                  href="https://pypi.org/project/sutradb-core/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="hover:text-[var(--brand)] transition-colors"
                 >
-                  <div className={`font-mono tabular-nums text-2xl font-semibold ${item.accent}`}>
-                    {item.metric}
-                  </div>
-                  <div className="mt-1.5 text-sm font-medium text-[#FAFAFA]">{item.label}</div>
-                  <div className="mt-1 text-xs leading-relaxed text-[#A1A1AA]">{item.detail}</div>
-                </div>
-              ))}
+                  PyPI
+                </a>
+                <span className="text-[var(--text-tertiary)]" aria-hidden="true">
+                  /
+                </span>
+                <a
+                  href="https://www.npmjs.com/package/sutradb-core"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="hover:text-[var(--brand)] transition-colors"
+                >
+                  npm
+                </a>
+                <span className="text-[var(--text-tertiary)]" aria-hidden="true">
+                  /
+                </span>
+                <a
+                  href="https://crates.io/crates/sutradb-core"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="hover:text-[var(--brand)] transition-colors"
+                >
+                  crates.io
+                </a>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* 3. One engine, three ways to build */}
+        <section id="product" className="border-b border-[var(--line)] py-20 lg:py-24 scroll-mt-16">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-12">
+            <SectionHeading
+              eyebrow="Product Surface"
+              title="One engine, three ways to build"
+              description="Start locally inside your process with zero infrastructure, wire persistent tools into AI IDEs, or isolate multi-tenant namespaces in SutraDB Cloud."
+            />
+
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
+              {WAYS_TO_BUILD.map((card, idx) => {
+                const Icon = card.icon;
+                return (
+                  <Reveal key={card.eyebrow} delayMs={idx * 70}>
+                    <SurfaceCard spotlight hover className="flex h-full flex-col justify-between p-6">
+                      <div className="space-y-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--surface-2)] ${card.tone}`}
+                          >
+                            <Icon className="h-5 w-5" aria-hidden="true" />
+                          </span>
+                          <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--text-tertiary)]">
+                            {card.eyebrow}
+                          </span>
+                        </div>
+                        <div className="space-y-2">
+                          <h3 className="text-lg font-semibold tracking-tight text-[var(--text)]">
+                            {card.title}
+                          </h3>
+                          <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
+                            {card.description}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="mt-6 border-t border-[var(--line)] pt-3 font-mono text-[11px] text-[var(--text-tertiary)]">
+                        {card.meta}
+                      </div>
+                    </SurfaceCard>
+                  </Reveal>
+                );
+              })}
             </div>
 
-            {/* Proportional CSS Latency Bars + Summary Table */}
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              <div className="lg:col-span-5 rounded-xl border border-white/[0.08] bg-[#111114] p-5 space-y-4">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#FAFAFA]">
-                    5%-Filtered FP32 HNSW Latency (P50)
-                  </h3>
-                  <p className="mt-0.5 text-xs text-[#A1A1AA]">
-                    50,000 × 768d Cosine · lower is faster
-                  </p>
-                </div>
+            {/* Concise 4-item core value row */}
+            <Reveal delayMs={120}>
+              <div className="grid grid-cols-1 gap-6 border-t border-[var(--line)] pt-10 sm:grid-cols-2 lg:grid-cols-4">
+                {CORE_VALUES.map((val) => (
+                  <div key={val.title} className="space-y-1.5">
+                    <h3 className="text-sm font-semibold text-[var(--text)]">{val.title}</h3>
+                    <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {val.description}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </Reveal>
+          </div>
+        </section>
 
-                <div className="space-y-3.5">
-                  {FILTER_5PCT_BARS.map((row) => (
-                    <div key={row.label} className="space-y-1.5">
-                      <div className="flex items-baseline justify-between gap-2 text-xs">
-                        <span className="truncate font-medium text-[#FAFAFA]">{row.label}</span>
-                        <span
-                          className={`font-mono tabular-nums font-semibold shrink-0 ${
-                            row.tone === "amber" ? "text-[#F59E0B]" : "text-[#A1A1AA]"
-                          }`}
-                        >
-                          {row.display}
+        {/* 4. Interactive Retrieval Pipeline */}
+        <section className="border-b border-[var(--line)] bg-[var(--canvas-raised)]/45 py-20 lg:py-24">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-10">
+            <SectionHeading
+              eyebrow="Retrieval Mechanics"
+              eyebrowTone="violet"
+              title="Why dense vectors alone miss agent context"
+              description="Toggle each stage to see how SutraDB pairs semantic recall with exact BM25 tokens and recency decay in a single request."
+            />
+
+            <Reveal>
+              <RetrievalFlow />
+            </Reveal>
+          </div>
+        </section>
+
+        {/* 5. Reproducible Benchmarks */}
+        <section id="benchmarks" className="border-b border-[var(--line)] py-20 lg:py-24 scroll-mt-16">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-10">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+              <SectionHeading
+                eyebrow="Reproducible Benchmarks · v6.3.0"
+                title="Measured latency, honest transport labels"
+                description="Every value comes directly from our open reproducible suite running on identical 2-vCPU hardware with fixed seed 42."
+              />
+              <SecondaryButton
+                href="https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/reproducible/RESULTS.md"
+                external
+                size="sm"
+                className="w-fit shrink-0"
+              >
+                <span>How to reproduce</span>
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              </SecondaryButton>
+            </div>
+
+            <Reveal>
+              <BenchmarkExplorer />
+            </Reveal>
+          </div>
+        </section>
+
+        {/* 6. 4-Stage Architecture Diagram */}
+        <section
+          id="architecture"
+          className="border-b border-[var(--line)] bg-[var(--canvas-raised)]/45 py-20 lg:py-24 scroll-mt-16"
+        >
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-10">
+            <SectionHeading
+              eyebrow="System Architecture"
+              title="Engineered for predictable latency and safe recovery"
+              description="Four tightly scoped stages take every request from SHA-256 auth to durable object-storage snapshots."
+            />
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+              {ARCHITECTURE_STAGES.map((stage, idx) => {
+                const Icon = stage.icon;
+                return (
+                  <Reveal key={stage.step} delayMs={idx * 65}>
+                    <div className="flex h-full flex-col rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-semibold text-[var(--brand)]">
+                          STAGE {stage.step}
                         </span>
+                        <Icon className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
                       </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-[#09090B] border border-white/[0.06]">
-                        <div
-                          className={`h-full rounded-full ${
-                            row.tone === "amber" ? "bg-[#F59E0B]" : "bg-[#3F3F46]"
-                          }`}
-                          style={{ width: `${row.barPct}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#71717A]">
-                        <span>{row.tag}</span>
-                        <span className="truncate">{row.secondary}</span>
+                      <h3 className="mt-3 text-base font-semibold text-[var(--text)]">
+                        {stage.title}
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {stage.summary}
+                      </p>
+
+                      <details className="group mt-4 border-t border-[var(--line)] pt-3">
+                        <summary className="flex cursor-pointer list-none items-center justify-between text-[11px] font-mono text-[var(--brand)] hover:opacity-85">
+                          <span>Technical details</span>
+                          <ChevronRight
+                            className="h-3.5 w-3.5 transition-transform group-open:rotate-90"
+                            aria-hidden="true"
+                          />
+                        </summary>
+                        <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                          {stage.details}
+                        </p>
+                      </details>
+                    </div>
+                  </Reveal>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* 7. Developer Workflow + Quickstart */}
+        <section className="border-b border-[var(--line)] py-20 lg:py-24">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-10">
+            <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-start">
+              <div className="lg:col-span-5 space-y-6">
+                <SectionHeading
+                  eyebrow="Developer Workflow"
+                  title="From install to hybrid recall in minutes"
+                  description="Use the exact same semantics locally in development and against SutraDB Cloud in production."
+                />
+
+                <div className="space-y-3">
+                  {WORKFLOW_STEPS.map((item) => (
+                    <div
+                      key={item.step}
+                      className="flex items-start gap-3.5 rounded-xl border border-[var(--line)] bg-[var(--surface-1)] p-3.5"
+                    >
+                      <span className="font-mono text-xs font-semibold text-[var(--brand)] tabular-nums pt-0.5">
+                        {item.step}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-[var(--text)]">{item.title}</div>
+                        <div className="text-xs text-[var(--text-secondary)]">{item.detail}</div>
                       </div>
                     </div>
                   ))}
                 </div>
               </div>
 
-              <div className="lg:col-span-7 min-w-0 rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
-                <div className="border-b border-white/[0.08] bg-[#0D0D10] px-5 py-3.5">
-                  <h3 className="text-sm font-semibold text-[#FAFAFA]">
-                    Same-Host Engine Comparison (v6.3.0 Suite)
-                  </h3>
-                </div>
-                <div className="w-full overflow-x-auto">
-                  <table className="w-full min-w-[540px] border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-white/[0.08] bg-[#09090B]/60 text-[#A1A1AA]">
-                        <th className="px-4 py-2.5 font-medium">Workload</th>
-                        <th className="px-4 py-2.5 font-semibold text-[#F59E0B]">SutraDB v6.3.0</th>
-                        <th className="px-4 py-2.5 font-medium">Qdrant v1.20.4</th>
-                        <th className="px-4 py-2.5 font-medium">ChromaDB 1.5.9</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-white/[0.06]">
-                      {BENCHMARK_TABLE.map((row) => (
-                        <tr key={row.workload} className="hover:bg-[#18181C]/60">
-                          <td className="px-4 py-3 font-medium text-[#FAFAFA]">{row.workload}</td>
-                          <td className="px-4 py-3 font-mono tabular-nums text-[#FAFAFA]">
-                            {row.sutra}
-                          </td>
-                          <td className="px-4 py-3 font-mono tabular-nums text-[#A1A1AA]">
-                            {row.qdrant}
-                          </td>
-                          <td className="px-4 py-3 font-mono tabular-nums text-[#A1A1AA]">
-                            {row.chroma}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+              <div className="lg:col-span-7 min-w-0">
+                <Reveal>
+                  <LandingQuickstart />
+                </Reveal>
               </div>
             </div>
-
-            <p className="text-xs leading-relaxed text-[#71717A]">
-              *Methodology: 2-vCPU AMD EPYC 7763, 7.76 GiB RAM, seed 42, 2026-12-20; SutraDB and
-              ChromaDB run in-process (embedded), while Qdrant runs over localhost Docker gRPC
-              (~0.3–1.0 ms loopback RPC overhead). Dense-only baselines lack built-in BM25 RRF fusion.{" "}
-              <a
-                href={RESULTS_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#F59E0B] hover:underline"
-              >
-                Reproduce via benches/reproducible/RESULTS.md →
-              </a>
-            </p>
           </div>
         </section>
 
-        {/* Bento Architecture Grid */}
-        <section id="features" className="border-b border-white/[0.08] py-16 scroll-mt-16">
-          <div className="mx-auto max-w-6xl px-4 sm:px-6 space-y-12">
-            <div className="max-w-2xl">
-              <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">
-                Bento Architecture
-              </p>
-              <h2 className="mt-2 text-2xl font-semibold tracking-tight text-[#FAFAFA] sm:text-3xl">
-                Purpose-built primitives for durable agent memory
-              </h2>
+        {/* 8. Integrations & SDKs */}
+        <section className="border-b border-[var(--line)] bg-[var(--canvas-raised)]/45 py-20 lg:py-24">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-10">
+            <SectionHeading
+              eyebrow="SDKs & Transports"
+              title="Use the stack you already ship"
+              description="First-class packages maintained together at v6.3.0 parity across embedded, HTTP, and MCP transports."
+            />
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+              {INTEGRATIONS.map((item, idx) => {
+                const content = (
+                  <SurfaceCard
+                    hover
+                    className="flex h-full flex-col justify-between p-4 group-hover:border-[var(--brand)]/40"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-[var(--brand)]">
+                          {item.name === "MCP Server" ? (
+                            <Plug className="h-4 w-4" aria-hidden="true" />
+                          ) : item.name === "REST HTTP" ? (
+                            <Terminal className="h-4 w-4" aria-hidden="true" />
+                          ) : item.name === "Rust" ? (
+                            <Database className="h-4 w-4" aria-hidden="true" />
+                          ) : (
+                            <Code2 className="h-4 w-4" aria-hidden="true" />
+                          )}
+                        </span>
+                        <ExternalLink
+                          className="h-3.5 w-3.5 text-[var(--text-tertiary)] group-hover:text-[var(--brand)] transition-colors"
+                          aria-hidden="true"
+                        />
+                      </div>
+                      <div className="text-sm font-semibold text-[var(--text)]">{item.name}</div>
+                      <div className="font-mono text-[11px] text-[var(--brand)]">{item.pkg}</div>
+                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {item.detail}
+                      </p>
+                    </div>
+                  </SurfaceCard>
+                );
+
+                return (
+                  <Reveal key={item.name} delayMs={idx * 45}>
+                    {item.internal ? (
+                      <Link href={item.href} className="group block h-full">
+                        {content}
+                      </Link>
+                    ) : (
+                      <a
+                        href={item.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="group block h-full"
+                      >
+                        {content}
+                      </a>
+                    )}
+                  </Reveal>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* 9. Pricing */}
+        <section id="pricing" className="border-b border-[var(--line)] py-20 lg:py-24 scroll-mt-16">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6 space-y-12">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <SectionHeading
+                eyebrow="Pricing"
+                title="Start free, scale when your workload grows"
+                description="Predictable quotas without surprise egress bills. Upgrade requests are reviewed directly from your Cloud console."
+              />
+              <Link
+                href="/#faq"
+                className="font-mono text-xs text-[var(--brand)] hover:underline whitespace-nowrap shrink-0"
+              >
+                Quota &amp; backup FAQ →
+              </Link>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-6">
-              {/* Tile 1: Wide 4-col Hybrid RRF + Time-Decay */}
-              <div className="md:col-span-4 rounded-xl border border-[#F59E0B]/30 bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/50">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-[#F59E0B]/30 bg-[#F59E0B]/10 text-[#F59E0B]">
-                  <GitMerge className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-base font-semibold text-[#FAFAFA]">
-                  Hybrid Vector + BM25 + Time-Decay RRF
-                </h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA] max-w-xl">
-                  Fuse dense cosine/dot similarity with BM25 WAND lexical ranking via Reciprocal
-                  Rank Fusion so exact API tokens, error codes, and rare proper nouns hit #1 while
-                  exponential, linear, or Gaussian time-decay elevates newer preferences cleanly.
-                </p>
-                <div className="mt-4 flex flex-wrap gap-2 font-mono text-[11px]">
-                  <span className="rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[#FAFAFA]">
-                    alpha + rrf_constant
-                  </span>
-                  <span className="rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[#F59E0B]">
-                    time_decay.curve
-                  </span>
-                  <span className="rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[#22C55E]">
-                    100.0% Hit@1 (2.5K × 384d)
-                  </span>
-                </div>
-              </div>
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+              {PRICING_TIERS.map((tier, idx) => (
+                <Reveal key={tier.name} delayMs={idx * 65}>
+                  <div
+                    className={`flex h-full flex-col justify-between rounded-2xl p-6 ${
+                      tier.featured
+                        ? "specular-top border border-[var(--brand)]/45 bg-[var(--surface-1)]"
+                        : "border border-[var(--line)] bg-[var(--canvas-raised)]"
+                    }`}
+                  >
+                    <div className="space-y-5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-lg font-semibold text-[var(--text)]">{tier.name}</h3>
+                        <StatusPill tone={tier.featured ? "brand" : "neutral"}>
+                          {tier.badge}
+                        </StatusPill>
+                      </div>
 
-              {/* Tile 2: 2-col Native TTL */}
-              <div className="md:col-span-2 rounded-xl border border-white/[0.08] bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/35">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
-                  <Clock className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-sm font-semibold text-[#FAFAFA]">Native TTL</h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA]">
-                  Pass <code className="font-mono text-[#F59E0B]">ttl_secs</code> or{" "}
-                  <code className="font-mono text-[#F59E0B]">expires_at</code> on upsert. Expired
-                  session memories vanish at query time and reclaim automatically on compaction.
-                </p>
-              </div>
+                      <div>
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="font-mono tabular-nums text-4xl font-semibold tracking-tight text-[var(--text)]">
+                            {tier.price}
+                          </span>
+                          <span className="text-xs font-mono text-[var(--text-tertiary)]">
+                            {tier.period}
+                          </span>
+                        </div>
+                        <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                          {tier.bestFor}
+                        </p>
+                      </div>
 
-              {/* Tile 3: 2-col Atomic Superseding */}
-              <div className="md:col-span-2 rounded-xl border border-white/[0.08] bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/35">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
-                  <Layers className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-sm font-semibold text-[#FAFAFA]">Atomic Superseding</h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA]">
-                  Retire stale facts atomically with{" "}
-                  <code className="font-mono text-[#F59E0B]">supersedes_id</code> or{" "}
-                  <code className="font-mono text-[#F59E0B]">logical_key</code> (and MCP{" "}
-                  <code className="font-mono">correct</code>) so updated preferences never conflict.
-                </p>
-              </div>
+                      <dl className="divide-y divide-[var(--line)] border-t border-[var(--line)] text-xs">
+                        {tier.groups.map((item) => (
+                          <div
+                            key={item.label}
+                            className="flex items-start justify-between gap-3 py-2.5"
+                          >
+                            <dt className="text-[var(--text-tertiary)]">{item.label}</dt>
+                            <dd className="flex items-center gap-1.5 text-right font-mono font-medium text-[var(--text)]">
+                              <Check
+                                className="h-3 w-3 shrink-0 text-[var(--success)]"
+                                aria-hidden="true"
+                              />
+                              <span>{item.value}</span>
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
 
-              {/* Tile 4: 2-col Short-Lived Per-Agent Keys */}
-              <div className="md:col-span-2 rounded-xl border border-white/[0.08] bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/35">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
-                  <KeyRound className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-sm font-semibold text-[#FAFAFA]">
-                  Short-Lived Per-Agent Keys
-                </h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA]">
-                  Mint SHA-256 hashed keys labeled with{" "}
-                  <code className="font-mono text-[#F59E0B]">agent_id</code> and{" "}
-                  <code className="font-mono text-[#F59E0B]">expires_in_secs</code>, prefix-locked
-                  with fail-closed 401/403 and 429 QPS caps.
-                </p>
-              </div>
-
-              {/* Tile 5: 2-col Local <-> Cloud Parity */}
-              <div className="md:col-span-2 rounded-xl border border-white/[0.08] bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/35">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
-                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-sm font-semibold text-[#FAFAFA]">
-                  $0 Local ↔ Cloud Parity
-                </h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA]">
-                  Identical API across embedded Rust/Python/Node{" "}
-                  <code className="font-mono">sutradb-core</code>,{" "}
-                  <code className="font-mono">sutradb-mcp@0.2.1</code>, and SutraDB Cloud with
-                  1-env-var switching.
-                </p>
-              </div>
-
-              {/* Tile 6: 3-col RoaringBitmap + ISO-8601 */}
-              <div className="md:col-span-3 rounded-xl border border-white/[0.08] bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/35">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
-                  <Filter className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-sm font-semibold text-[#FAFAFA]">
-                  Sub-ms RoaringBitmap + ISO-8601 B-Trees
-                </h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA]">
-                  Full 64-bit <code className="font-mono">i64</code> precision above 2<sup>53</sup>{" "}
-                  and native RFC 3339 date ranges across <code className="font-mono">$gt/$gte/$lt/$lte</code>.
-                  Unknown <code className="font-mono">$</code> operators reject with HTTP 400.
-                </p>
-              </div>
-
-              {/* Tile 7: 3-col R2 / B2 Durability + TLS */}
-              <div className="md:col-span-3 rounded-xl border border-white/[0.08] bg-[#111114] p-6 transition-colors hover:border-[#F59E0B]/35">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
-                  <Cloud className="h-4 w-4" aria-hidden="true" />
-                </div>
-                <h3 className="mt-4 text-sm font-semibold text-[#FAFAFA]">
-                  R2 / Backblaze B2 Durability & Edge TLS
-                </h3>
-                <p className="mt-2 text-xs leading-relaxed text-[#A1A1AA]">
-                  Rotated <code className="font-mono">SWB2</code> WALs, CRC32 tombstones, and{" "}
-                  <code className="font-mono">__meta/keys.json</code> auto-restore sync to S3/R2/B2
-                  behind lightweight Caddy, Cloudflare, or Render HTTPS termination.
-                </p>
-              </div>
-            </div>
-
-            {/* 4-Step Execution Pipeline */}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4 pt-2">
-              {PIPELINE_STEPS.map((item) => (
-                <div
-                  key={item.step}
-                  className="rounded-xl border border-white/[0.08] bg-[#111114] p-5"
-                >
-                  <span className="font-mono tabular-nums text-[11px] font-semibold text-[#F59E0B]">
-                    STEP {item.step}
-                  </span>
-                  <h3 className="mt-2 text-sm font-semibold text-[#FAFAFA]">{item.title}</h3>
-                  <p className="mt-1.5 text-xs leading-relaxed text-[#A1A1AA]">{item.detail}</p>
-                </div>
+                    <div className="mt-7">
+                      {tier.featured ? (
+                        <PrimaryButton href={tier.ctaHref} className="w-full">
+                          <span>{tier.ctaLabel}</span>
+                          <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                        </PrimaryButton>
+                      ) : (
+                        <SecondaryButton href={tier.ctaHref} className="w-full">
+                          <span>{tier.ctaLabel}</span>
+                        </SecondaryButton>
+                      )}
+                    </div>
+                  </div>
+                </Reveal>
               ))}
             </div>
           </div>
         </section>
 
-        {/* Pricing + FAQ Accordion */}
-        <section id="pricing" className="bg-[#0B0B0E] py-16 scroll-mt-16">
-          <div className="mx-auto max-w-6xl px-4 sm:px-6 space-y-16">
-            <div>
-              <div className="max-w-xl">
-                <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">
-                  Simple Tenant Quotas
-                </p>
-                <h2 className="mt-2 text-2xl font-semibold tracking-tight text-[#FAFAFA] sm:text-3xl">
-                  Start free, scale predictably
+        {/* 10. FAQ */}
+        <section id="faq" className="border-b border-[var(--line)] py-20 lg:py-24 scroll-mt-16">
+          <div className="mx-auto max-w-3xl px-4 sm:px-6 space-y-8">
+            <SectionHeading
+              eyebrow="FAQ"
+              title="Common engineering questions"
+              align="center"
+            />
+            <Reveal>
+              <LandingFaq />
+            </Reveal>
+          </div>
+        </section>
+
+        {/* 11. Final CTA */}
+        <section className="py-20 lg:py-24">
+          <div className="mx-auto max-w-[1240px] px-4 sm:px-6">
+            <Reveal>
+              <div className="specular-top rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-1)] px-6 py-12 text-center sm:px-12">
+                <Eyebrow>Ready to ship</Eyebrow>
+                <h2 className="mt-3 text-[clamp(1.8rem,3vw,2.6rem)] font-semibold tracking-[-0.025em] text-[var(--text)]">
+                  Provision your isolated namespace in under a minute.
                 </h2>
-                <p className="mt-2 text-sm text-[#A1A1AA]">
-                  Every plan runs on the same compiled Rust v6.3.0 core with forced workspace
-                  isolation and object-storage durability.
+                <p className="mx-auto mt-3 max-w-xl text-sm leading-relaxed text-[var(--text-secondary)]">
+                  Start free on the 50,000-document Hobby tier—or run locally at $0 with{" "}
+                  <code className="font-mono text-[var(--brand)]">npx -y sutradb-mcp</code>.
                 </p>
+                <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+                  <PrimaryButton href="/login" size="lg">
+                    <span>Start building</span>
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </PrimaryButton>
+                  <SecondaryButton href="/docs" size="lg">
+                    <span>Read documentation</span>
+                  </SecondaryButton>
+                </div>
               </div>
-
-              <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-3">
-                {PRICING_TIERS.map((tier) => (
-                  <div
-                    key={tier.name}
-                    className={`flex flex-col justify-between rounded-xl p-6 ${
-                      tier.highlight
-                        ? "border border-[#F59E0B]/55 bg-[#111114] shadow-lg shadow-[#F59E0B]/5"
-                        : "border border-white/[0.08] bg-[#111114]"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <h3 className="text-base font-semibold text-[#FAFAFA]">{tier.name}</h3>
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                            tier.highlight
-                              ? "border border-[#F59E0B]/40 bg-[#F59E0B]/15 text-[#F59E0B]"
-                              : "border border-white/[0.08] bg-[#09090B] text-[#A1A1AA]"
-                          }`}
-                        >
-                          {tier.badge}
-                        </span>
-                      </div>
-
-                      <div className="mt-4 flex items-baseline gap-1 font-mono tabular-nums">
-                        <span className="text-3xl font-semibold text-[#FAFAFA]">{tier.price}</span>
-                        <span className="text-xs text-[#A1A1AA]">{tier.period}</span>
-                      </div>
-
-                      <p className="mt-2 text-xs text-[#A1A1AA]">{tier.description}</p>
-
-                      <ul className="mt-5 space-y-2.5 text-xs text-[#FAFAFA]">
-                        {tier.features.map((feat) => (
-                          <li key={feat} className="flex items-start gap-2">
-                            <Check
-                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]"
-                              aria-hidden="true"
-                            />
-                            <span>{feat}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-
-                    <Link
-                      href={tier.ctaHref}
-                      className={`mt-6 inline-flex w-full items-center justify-center gap-1.5 rounded-md px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                        tier.highlight
-                          ? "bg-[#F59E0B] text-[#09090B] hover:bg-[#D97706]"
-                          : "border border-white/[0.08] bg-[#09090B] text-[#FAFAFA] hover:border-[#F59E0B]/40 hover:bg-[#18181C]"
-                      }`}
-                    >
-                      {tier.highlight && <Zap className="h-3.5 w-3.5" aria-hidden="true" />}
-                      <span>{tier.ctaLabel}</span>
-                    </Link>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-              <div className="lg:col-span-4 space-y-2">
-                <p className="font-mono text-xs uppercase tracking-wider text-[#F59E0B]">FAQ</p>
-                <h2 className="text-xl font-semibold text-[#FAFAFA]">Frequently asked questions</h2>
-                <p className="text-xs leading-relaxed text-[#A1A1AA]">
-                  Answers on quotas, backup recovery, self-hosting packages, and migrating existing
-                  workloads.
-                </p>
-              </div>
-              <div className="lg:col-span-8">
-                <LandingFaq />
-              </div>
-            </div>
+            </Reveal>
           </div>
         </section>
       </main>
 
-      {/* Multi-Column Footer */}
-      <footer className="border-t border-white/[0.08] bg-[#09090B]">
-        <div className="mx-auto max-w-6xl px-4 py-12 sm:px-6">
-          <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-12">
-            <div className="lg:col-span-5 space-y-3">
-              <Link href="/" className="inline-flex items-center gap-2.5">
-                <SutraLogo size={28} />
-                <span className="text-sm font-semibold text-[#FAFAFA]">SutraDB Cloud</span>
-              </Link>
-              <p className="text-xs leading-relaxed text-[#A1A1AA] max-w-xs">
-                The context & memory engine for AI agents — written in Rust with 32× BQ-HNSW
-                compression, TTL/superseding, and object-storage durability.
-              </p>
-              <p className="font-mono text-[11px] text-[#71717A]">© 2026 SutraDB</p>
-            </div>
-
-            <div className="lg:col-span-2 space-y-2.5">
-              <div className="font-mono text-[11px] uppercase tracking-wider text-[#FAFAFA]">
-                Product
-              </div>
-              <ul className="space-y-2 text-xs text-[#A1A1AA]">
-                <li>
-                  <Link href="/dashboard" className="hover:text-[#F59E0B] transition-colors">
-                    Cloud Console
-                  </Link>
-                </li>
-                <li>
-                  <a
-                    href="https://sutradb-playground.onrender.com"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 hover:text-[#F59E0B] transition-colors"
-                  >
-                    <span>Live Playground</span>
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                </li>
-                <li>
-                  <a href="#pricing" className="hover:text-[#F59E0B] transition-colors">
-                    Pricing
-                  </a>
-                </li>
-              </ul>
-            </div>
-
-            <div className="lg:col-span-3 space-y-2.5">
-              <div className="font-mono text-[11px] uppercase tracking-wider text-[#FAFAFA]">
-                Developers
-              </div>
-              <ul className="space-y-2 text-xs text-[#A1A1AA]">
-                <li>
-                  <Link href="/docs" className="hover:text-[#F59E0B] transition-colors">
-                    Documentation
-                  </Link>
-                </li>
-                <li>
-                  <a
-                    href={GLAMA_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-[#F59E0B] transition-colors"
-                  >
-                    Glama (Rated A)
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="https://pypi.org/project/sutradb-core/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-[#F59E0B] transition-colors"
-                  >
-                    PyPI (sutradb-core)
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="https://www.npmjs.com/package/sutradb-core"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-[#F59E0B] transition-colors"
-                  >
-                    npm (sutradb-core)
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="https://crates.io/crates/sutradb-core"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-[#F59E0B] transition-colors"
-                  >
-                    crates.io (sutradb-core)
-                  </a>
-                </li>
-                <li>
-                  <a
-                    href="https://github.com/Sam-CodesAI/SutraDB"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-[#F59E0B] transition-colors"
-                  >
-                    GitHub
-                  </a>
-                </li>
-              </ul>
-            </div>
-
-            <div className="lg:col-span-2 space-y-2.5">
-              <div className="font-mono text-[11px] uppercase tracking-wider text-[#FAFAFA]">
-                Legal
-              </div>
-              <ul className="space-y-2 text-xs text-[#A1A1AA]">
-                <li>
-                  <Link href="/privacy" className="hover:text-[#F59E0B] transition-colors">
-                    Privacy Policy
-                  </Link>
-                </li>
-                <li>
-                  <Link href="/terms" className="hover:text-[#F59E0B] transition-colors">
-                    Terms of Service
-                  </Link>
-                </li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </footer>
+      <MarketingFooter />
     </div>
   );
 }
