@@ -92,16 +92,16 @@ export default function OpenGraphImage() {
           }}
         >
           <div style={{ display: "flex", gap: "10px" }}>
-            <span style={{ color: "#F59E0B", fontWeight: 700 }}>0.18 ms</span>
-            <span style={{ color: "#A1A1AA" }}>1%-Filtered</span>
+            <span style={{ color: "#F59E0B", fontWeight: 700 }}>0.372 ms</span>
+            <span style={{ color: "#A1A1AA" }}>5%-Filtered</span>
           </div>
           <div style={{ display: "flex", gap: "10px" }}>
-            <span style={{ color: "#FAFAFA", fontWeight: 700 }}>32x</span>
-            <span style={{ color: "#A1A1AA" }}>BQ-HNSW</span>
+            <span style={{ color: "#FAFAFA", fontWeight: 700 }}>100%</span>
+            <span style={{ color: "#A1A1AA" }}>Hybrid Hit@1</span>
           </div>
           <div style={{ display: "flex", gap: "10px" }}>
-            <span style={{ color: "#22C55E", fontWeight: 700 }}>193 ms</span>
-            <span style={{ color: "#A1A1AA" }}>Cold LSM Restart</span>
+            <span style={{ color: "#22C55E", fontWeight: 700 }}>49.4 ms</span>
+            <span style={{ color: "#A1A1AA" }}>Cold BQ Restart</span>
           </div>
           <div style={{ display: "flex", gap: "10px" }}>
             <span style={{ color: "#F59E0B", fontWeight: 700 }}>50K docs</span>

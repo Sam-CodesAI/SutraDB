@@ -220,7 +220,7 @@ export function AdminClient() {
               </p>
             </div>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Cluster Docs</span>
                 <Database className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -233,7 +233,7 @@ export function AdminClient() {
               </p>
             </div>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Disk Footprint</span>
                 <HardDrive className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -246,7 +246,7 @@ export function AdminClient() {
               </p>
             </div>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>Total Queries</span>
                 <Activity className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -259,7 +259,7 @@ export function AdminClient() {
               </p>
             </div>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
               <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
                 <span>R2 Sync Engine</span>
                 <HardDrive
@@ -283,7 +283,7 @@ export function AdminClient() {
           </section>
 
           {/* Recent Signups Table (Supabase profiles) */}
-          <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+          <section className="rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
             <div className="flex items-center justify-between border-b border-[#27272A] px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <Users className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
@@ -373,7 +373,7 @@ export function AdminClient() {
           </section>
 
           {/* All Tenants Table */}
-          <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+          <section className="rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
             <div className="border-b border-[#27272A] px-5 py-3.5">
               <h2 className="text-sm font-semibold text-[#FAFAFA]">
                 Tenants ({cluster?.tenants.length ?? 0})
@@ -529,7 +529,7 @@ export function AdminClient() {
           </section>
 
           {/* Upgrade Requests from Supabase */}
-          <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+          <section className="rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
             <div className="border-b border-[#27272A] px-5 py-3.5">
               <h2 className="text-sm font-semibold text-[#FAFAFA]">
                 Upgrade Requests ({data?.upgrade_requests.length ?? 0})

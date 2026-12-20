@@ -179,14 +179,14 @@ curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/query" \\
     {
       label: "Mint your first API key",
       done: activeKeysCount >= 1,
-      href: "/dashboard/keys",
-      cta: "Go to API Keys",
+      href: "/dashboard/keys?create=1",
+      cta: "Mint API Key",
     },
     {
-      label: "Create a collection",
-      done: colCount >= 1,
-      href: "/dashboard/collections",
-      cta: "Create Collection",
+      label: "Copy MCP JSON (Claude / Cursor)",
+      done: activeKeysCount >= 1 && (colCount >= 1 || queriesTotal >= 1),
+      href: "/dashboard/integrations",
+      cta: "Copy MCP JSON",
     },
     {
       label: "Run your first hybrid query",
@@ -374,10 +374,10 @@ curl -sS -X POST "${sutraPublicUrl}/collections/${sampleCollection}/query" \\
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-[#FAFAFA]">
-                    Launch your namespace in 3 steps
+                    Quickstart: Mint Key → Copy MCP JSON
                   </h2>
                   <p className="mt-0.5 text-xs text-[#A1A1AA]">
-                    Complete setup to verify hybrid vector retrieval and R2 persistence.
+                    Connect Claude Desktop, Cursor, or your app in under a minute.
                   </p>
                 </div>
                 <span className="rounded border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-2 py-0.5 font-mono-tabular text-xs font-semibold text-[#F59E0B]">

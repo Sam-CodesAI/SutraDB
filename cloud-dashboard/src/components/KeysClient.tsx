@@ -365,17 +365,22 @@ export function KeysClient() {
           </div>
         ) : keys.length === 0 ? (
           <div className="p-10 text-center">
-            <KeyRound className="mx-auto h-8 w-8 text-[#A1A1AA]" aria-hidden="true" />
-            <h2 className="mt-3 text-sm font-semibold text-[#FAFAFA]">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10">
+              <KeyRound className="h-5 w-5 text-[#F59E0B]" aria-hidden="true" />
+            </div>
+            <h2 className="mt-3.5 text-sm font-semibold text-[#FAFAFA]">
               No API keys provisioned yet
             </h2>
-            <p className="mt-1 text-xs text-[#A1A1AA]">
-              Mint a tenant-isolated key to insert vectors or run queries in Query Lab.
+            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-[#A1A1AA]">
+              <strong className="text-[#FAFAFA]">Step 1:</strong> Mint a workspace-scoped key below.{" "}
+              <strong className="text-[#FAFAFA]">Step 2:</strong> Click{" "}
+              <span className="font-mono text-[#F59E0B]">Copy MCP JSON</span> in the post-mint modal
+              to wire Claude Desktop, Cursor, or Windsurf in seconds.
             </p>
             <button
               type="button"
               onClick={() => setModalOpen(true)}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] cursor-pointer"
+              className="mt-5 inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] cursor-pointer transition-colors"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span>Create First Key</span>

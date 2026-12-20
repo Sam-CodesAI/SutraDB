@@ -108,7 +108,10 @@ html.light .hover\:bg-\[\#18181C\]\/60:hover {
   background-color: #F4F4F5;
 }
 
-html.light .border-\[\#27272A\] {
+html.light .border-\[\#27272A\],
+html.light .border-white\/\[0\.08\],
+html.light .border-white\/\[0\.06\],
+html.light .border-white\/\[0\.1\] {
   border-color: #E4E4E7;
 }
 

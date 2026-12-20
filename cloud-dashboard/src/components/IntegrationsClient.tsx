@@ -1,6 +1,7 @@
 "use client";
 
-import { Blocks, Bot, Code2, Cpu, Sparkles, Terminal } from "lucide-react";
+import Link from "next/link";
+import { Award, Blocks, Bot, Code2, Cpu, ExternalLink, Sparkles, Terminal } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { buildAgentSkillMarkdown, buildMcpConfigJson } from "@/lib/agentSkill";
@@ -151,15 +152,43 @@ db.upsert("${colName}", [{
           </p>
         </div>
 
-        <div className="inline-flex shrink-0 max-w-full items-center gap-2 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-[#A1A1AA] overflow-hidden">
-          <Cpu className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
-          <span
-            title="Auth: Authorization: Bearer sk_sutra_..."
-            className="whitespace-nowrap truncate max-w-full"
+        <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
+          <a
+            href="https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#22C55E]/35 bg-[#22C55E]/10 px-2.5 py-1.5 font-mono text-xs text-[#22C55E] hover:border-[#22C55E]/60 transition-colors whitespace-nowrap"
           >
-            Auth: Authorization: Bearer sk_sutra_...
-          </span>
+            <Award className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Glama Rated A</span>
+            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </a>
+          <div className="inline-flex shrink-0 max-w-full items-center gap-2 rounded-md border border-white/[0.08] bg-[#111114] px-3 py-1.5 font-mono text-xs text-[#A1A1AA] overflow-hidden">
+            <Cpu className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+            <span
+              title="Auth: Authorization: Bearer sk_sutra_..."
+              className="whitespace-nowrap truncate max-w-full"
+            >
+              Auth: Authorization: Bearer sk_sutra_...
+            </span>
+          </div>
         </div>
+      </div>
+
+      {/* Clear 2-Step Onboarding Banner */}
+      <div className="flex flex-col gap-3 rounded-xl border border-[#F59E0B]/30 bg-[#111114] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="text-xs text-[#A1A1AA]">
+          <span className="font-mono font-semibold text-[#F59E0B]">2-Step Setup:</span>{" "}
+          <span className="text-[#FAFAFA]">1. Mint an API key</span> →{" "}
+          <span className="text-[#FAFAFA]">2. 1-click copy pre-filled MCP JSON</span> right in the
+          post-mint dialog (or copy the template below).
+        </div>
+        <Link
+          href="/dashboard/keys?create=1"
+          className="inline-flex shrink-0 items-center justify-center rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] transition-colors whitespace-nowrap"
+        >
+          Mint API Key →
+        </Link>
       </div>
 
       <div className="grid grid-cols-1 gap-5 min-w-0">
@@ -169,13 +198,13 @@ db.upsert("${colName}", [{
           return (
             <article
               key={recipe.id}
-              className={`min-w-0 max-w-full rounded-lg border bg-[#111114] overflow-hidden ${
-                highlighted ? "border-[#F59E0B]/40" : "border-[#27272A]"
+              className={`min-w-0 max-w-full rounded-xl border bg-[#111114] overflow-hidden ${
+                highlighted ? "border-[#F59E0B]/40" : "border-white/[0.08]"
               }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#27272A] px-5 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-3.5">
                 <div className="flex min-w-0 items-start gap-3">
-                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#27272A] bg-[#09090B] text-[#F59E0B]">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </div>
                   <div className="min-w-0">
@@ -193,6 +222,17 @@ db.upsert("${colName}", [{
                         >
                           {recipe.badge}
                         </span>
+                      )}
+                      {recipe.id === "mcp-agents" && (
+                        <a
+                          href="https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-full border border-[#22C55E]/35 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#22C55E] hover:border-[#22C55E]/60 transition-colors"
+                        >
+                          <span>Glama A</span>
+                          <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                        </a>
                       )}
                     </div>
                     <p className="mt-0.5 text-xs text-[#A1A1AA]">{recipe.subtitle}</p>

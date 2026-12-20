@@ -200,12 +200,42 @@ description: Integrate and query SutraDB Cloud (v6.3) collections via Python, No
 6. **Quota Handling:**
    - On HTTP \`429 Too Many Requests\`, honor the \`Retry-After\` header with exponential backoff.`;
 
+const CADDYFILE_EXAMPLE = `api.example.com {
+    reverse_proxy 127.0.0.1:8765
+    header -Server
+}`;
+
+const BENCHMARK_ROWS = [
+  {
+    workload: "5%-Filtered FP32 HNSW (50K × 768d)",
+    sutra: "0.372 ms P50 (0.428 ms P99, 100.00% R@10)",
+    note: "63.2× faster than v6.2.0 (23.496 ms) · vs. ChromaDB 29.655 ms, Qdrant 1.469 ms",
+  },
+  {
+    workload: "1%-Filtered FP32 HNSW (50K × 768d)",
+    sutra: "0.197 ms P50 (100.00% R@10)",
+    note: "vs. ChromaDB 32.204 ms (99.60%) & Qdrant Docker 1.221 ms (100.00%)",
+  },
+  {
+    workload: "Hybrid Agent Memory (2.5K × 384d)",
+    sutra: "100.0% Hit@1 / 100.0% R@5 (0.356 ms)",
+    note: "alpha=0.25 · vs. 20.0% Hit@1 / 48.0% R@5 dense-only baselines",
+  },
+  {
+    workload: "Cold Open + 1st Query (50K × 768d)",
+    sutra: "55.5 ms FP32 / 49.4 ms 1-Bit BQ",
+    note: "194.5 MiB FP32 / 142.4 MiB BQ (4.6 MiB heap) · vs. ChromaDB 321.2 ms, Qdrant 914.2 ms",
+  },
+];
+
 const SECTIONS = [
   { id: "quickstart", label: "Quickstart & 1-Line Embedder" },
-  { id: "mcp-server", label: "MCP Memory Server (sutradb-mcp)" },
+  { id: "mcp-server", label: "MCP Memory Server (Glama A)" },
+  { id: "benchmarks", label: "Verified Benchmarks (v6.3.0)" },
   { id: "hybrid-time-decay", label: "Hybrid Search & Time-Decay RRF" },
   { id: "filters", label: "Metadata & ISO-8601 Date Filters" },
   { id: "rest-api", label: "REST API & v6.3 Upsert Reference" },
+  { id: "self-hosting-tls", label: "Self-Hosting & TLS (Caddy)" },
   { id: "agent-skill", label: "AI Agent Skill (SKILL.md)" },
 ] as const;
 
@@ -383,9 +413,20 @@ export default function DocsPage() {
             </section>
 
             {/* 2. Official MCP Memory Server */}
-            <section id="mcp-server" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+            <section id="mcp-server" className="scroll-mt-24 space-y-5 border-t border-white/[0.08] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">02 / MCP SERVER</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-[#F59E0B]">02 / MCP SERVER</span>
+                  <a
+                    href="https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-full border border-[#22C55E]/35 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#22C55E] hover:border-[#22C55E]/60 transition-colors"
+                  >
+                    <span>Glama Rated A</span>
+                    <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                  </a>
+                </div>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   Official MCP Server (<code className="font-mono text-[#F59E0B]">sutradb-mcp@0.2.1</code>)
                 </h2>
@@ -408,10 +449,60 @@ export default function DocsPage() {
               />
             </section>
 
+            {/* 3. Verified v6.3.0 Benchmarks */}
+            <section id="benchmarks" className="scroll-mt-24 space-y-5 border-t border-white/[0.08] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">03 / VERIFIED BENCHMARKS</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  Reproducible <code className="font-mono text-[#F59E0B]">v6.3.0</code> Benchmark Summary
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  Measured on <code className="font-mono">2026-12-20</code> (2-vCPU AMD EPYC 7763,
+                  7.76 GiB RAM, seed <code className="font-mono">42</code>, Cosine,{" "}
+                  <code className="font-mono">M=16</code>, <code className="font-mono">ef_construction=100</code>,{" "}
+                  <code className="font-mono">ef_search=128</code>). SutraDB and ChromaDB run
+                  in-process; Qdrant runs over localhost Docker gRPC.{" "}
+                  <a
+                    href="https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/reproducible/RESULTS.md"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#F59E0B] hover:underline"
+                  >
+                    Full RESULTS.md ↗
+                  </a>
+                </p>
+              </div>
+
+              <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#111114]">
+                <table className="w-full min-w-[540px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-white/[0.08] bg-[#0D0D10] text-[#A1A1AA]">
+                      <th className="px-4 py-2.5 font-medium">Workload</th>
+                      <th className="px-4 py-2.5 font-semibold text-[#F59E0B]">SutraDB v6.3.0</th>
+                      <th className="px-4 py-2.5 font-medium">Comparison Context</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {BENCHMARK_ROWS.map((row) => (
+                      <tr key={row.workload}>
+                        <td className="px-4 py-2.5 font-medium text-[#FAFAFA] whitespace-nowrap">
+                          {row.workload}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-[#FAFAFA] whitespace-nowrap">
+                          {row.sutra}
+                        </td>
+                        <td className="px-4 py-2.5 text-[#A1A1AA]">{row.note}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
             {/* 2. Hybrid Search & Time-Decay RRF */}
             <section id="hybrid-time-decay" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">03 / RANKING</span>
+                <span className="font-mono text-xs text-[#F59E0B]">04 / RANKING</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   Hybrid Search & Time-Decay RRF
                 </h2>
@@ -464,7 +555,7 @@ export default function DocsPage() {
             {/* 3. Metadata & ISO-8601 Date Filters */}
             <section id="filters" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">04 / FILTERING</span>
+                <span className="font-mono text-xs text-[#F59E0B]">05 / FILTERING</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   Metadata & ISO-8601 Date Filters
                 </h2>
@@ -509,7 +600,7 @@ export default function DocsPage() {
             {/* 4. REST API Reference */}
             <section id="rest-api" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">05 / HTTP API</span>
+                <span className="font-mono text-xs text-[#F59E0B]">06 / HTTP API</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   REST API & v6.3 Upsert Reference
                 </h2>
@@ -531,10 +622,60 @@ export default function DocsPage() {
               />
             </section>
 
-            {/* 6. AI Agent Skill (SKILL.md) */}
-            <section id="agent-skill" className="scroll-mt-24 space-y-5 border-t border-[#27272A] pt-10">
+            {/* 6. Self-Hosting & TLS */}
+            <section id="self-hosting-tls" className="scroll-mt-24 space-y-5 border-t border-white/[0.08] pt-10">
               <div>
-                <span className="font-mono text-xs text-[#F59E0B]">06 / AI CODING AGENTS</span>
+                <span className="font-mono text-xs text-[#F59E0B]">07 / SELF-HOSTING & TLS</span>
+                <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
+                  Self-Hosting & TLS Termination
+                </h2>
+                <p className="mt-1.5 text-sm text-[#A1A1AA]">
+                  <code className="font-mono">sutradb-server</code> serves plain HTTP/gRPC by design
+                  (zero native TLS bloat), matching SutraDB Cloud on Render where HTTPS terminates
+                  at the edge and gRPC stays bound to loopback{" "}
+                  <code className="font-mono text-[#FAFAFA]">127.0.0.1:50051</code>. Run the HTTP
+                  bridge on port <code className="font-mono text-[#FAFAFA]">8765</code> (
+                  <code className="font-mono">--http-bridge-addr 127.0.0.1:8765</code>) behind Caddy,
+                  Nginx, Cloudflare, or Render so Bearer API keys are never sent in plaintext.
+                </p>
+              </div>
+
+              <CodeCard
+                title="Caddyfile (minimal HTTPS reverse proxy to :8765)"
+                code={CADDYFILE_EXAMPLE}
+                ariaLabel="Copy Caddyfile TLS proxy configuration"
+              />
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+                <div className="rounded-lg border border-white/[0.08] bg-[#111114] p-4">
+                  <div className="font-mono font-semibold text-[#F59E0B]">
+                    SUTRA_BEHIND_TLS_PROXY=1
+                  </div>
+                  <p className="mt-1 text-[#A1A1AA]">
+                    Set this env var when binding a container listener to{" "}
+                    <code className="font-mono text-[#FAFAFA]">0.0.0.0</code> behind a TLS proxy
+                    (already enabled in <code className="font-mono">Dockerfile.cloud</code>) to
+                    silence the non-loopback plaintext startup warning.
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/[0.08] bg-[#111114] p-4">
+                  <div className="font-mono font-semibold text-[#F59E0B]">
+                    sutradb-mcp container base: node:22-slim
+                  </div>
+                  <p className="mt-1 text-[#A1A1AA]">
+                    <code className="font-mono text-[#FAFAFA]">sutradb-core</code> Node N-API
+                    prebuilds target glibc (<code className="font-mono">linux-*-gnu</code>). Always
+                    use <code className="font-mono text-[#FAFAFA]">node:22-slim</code> — never{" "}
+                    <code className="font-mono text-[#EF4444]">node:22-alpine</code> (musl).
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            {/* 7. AI Agent Skill (SKILL.md) */}
+            <section id="agent-skill" className="scroll-mt-24 space-y-5 border-t border-white/[0.08] pt-10">
+              <div>
+                <span className="font-mono text-xs text-[#F59E0B]">08 / AI CODING AGENTS</span>
                 <h2 className="mt-1 text-xl font-semibold text-[#FAFAFA]">
                   AI Agent Skill (<code className="font-mono text-[#F59E0B]">SKILL.md</code>)
                 </h2>
