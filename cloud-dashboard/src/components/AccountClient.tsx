@@ -4,7 +4,6 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { UserIdentity } from "@supabase/supabase-js";
 import {
   AlertTriangle,
-  CheckCircle2,
   KeyRound,
   Link2,
   Loader2,
@@ -23,6 +22,7 @@ import { OtpCodeInput, type OtpInputStatus } from "@/components/OtpCodeInput";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useTheme } from "@/components/ThemeProvider";
 import { useToast } from "@/components/ToastProvider";
+import { PageHeader, StatusPill, SurfaceCard } from "@/components/ui";
 import { createClient } from "@/lib/supabase/client";
 import type { Profile, ThemePreference } from "@/lib/types";
 
@@ -181,7 +181,7 @@ export function AccountClient() {
       });
       toast({
         variant: "info",
-        title: `Theme set to ${next === "dark" ? "Dark Obsidian" : next === "light" ? "Crisp Light" : "System"}`,
+        title: `Theme set to ${next === "dark" ? "Slate Dark" : next === "light" ? "Crisp Light" : "System"}`,
       });
     } catch {
       // Local theme still applied cleanly
@@ -414,29 +414,24 @@ export function AccountClient() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-          Account & Security
-        </h1>
-        <p className="mt-1 text-sm text-[#A1A1AA]">
-          Manage personal profile details, theme preference, primary email/password, connected
-          OAuth providers, and TOTP 2FA.
-        </p>
-      </div>
+      <PageHeader
+        title="Account & Security"
+        description="Manage personal profile details, theme preference, primary email/password, connected OAuth providers, and TOTP 2FA."
+      />
 
       {/* Appearance Theme Switcher */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4">
+      <SurfaceCard className="p-6 space-y-4">
         <div>
-          <h2 className="text-sm font-semibold text-[#FAFAFA]">Theme Preference</h2>
-          <p className="mt-0.5 text-xs text-[#A1A1AA]">
+          <h2 className="text-sm font-semibold text-[var(--text)]">Theme Preference</h2>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
             Synced across this browser and saved to your user profile.
           </p>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {[
-            { id: "dark", label: "Dark Obsidian", desc: "#09090B + Saffron #F59E0B", icon: Moon },
-            { id: "light", label: "Crisp Light", desc: "#FAFAFA + Amber #D97706", icon: Sun },
+            { id: "dark", label: "Slate Dark", desc: "#07090D + Cyan #64D8E8", icon: Moon },
+            { id: "light", label: "Crisp Light", desc: "#F6F8FB + Cyan #0E7490", icon: Sun },
             { id: "system", label: "System Default", desc: "Follow OS preference", icon: Monitor },
           ].map(({ id, label, desc, icon: Icon }) => {
             const active = theme === id;
@@ -445,42 +440,47 @@ export function AccountClient() {
                 key={id}
                 type="button"
                 onClick={() => void handleThemeSelect(id as ThemePreference)}
-                className={`flex items-start gap-3 rounded-md border p-3.5 text-left transition-colors cursor-pointer ${
+                className={`flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors cursor-pointer ${
                   active
-                    ? "border-[#F59E0B] bg-[#F59E0B]/10"
-                    : "border-[#27272A] bg-[#09090B] hover:border-[#3F3F46]"
+                    ? "border-[var(--brand)]/55 bg-[var(--brand)]/10"
+                    : "border-[var(--line)] bg-[var(--canvas)] hover:border-[var(--line-strong)]"
                 }`}
               >
                 <Icon
                   className={`mt-0.5 h-4 w-4 shrink-0 ${
-                    active ? "text-[#F59E0B]" : "text-[#A1A1AA]"
+                    active ? "text-[var(--brand)]" : "text-[var(--text-tertiary)]"
                   }`}
                   aria-hidden="true"
                 />
                 <div>
-                  <div className="text-xs font-semibold text-[#FAFAFA]">{label}</div>
-                  <div className="mt-0.5 text-[11px] text-[#A1A1AA]">{desc}</div>
+                  <div className="text-xs font-semibold text-[var(--text)]">{label}</div>
+                  <div className="mt-0.5 text-[11px] font-mono text-[var(--text-tertiary)]">
+                    {desc}
+                  </div>
                 </div>
               </button>
             );
           })}
         </div>
-      </section>
+      </SurfaceCard>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Profile Form */}
         <form
           onSubmit={handleSaveProfile}
-          className="lg:col-span-6 rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4"
+          className="lg:col-span-6 rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 space-y-4"
         >
-          <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-            <UserCog className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+            <UserCog className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
             <h2>Personal Profile</h2>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label htmlFor="acc-first" className="block text-xs font-medium text-[#A1A1AA]">
+              <label
+                htmlFor="acc-first"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
+              >
                 First Name
               </label>
               <input
@@ -489,11 +489,14 @@ export function AccountClient() {
                 maxLength={64}
                 value={firstName}
                 onChange={(e) => setFirstName(e.target.value)}
-                className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
               />
             </div>
             <div>
-              <label htmlFor="acc-last" className="block text-xs font-medium text-[#A1A1AA]">
+              <label
+                htmlFor="acc-last"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
+              >
                 Last Name
               </label>
               <input
@@ -502,13 +505,16 @@ export function AccountClient() {
                 maxLength={64}
                 value={lastName}
                 onChange={(e) => setLastName(e.target.value)}
-                className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
               />
             </div>
           </div>
 
           <div>
-            <label htmlFor="acc-username" className="block text-xs font-medium text-[#A1A1AA]">
+            <label
+              htmlFor="acc-username"
+              className="block text-xs font-medium text-[var(--text-secondary)]"
+            >
               Display Username
             </label>
             <input
@@ -517,12 +523,15 @@ export function AccountClient() {
               maxLength={64}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
             />
           </div>
 
           <div>
-            <label htmlFor="acc-secondary-email" className="block text-xs font-medium text-[#A1A1AA]">
+            <label
+              htmlFor="acc-secondary-email"
+              className="block text-xs font-medium text-[var(--text-secondary)]"
+            >
               Secondary / Notification Email
             </label>
             <input
@@ -531,15 +540,15 @@ export function AccountClient() {
               value={secondaryEmail}
               onChange={(e) => setSecondaryEmail(e.target.value)}
               placeholder="alerts@company.com"
-              className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)]"
             />
           </div>
 
-          <div className="flex justify-end border-t border-[#27272A] pt-4">
+          <div className="flex justify-end border-t border-[var(--line)] pt-4">
             <button
               type="submit"
               disabled={savingProfile}
-              className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+              className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
             >
               {savingProfile && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
               <span>{savingProfile ? "Saving..." : "Save Profile"}</span>
@@ -551,29 +560,32 @@ export function AccountClient() {
         <div className="lg:col-span-6 space-y-6">
           <form
             onSubmit={handleUpdateEmail}
-            className="rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4"
+            className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 space-y-4"
           >
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-              <Mail className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+              <Mail className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               <h2>Primary Account Email</h2>
             </div>
             <div>
-              <label htmlFor="acc-primary-email" className="block text-xs font-medium text-[#A1A1AA]">
+              <label
+                htmlFor="acc-primary-email"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
+              >
                 Email Address
               </label>
-              <div className="mt-1.5 flex gap-2">
+              <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
                 <input
                   id="acc-primary-email"
                   type="email"
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
                   placeholder={primaryEmail || "you@company.com"}
-                  className="flex-1 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                  className="flex-1 rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
                 />
                 <button
                   type="submit"
                   disabled={savingEmail || !newEmail.trim() || newEmail.trim() === primaryEmail}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#09090B] px-3.5 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3.5 py-2 text-xs font-medium text-[var(--text)] hover:border-[var(--brand)]/40 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   {savingEmail && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                   <span>Update Email</span>
@@ -584,16 +596,19 @@ export function AccountClient() {
 
           <form
             onSubmit={handleUpdatePassword}
-            className="rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4"
+            className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 space-y-4"
           >
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-              <KeyRound className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+              <KeyRound className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               <h2>Update Password</h2>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="acc-new-pw" className="block text-xs font-medium text-[#A1A1AA]">
+                <label
+                  htmlFor="acc-new-pw"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
+                >
                   New Password
                 </label>
                 <input
@@ -603,11 +618,14 @@ export function AccountClient() {
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   placeholder="Min 8 characters"
-                  className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                  className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
                 />
               </div>
               <div>
-                <label htmlFor="acc-confirm-pw" className="block text-xs font-medium text-[#A1A1AA]">
+                <label
+                  htmlFor="acc-confirm-pw"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
+                >
                   Confirm Password
                 </label>
                 <input
@@ -617,7 +635,7 @@ export function AccountClient() {
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Repeat password"
-                  className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                  className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
                 />
               </div>
             </div>
@@ -626,7 +644,7 @@ export function AccountClient() {
               <button
                 type="submit"
                 disabled={savingPassword || !newPassword}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#09090B] px-3.5 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3.5 py-2 text-xs font-medium text-[var(--text)] hover:border-[var(--brand)]/40 disabled:opacity-50 cursor-pointer"
               >
                 {savingPassword && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                 <span>Set Password</span>
@@ -638,18 +656,18 @@ export function AccountClient() {
 
       {/* Connected Accounts & TOTP 2FA */}
       {loadingAuth ? (
-        <div className="flex items-center justify-center rounded-lg border border-[#27272A] bg-[#111114] py-10">
+        <div className="flex items-center justify-center rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] py-10">
           <SutraLoader size="sm" label="Loading security & connected identities..." />
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Connected OAuth Providers */}
-          <section className="lg:col-span-5 rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-              <Link2 className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+          <SurfaceCard className="lg:col-span-5 p-6 space-y-4">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+              <Link2 className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               <h2>Connected Accounts</h2>
             </div>
-            <p className="text-xs text-[#A1A1AA]">
+            <p className="text-xs text-[var(--text-secondary)]">
               Link GitHub or Google for seamless single sign-on. At least one identity or password
               must remain attached.
             </p>
@@ -661,18 +679,18 @@ export function AccountClient() {
               ].map(({ key, label, linked }) => (
                 <div
                   key={key}
-                  className="flex items-center justify-between gap-3 rounded-md border border-[#27272A] bg-[#09090B] px-3.5 py-3"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--canvas)] px-3.5 py-3"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-[#FAFAFA]">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text)]">
                       <span>{label}</span>
                       {linked && (
-                        <span className="rounded-full border border-[#22C55E]/40 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[10px] text-[#22C55E]">
+                        <StatusPill tone="success" className="text-[10px] py-0 px-2">
                           Connected
-                        </span>
+                        </StatusPill>
                       )}
                     </div>
-                    <p className="mt-0.5 truncate font-mono text-[11px] text-[#A1A1AA]">
+                    <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-tertiary)]">
                       {linked
                         ? (linked.identity_data?.email as string | undefined) ||
                           (linked.identity_data?.user_name as string | undefined) ||
@@ -691,7 +709,7 @@ export function AccountClient() {
                           ? "Add another sign-in method before disconnecting your only provider"
                           : `Disconnect ${label}`
                       }
-                      className="inline-flex items-center gap-1 rounded border border-[#27272A] px-2.5 py-1.5 text-[11px] font-medium text-[#A1A1AA] hover:border-[#EF4444]/40 hover:text-[#EF4444] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--danger)]/40 hover:text-[var(--danger)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
                     >
                       {unlinkingId === linked.identity_id ? (
                         <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -705,7 +723,7 @@ export function AccountClient() {
                       type="button"
                       disabled={linkingProvider !== null}
                       onClick={() => void handleLinkIdentity(key)}
-                      className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] disabled:opacity-50 cursor-pointer shrink-0"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--brand)]/40 bg-[var(--brand)]/10 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[#041418] disabled:opacity-50 cursor-pointer shrink-0"
                     >
                       {linkingProvider === key && (
                         <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -716,47 +734,53 @@ export function AccountClient() {
                 </div>
               ))}
             </div>
-          </section>
+          </SurfaceCard>
 
           {/* Two-Factor Authentication (TOTP MFA) */}
-          <section className="lg:col-span-7 rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-                <ShieldCheck className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+          <SurfaceCard className="lg:col-span-7 p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                <ShieldCheck className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
                 <h2>Two-Factor Authentication (TOTP 2FA)</h2>
               </div>
 
               {verifiedFactor && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#22C55E]/40 bg-[#22C55E]/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#22C55E]">
-                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                  <span>Active (AAL2)</span>
-                </span>
+                <StatusPill tone="success" dot>
+                  Active (AAL2)
+                </StatusPill>
               )}
             </div>
 
             {verifiedFactor ? (
               <div className="space-y-4">
-                <p className="text-xs leading-relaxed text-[#A1A1AA]">
-                  Authenticator app 2FA is active (<code className="font-mono text-[#FAFAFA]">{verifiedFactor.friendlyName || "TOTP Factor"}</code>). Sign-ins require a 6-digit verification code on{" "}
-                  <code className="font-mono text-[#F59E0B]">/mfa-verify</code>.
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                  Authenticator app 2FA is active (
+                  <code className="font-mono text-[var(--text)]">
+                    {verifiedFactor.friendlyName || "TOTP Factor"}
+                  </code>
+                  ). Sign-ins require a 6-digit verification code on{" "}
+                  <code className="font-mono text-[var(--brand)]">/mfa-verify</code>.
                 </p>
 
                 {confirmDisable2fa ? (
-                  <div className="flex flex-wrap items-center gap-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]">
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444]" aria-hidden="true" />
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 text-xs text-[var(--text)]">
+                    <AlertTriangle
+                      className="h-4 w-4 shrink-0 text-[var(--danger)]"
+                      aria-hidden="true"
+                    />
                     <span className="flex-1">Disable TOTP 2FA on this account?</span>
                     <button
                       type="button"
                       disabled={disabling2fa}
                       onClick={() => void handleDisable2fa()}
-                      className="rounded bg-[#EF4444] px-3 py-1 font-semibold text-white hover:bg-[#DC2626] disabled:opacity-60 cursor-pointer"
+                      className="rounded-lg bg-[var(--danger)] px-3 py-1 font-semibold text-[var(--on-danger)] hover:opacity-90 disabled:opacity-60 cursor-pointer"
                     >
                       {disabling2fa ? "Disabling..." : "Confirm Disable"}
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmDisable2fa(false)}
-                      className="rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--canvas)] px-2.5 py-1 text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -765,7 +789,7 @@ export function AccountClient() {
                   <button
                     type="button"
                     onClick={() => setConfirmDisable2fa(true)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-2 text-xs font-medium text-[#EF4444] hover:bg-[#EF4444] hover:text-white transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3.5 py-2 text-xs font-medium text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] transition-colors cursor-pointer"
                   >
                     <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Disable 2FA</span>
@@ -774,27 +798,29 @@ export function AccountClient() {
               </div>
             ) : enrolling ? (
               <div className="space-y-4">
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-start rounded-md border border-[#F59E0B]/35 bg-[#09090B] p-4">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start rounded-xl border border-[var(--brand)]/35 bg-[var(--canvas)] p-4">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={enrolling.qrCode}
                     alt="Scan TOTP QR code with authenticator app"
-                    className="h-40 w-40 shrink-0 rounded-md border border-[#27272A] bg-white p-2"
+                    className="h-40 w-40 shrink-0 rounded-lg border border-[var(--line)] bg-white p-2"
                   />
                   <div className="min-w-0 flex-1 space-y-3">
-                    <div className="text-xs text-[#FAFAFA] font-medium">
+                    <div className="text-xs text-[var(--text)] font-medium">
                       1. Scan with 1Password, Google Authenticator, or Authy
                     </div>
                     <div>
-                      <div className="text-[11px] text-[#A1A1AA]">Or enter secret manually:</div>
-                      <div className="mt-1 flex items-center justify-between gap-2 rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5">
-                        <code className="truncate font-mono text-[11px] text-[#F59E0B]">
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        Or enter secret manually:
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5">
+                        <code className="truncate font-mono text-[11px] text-[var(--brand)]">
                           {enrolling.secret}
                         </code>
                         <CopyButton value={enrolling.secret} iconOnly ariaLabel="Copy TOTP secret" />
                       </div>
                     </div>
-                    <div className="text-xs text-[#A1A1AA]">
+                    <div className="text-xs text-[var(--text-secondary)]">
                       2. Enter the 6-digit code below to complete enrollment:
                     </div>
                   </div>
@@ -823,7 +849,7 @@ export function AccountClient() {
                       setMfaCode("");
                       setMfaError(null);
                     }}
-                    className="rounded-md border border-[#27272A] px-3 py-1.5 text-xs text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                    className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
                   >
                     Cancel setup
                   </button>
@@ -831,7 +857,7 @@ export function AccountClient() {
               </div>
             ) : (
               <div className="space-y-4">
-                <p className="text-xs leading-relaxed text-[#A1A1AA]">
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                   Protect your SutraDB Cloud workspace and API keys with a Time-based One-Time
                   Password (TOTP) authenticator app.
                 </p>
@@ -839,7 +865,7 @@ export function AccountClient() {
                   type="button"
                   disabled={startingEnroll}
                   onClick={() => void handleStartMfaEnroll()}
-                  className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+                  className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
                 >
                   {startingEnroll ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -852,7 +878,7 @@ export function AccountClient() {
                 </button>
               </div>
             )}
-          </section>
+          </SurfaceCard>
         </div>
       )}
     </div>

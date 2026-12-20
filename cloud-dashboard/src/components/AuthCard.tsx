@@ -214,18 +214,18 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
   };
 
   return (
-    <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-6 sm:p-8 shadow-2xl shadow-black/50">
+    <div className="w-full rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 sm:p-8 specular-top">
       <div className="flex items-center gap-3">
-        <SutraLogo size={40} />
-        <div>
-          <h1 className="text-lg font-semibold text-[#FAFAFA]">
+        <SutraLogo size={38} />
+        <div className="min-w-0">
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--text)]">
             {forgotMode
               ? "Reset your password"
               : initialMode === "signup"
                 ? "Create your SutraDB account"
                 : "Sign in to SutraDB Cloud"}
           </h1>
-          <p className="text-xs text-[#A1A1AA]">
+          <p className="text-xs text-[var(--text-secondary)]">
             Auto-provisions your isolated Hobby workspace
           </p>
         </div>
@@ -233,23 +233,23 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
 
       {/* Auth Mode Switcher Tabs */}
       {!forgotMode && (
-        <div className="mt-5 grid grid-cols-2 rounded-md border border-[#27272A] bg-[#09090B] p-1 text-xs font-medium">
+        <div className="mt-5 grid grid-cols-2 rounded-xl border border-[var(--line)] bg-[var(--canvas)] p-1 text-xs font-medium">
           <Link
             href={nextParam ? `/login?next=${encodeURIComponent(safeNext)}` : "/login"}
-            className={`rounded py-1.5 text-center transition-colors ${
+            className={`rounded-lg py-1.5 text-center transition-colors ${
               initialMode === "login"
-                ? "bg-[#18181C] text-[#FAFAFA] border border-[#27272A]"
-                : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                ? "border border-[var(--line-strong)] bg-[var(--surface-2)] text-[var(--text)]"
+                : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text)]"
             }`}
           >
             Sign In
           </Link>
           <Link
             href={nextParam ? `/signup?next=${encodeURIComponent(safeNext)}` : "/signup"}
-            className={`rounded py-1.5 text-center transition-colors ${
+            className={`rounded-lg py-1.5 text-center transition-colors ${
               initialMode === "signup"
-                ? "bg-[#18181C] text-[#FAFAFA] border border-[#27272A]"
-                : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                ? "border border-[var(--line-strong)] bg-[var(--surface-2)] text-[var(--text)]"
+                : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text)]"
             }`}
           >
             Create Account
@@ -260,17 +260,17 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
       {displayedError && (
         <div
           role="alert"
-          className="mt-4 space-y-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+          className="mt-4 space-y-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 text-xs text-[var(--danger)]"
         >
           <div className="flex items-start gap-2.5">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
-            <span>{displayedError}</span>
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span className="text-[var(--text)]">{displayedError}</span>
           </div>
           {needsEmailConfirm && email.trim() && (
             <button
               type="button"
               onClick={() => void handleGoVerifyEmail()}
-              className="ml-6 font-semibold text-[#F59E0B] underline hover:text-[#D97706] cursor-pointer"
+              className="ml-6 font-semibold text-[var(--brand)] underline hover:opacity-85 cursor-pointer"
             >
               Enter 6-digit email OTP code →
             </button>
@@ -281,9 +281,9 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
       {infoMsg && (
         <div
           role="status"
-          className="mt-4 flex items-start gap-2.5 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 p-3 text-xs text-[#FAFAFA]"
+          className="mt-4 flex items-start gap-2.5 rounded-xl border border-[var(--success)]/40 bg-[var(--success)]/10 p-3 text-xs text-[var(--text)]"
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22C55E] mt-0.5" aria-hidden="true" />
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--success)] mt-0.5" aria-hidden="true" />
           <span>{infoMsg}</span>
         </div>
       )}
@@ -295,7 +295,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
               type="button"
               onClick={() => void handleOAuth("github")}
               disabled={oauthLoading !== null || submitting}
-              className="inline-flex items-center justify-center gap-2 rounded-md bg-[#F59E0B] px-3.5 py-2.5 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+              className="btn-primary-brand inline-flex items-center justify-center gap-2 rounded-[10px] px-3.5 py-2.5 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
             >
               {oauthLoading === "github" ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -311,7 +311,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
               type="button"
               onClick={() => void handleOAuth("google")}
               disabled={oauthLoading !== null || submitting}
-              className="inline-flex items-center justify-center gap-2 rounded-md border border-[#27272A] bg-[#09090B] px-3.5 py-2.5 text-xs font-semibold text-[#FAFAFA] transition-colors hover:border-[#F59E0B]/40 hover:bg-[#18181C] disabled:opacity-60 cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 rounded-[10px] border border-[var(--line-strong)] bg-[var(--canvas)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text)] transition-colors hover:bg-[var(--surface-2)] disabled:opacity-60 cursor-pointer"
             >
               {oauthLoading === "google" ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -339,20 +339,20 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
             </button>
           </div>
 
-          <div className="my-5 flex items-center gap-3 text-[11px] uppercase tracking-wider text-[#A1A1AA]">
-            <span className="h-px flex-1 bg-[#27272A]" aria-hidden="true" />
+          <div className="my-5 flex items-center gap-3 text-[11px] font-mono uppercase tracking-wider text-[var(--text-tertiary)]">
+            <span className="h-px flex-1 bg-[var(--line)]" aria-hidden="true" />
             <span>or email</span>
-            <span className="h-px flex-1 bg-[#27272A]" aria-hidden="true" />
+            <span className="h-px flex-1 bg-[var(--line)]" aria-hidden="true" />
           </div>
 
           <form onSubmit={handleEmailSubmit} className="space-y-3.5">
             <div>
-              <label htmlFor="auth-email" className="block text-xs font-medium text-[#A1A1AA]">
+              <label htmlFor="auth-email" className="block text-xs font-medium text-[var(--text-secondary)]">
                 Email address
               </label>
               <div className="relative mt-1.5">
                 <Mail
-                  className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#A1A1AA]"
+                  className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--text-tertiary)]"
                   aria-hidden="true"
                 />
                 <input
@@ -363,14 +363,14 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@company.com"
-                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] pl-9 pr-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+                  className="w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] pl-9 pr-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
                 />
               </div>
             </div>
 
             <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor="auth-password" className="block text-xs font-medium text-[#A1A1AA]">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="auth-password" className="block text-xs font-medium text-[var(--text-secondary)]">
                   Password
                 </label>
                 {initialMode === "login" && (
@@ -381,7 +381,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
                       setErrorMsg("");
                       setInfoMsg("");
                     }}
-                    className="text-[11px] text-[#F59E0B] hover:underline cursor-pointer"
+                    className="text-[11px] font-medium text-[var(--brand)] hover:underline cursor-pointer"
                   >
                     Forgot password?
                   </button>
@@ -389,7 +389,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
               </div>
               <div className="relative mt-1.5">
                 <KeyRound
-                  className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#A1A1AA]"
+                  className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--text-tertiary)]"
                   aria-hidden="true"
                 />
                 <input
@@ -401,7 +401,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={initialMode === "signup" ? "Minimum 8 characters" : "••••••••"}
-                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] pl-9 pr-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+                  className="w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] pl-9 pr-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
                 />
               </div>
             </div>
@@ -410,7 +410,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
               <div>
                 <label
                   htmlFor="auth-password-confirm"
-                  className="block text-xs font-medium text-[#A1A1AA]"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
                 >
                   Confirm password
                 </label>
@@ -423,7 +423,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Repeat password"
-                  className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+                  className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
                 />
               </div>
             )}
@@ -431,7 +431,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
             <button
               type="submit"
               disabled={submitting || oauthLoading !== null}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/15 px-4 py-2.5 text-xs font-semibold text-[#F59E0B] transition-colors hover:bg-[#F59E0B] hover:text-[#09090B] disabled:opacity-60 cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 rounded-[10px] border border-[var(--brand)]/40 bg-[var(--brand)]/12 px-4 py-2.5 text-xs font-semibold text-[var(--brand)] transition-colors hover:bg-[var(--brand)] hover:text-[#041418] disabled:opacity-60 cursor-pointer"
             >
               {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
               <span>
@@ -448,12 +448,12 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
         </>
       ) : (
         <form onSubmit={handleForgotSubmit} className="mt-5 space-y-4">
-          <p className="text-xs leading-relaxed text-[#A1A1AA]">
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
             Enter the email address registered to your SutraDB account and we will send you a
             password recovery link.
           </p>
           <div>
-            <label htmlFor="reset-email" className="block text-xs font-medium text-[#A1A1AA]">
+            <label htmlFor="reset-email" className="block text-xs font-medium text-[var(--text-secondary)]">
               Email address
             </label>
             <input
@@ -463,7 +463,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@company.com"
-              className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
             />
           </div>
           <div className="flex items-center gap-2">
@@ -474,14 +474,14 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
                 setErrorMsg("");
                 setInfoMsg("");
               }}
-              className="rounded-md border border-[#27272A] px-3 py-2 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+              className="rounded-[10px] border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
             >
               Back
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+              className="btn-primary-brand flex-1 inline-flex items-center justify-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
             >
               {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
               <span>{submitting ? "Sending..." : "Send Reset Link"}</span>
@@ -490,21 +490,21 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
         </form>
       )}
 
-      <div className="mt-6 rounded-md border border-[#27272A] bg-[#09090B] p-3.5 text-xs text-[#A1A1AA] space-y-1.5">
-        <div className="flex items-center gap-2 font-medium text-[#FAFAFA]">
-          <ShieldCheck className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
-          <span>Zero raw secret storage & TOTP 2FA ready</span>
+      <div className="mt-6 rounded-xl border border-[var(--line)] bg-[var(--canvas)] p-3.5 text-xs text-[var(--text-secondary)] space-y-1">
+        <div className="flex items-center gap-2 font-medium text-[var(--text)]">
+          <ShieldCheck className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
+          <span>Zero raw secret storage &amp; TOTP 2FA ready</span>
         </div>
         <p className="leading-relaxed">
-          API secrets (<code className="font-mono text-[#F59E0B]">sk_sutra_...</code>) are
+          API secrets (<code className="font-mono text-[var(--brand)]">sk_sutra_...</code>) are
           hashed via SHA-256 inside SutraDB and revealed once upon creation.
         </p>
       </div>
 
-      <div className="mt-6 flex items-center justify-between text-xs text-[#A1A1AA]">
+      <div className="mt-5 flex items-center justify-between text-xs text-[var(--text-secondary)]">
         <Link
           href="/"
-          className="inline-flex items-center gap-1.5 hover:text-[#FAFAFA] transition-colors"
+          className="inline-flex items-center gap-1.5 hover:text-[var(--text)] transition-colors"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Back to home</span>
@@ -513,7 +513,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
           href="https://sutradb-playground.onrender.com"
           target="_blank"
           rel="noopener noreferrer"
-          className="hover:text-[#F59E0B] transition-colors"
+          className="hover:text-[var(--brand)] transition-colors"
         >
           Public Playground ↗
         </a>

@@ -156,19 +156,19 @@ export function OtpCodeInput({
 
   const boxStatusClass =
     status === "success"
-      ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
+      ? "border-[var(--success)] bg-[var(--success)]/12 text-[var(--success)]"
       : status === "error"
-        ? "border-[#EF4444] bg-[#EF4444]/10 text-[#FCA5A5]"
+        ? "border-[var(--danger)] bg-[var(--danger)]/10 text-[var(--danger)]"
         : status === "verifying"
-          ? "border-[#F59E0B]/60 bg-[#F59E0B]/10 text-[#F59E0B]"
-          : "border-[#27272A] bg-[#09090B] text-[#FAFAFA] focus:border-[#F59E0B] focus:shadow-[0_0_0_3px_rgba(245,158,11,0.2)]";
+          ? "border-[var(--brand)]/60 bg-[var(--brand)]/10 text-[var(--brand)]"
+          : "border-[var(--line)] bg-[var(--canvas)] text-[var(--text)] focus:border-[var(--brand)]";
 
   return (
     <div className="space-y-3">
       <div
         role="group"
         aria-label={label}
-        className={`relative overflow-hidden rounded-lg border border-[#27272A] bg-[#09090B]/70 p-3 ${
+        className={`relative overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--canvas-raised)] p-3 ${
           status === "error" ? "otp-shake" : ""
         }`}
       >
@@ -179,7 +179,7 @@ export function OtpCodeInput({
           />
         )}
 
-        <div className="relative z-10 grid grid-cols-6 gap-2 sm:gap-2.5">
+        <div className="relative z-10 grid grid-cols-6 gap-1.5 sm:gap-2.5">
           {chars.map((digit, idx) => {
             const popped = poppedSet.includes(idx);
             return (
@@ -200,7 +200,7 @@ export function OtpCodeInput({
                 onChange={(e) => handleBoxChange(idx, e.target.value)}
                 onKeyDown={(e) => handleKeyDown(idx, e)}
                 onFocus={(e) => e.currentTarget.select()}
-                className={`h-12 sm:h-14 w-full rounded-md border text-center font-mono-tabular text-lg sm:text-xl font-semibold transition-all duration-150 focus:outline-none disabled:cursor-not-allowed ${boxStatusClass} ${
+                className={`h-11 sm:h-14 w-full rounded-lg border text-center font-mono-tabular text-lg sm:text-xl font-semibold transition-all duration-150 disabled:cursor-not-allowed ${boxStatusClass} ${
                   popped ? "otp-digit-pop" : ""
                 }`}
               />
@@ -210,18 +210,20 @@ export function OtpCodeInput({
       </div>
 
       {status === "verifying" && (
-        <p className="font-mono text-xs text-[#F59E0B]">Verifying code...</p>
+        <p role="status" className="font-mono text-xs text-[var(--brand)]">
+          Verifying code...
+        </p>
       )}
 
       {status === "success" && (
-        <p className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-[#22C55E]">
+        <p role="status" className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-[var(--success)]">
           <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
           <span>Code verified</span>
         </p>
       )}
 
       {status === "error" && errorMessage && (
-        <p role="alert" className="text-xs text-[#EF4444]">
+        <p role="alert" className="text-xs text-[var(--danger)]">
           {errorMessage}
         </p>
       )}

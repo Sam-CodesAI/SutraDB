@@ -14,7 +14,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
-import { SutraLoader } from "@/components/SutraLogo";
+import { PageHeader, SkeletonMetricRow, StatusPill, SurfaceCard } from "@/components/ui";
 import type { AdminOverviewResponse } from "@/lib/types";
 
 export function AdminClient() {
@@ -138,40 +138,34 @@ export function AdminClient() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-[#F59E0B]">
-            <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Owner Command Center</span>
-          </div>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-            Cluster Operations
-          </h1>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void refresh()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 self-start rounded-md border border-[#27272A] bg-[#111114] px-3 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] disabled:opacity-50 cursor-pointer"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[#F59E0B]" : "text-[#A1A1AA]"}`}
-            aria-hidden="true"
-          />
-          <span>Refresh Telemetry</span>
-        </button>
-      </div>
+      <PageHeader
+        eyebrow="Owner Command Center"
+        title="Cluster Operations"
+        actions={
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--surface-1)] px-3 py-2 text-xs font-medium text-[var(--text)] hover:border-[var(--line-strong)] hover:bg-[var(--surface-2)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[var(--brand)]" : "text-[var(--text-tertiary)]"}`}
+              aria-hidden="true"
+            />
+            <span>Refresh Telemetry</span>
+          </button>
+        }
+      />
 
       {data && !data.engine_online && (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-3 text-xs text-[#FDE68A]"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-4 py-3 text-xs text-[var(--text)]"
         >
           <div className="flex items-start gap-2">
-            <Clock className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5" aria-hidden="true" />
+            <Clock className="h-4 w-4 shrink-0 text-[var(--warning)] mt-0.5" aria-hidden="true" />
             <span>
-              <strong>Engine Standby:</strong>{" "}
+              <strong className="text-[var(--warning)]">Engine Standby:</strong>{" "}
               {data.engine_error ||
                 "Set SUTRADB_ADMIN_KEY & SUTRADB_ADMIN_URL to pull live SutraDB node telemetry."}
             </span>
@@ -182,122 +176,114 @@ export function AdminClient() {
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-xs text-[#FCA5A5]"
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-4 text-xs text-[var(--text)]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--danger)] mt-0.5" aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
 
       {loading && !data ? (
         <div className="space-y-4">
-          <div className="flex items-center justify-center rounded-lg border border-[#27272A] bg-[#111114] py-8">
-            <SutraLoader size="md" label="Loading cluster telemetry..." />
-          </div>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5 animate-pulse">
-            <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
-            <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
-            <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
-            <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
-            <div className="h-24 rounded-lg border border-[#27272A] bg-[#111114]" />
-          </div>
-          <div className="h-56 rounded-lg border border-[#27272A] bg-[#111114] animate-pulse" />
+          <SkeletonMetricRow count={4} />
+          <div className="h-56 rounded-2xl border border-[var(--line)] skeleton-shimmer" />
         </div>
       ) : (
         <>
           {/* Global Cluster Telemetry */}
           <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="rounded-lg border border-[#F59E0B]/30 bg-[#111114] p-4">
-              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+            <SurfaceCard className="border-[var(--brand)]/35 p-4">
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>Total Users</span>
-                <Users className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <Users className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               </div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
                 {totalUsers.toLocaleString()}
               </div>
-              <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <p className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)]">
                 {onboardedUsers} / {users.length} onboarded
               </p>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
-              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+            <SurfaceCard className="p-4">
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>Cluster Docs</span>
-                <Database className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <Database className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               </div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
                 {(cluster?.total_docs ?? 0).toLocaleString()}
               </div>
-              <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <p className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)]">
                 {cluster?.resident_collections ?? 0} / {cluster?.total_collections ?? 0} resident
               </p>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
-              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+            <SurfaceCard className="p-4">
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>Disk Footprint</span>
-                <HardDrive className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <HardDrive className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               </div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
-                {totalDiskMb} <span className="text-xs font-normal text-[#A1A1AA]">MB</span>
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
+                {totalDiskMb}{" "}
+                <span className="text-xs font-normal text-[var(--text-tertiary)]">MB</span>
               </div>
-              <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <p className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)]">
                 {cluster?.tenants.length ?? 0} active engine tenant(s)
               </p>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
-              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+            <SurfaceCard className="p-4">
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>Total Queries</span>
-                <Activity className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <Activity className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
               </div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
                 {(cluster?.total_queries ?? 0).toLocaleString()}
               </div>
-              <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <p className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)]">
                 Engine keys: {data?.keys.length ?? 0}
               </p>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
-              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+            <SurfaceCard className="p-4">
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>R2 Sync Engine</span>
-                <HardDrive
-                  className={`h-4 w-4 ${cluster?.r2_enabled ? "text-[#22C55E]" : "text-[#F59E0B]"}`}
+                <Shield
+                  className={`h-4 w-4 ${cluster?.r2_enabled ? "text-[var(--success)]" : "text-[var(--warning)]"}`}
                   aria-hidden="true"
                 />
               </div>
-              <div className="mt-2 font-mono-tabular text-lg font-semibold text-[#FAFAFA]">
+              <div className="mt-2 font-mono-tabular text-lg font-semibold text-[var(--text)]">
                 {!data?.engine_online
                   ? "Pending"
                   : cluster?.r2_enabled
                     ? `LSN ${cluster.r2_synced_lsn}`
                     : "Disabled"}
               </div>
-              <p className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <p className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)] truncate">
                 {cluster?.r2_last_sync_ts
                   ? new Date(cluster.r2_last_sync_ts * 1000).toISOString()
                   : "No remote ack yet"}
               </p>
-            </div>
+            </SurfaceCard>
           </section>
 
           {/* Recent Signups Table (Supabase profiles) */}
-          <section className="rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
-            <div className="flex items-center justify-between border-b border-[#27272A] px-5 py-3.5">
+          <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-5 py-3.5">
               <div className="flex items-center gap-2">
-                <Users className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-                <h2 className="text-sm font-semibold text-[#FAFAFA]">
+                <Users className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-[var(--text)]">
                   Recent Signups ({totalUsers.toLocaleString()})
                 </h2>
               </div>
-              <span className="font-mono text-[11px] text-[#A1A1AA]">
+              <span className="font-mono text-[11px] text-[var(--text-tertiary)]">
                 Showing latest {users.length}
               </span>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+              <table className="w-full min-w-[680px] text-left text-xs">
+                <thead className="border-b border-[var(--line)] bg-[var(--canvas-raised)] text-[var(--text-secondary)]">
                   <tr>
                     <th className="px-5 py-2.5 font-medium">User / Workspace</th>
                     <th className="px-5 py-2.5 font-medium">Workspace ID</th>
@@ -307,11 +293,12 @@ export function AdminClient() {
                     <th className="px-5 py-2.5 font-medium">Signed Up</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#27272A]">
+                <tbody className="divide-y divide-[var(--line)]">
                   {users.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-5 py-6 text-center text-[#A1A1AA]">
-                        No user profiles visible yet (confirm owner RLS policy is applied in Supabase).
+                      <td colSpan={6} className="px-5 py-6 text-center text-[var(--text-secondary)]">
+                        No user profiles visible yet (confirm owner RLS policy is applied in
+                        Supabase).
                       </td>
                     </tr>
                   ) : (
@@ -321,42 +308,39 @@ export function AdminClient() {
                         ? `@${u.github_username}`
                         : fullName || u.id.slice(0, 8);
                       return (
-                        <tr key={u.id} className="hover:bg-[#18181C]/60">
+                        <tr key={u.id} className="hover:bg-[var(--surface-2)]/50">
                           <td className="px-5 py-3">
-                            <div className="font-medium text-[#FAFAFA]">{label}</div>
-                            <div className="text-[11px] text-[#A1A1AA]">
+                            <div className="font-medium text-[var(--text)]">{label}</div>
+                            <div className="text-[11px] text-[var(--text-tertiary)]">
                               {u.workspace_name || "Personal Workspace"}
                             </div>
                           </td>
-                          <td className="px-5 py-3 font-mono text-[#F59E0B]">
+                          <td className="px-5 py-3 font-mono text-[var(--brand)]">
                             {u.tenant_namespace}
                           </td>
                           <td className="px-5 py-3">
-                            <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#FAFAFA]">
+                            <StatusPill tone="neutral" className="uppercase text-[10px] py-0 px-2">
                               {u.tier}
-                            </span>
+                            </StatusPill>
                             {u.use_case && (
-                              <div className="mt-1 text-[11px] text-[#A1A1AA]">
+                              <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
                                 {u.use_case}
                               </div>
                             )}
                           </td>
                           <td className="px-5 py-3">
-                            {u.onboarding_completed ? (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-[#22C55E]/40 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[10px] text-[#22C55E]">
-                                Complete
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2 py-0.5 font-mono text-[10px] text-[#F59E0B]">
-                                Pending
-                              </span>
-                            )}
+                            <StatusPill
+                              tone={u.onboarding_completed ? "success" : "warning"}
+                              className="text-[10px] py-0 px-2"
+                            >
+                              {u.onboarding_completed ? "Complete" : "Pending"}
+                            </StatusPill>
                           </td>
-                          <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
+                          <td className="px-5 py-3 font-mono-tabular text-[var(--text-secondary)]">
                             {u.active_keys_count} key(s) · {u.collections_count} col(s) ·{" "}
                             {u.docs_count.toLocaleString()} docs
                           </td>
-                          <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
+                          <td className="px-5 py-3 font-mono-tabular text-[var(--text-secondary)]">
                             {new Date(u.created_at).toLocaleDateString("en-US", {
                               month: "short",
                               day: "numeric",
@@ -373,15 +357,15 @@ export function AdminClient() {
           </section>
 
           {/* All Tenants Table */}
-          <section className="rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
-            <div className="border-b border-[#27272A] px-5 py-3.5">
-              <h2 className="text-sm font-semibold text-[#FAFAFA]">
+          <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
+            <div className="border-b border-[var(--line)] px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-[var(--text)]">
                 Tenants ({cluster?.tenants.length ?? 0})
               </h2>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+              <table className="w-full min-w-[580px] text-left text-xs">
+                <thead className="border-b border-[var(--line)] bg-[var(--canvas-raised)] text-[var(--text-secondary)]">
                   <tr>
                     <th className="px-5 py-2.5 font-medium">Namespace</th>
                     <th className="px-5 py-2.5 font-medium">Collections</th>
@@ -391,26 +375,28 @@ export function AdminClient() {
                     <th className="px-5 py-2.5 font-medium">Resident</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#27272A] font-mono-tabular">
+                <tbody className="divide-y divide-[var(--line)] font-mono-tabular">
                   {(cluster?.tenants ?? []).length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-5 py-6 text-center text-[#A1A1AA]">
+                      <td colSpan={6} className="px-5 py-6 text-center text-[var(--text-secondary)]">
                         No tenant telemetry reported yet.
                       </td>
                     </tr>
                   ) : (
                     cluster!.tenants.map((t) => (
-                      <tr key={t.tenant_namespace} className="hover:bg-[#18181C]/60">
-                        <td className="px-5 py-3 text-[#F59E0B]">{t.tenant_namespace}</td>
-                        <td className="px-5 py-3 text-[#FAFAFA]">{t.collections}</td>
-                        <td className="px-5 py-3 text-[#FAFAFA]">{t.docs.toLocaleString()}</td>
-                        <td className="px-5 py-3 text-[#A1A1AA]">
+                      <tr key={t.tenant_namespace} className="hover:bg-[var(--surface-2)]/50">
+                        <td className="px-5 py-3 text-[var(--brand)]">{t.tenant_namespace}</td>
+                        <td className="px-5 py-3 text-[var(--text)]">{t.collections}</td>
+                        <td className="px-5 py-3 text-[var(--text)]">{t.docs.toLocaleString()}</td>
+                        <td className="px-5 py-3 text-[var(--text-secondary)]">
                           {(t.disk_bytes / (1024 * 1024)).toFixed(2)}
                         </td>
-                        <td className="px-5 py-3 text-[#FAFAFA]">
+                        <td className="px-5 py-3 text-[var(--text)]">
                           {t.queries_total.toLocaleString()}
                         </td>
-                        <td className="px-5 py-3 text-[#A1A1AA]">{t.resident_collections}</td>
+                        <td className="px-5 py-3 text-[var(--text-secondary)]">
+                          {t.resident_collections}
+                        </td>
                       </tr>
                     ))
                   )}
@@ -420,18 +406,18 @@ export function AdminClient() {
           </section>
 
           {/* All Cluster Keys with Kill-Switch */}
-          <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
-            <div className="flex items-center justify-between border-b border-[#27272A] px-5 py-3.5">
+          <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-3.5">
               <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-                <h2 className="text-sm font-semibold text-[#FAFAFA]">
+                <KeyRound className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                <h2 className="text-sm font-semibold text-[var(--text)]">
                   Engine Keys ({data?.keys.length ?? 0})
                 </h2>
               </div>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+              <table className="w-full min-w-[680px] text-left text-xs">
+                <thead className="border-b border-[var(--line)] bg-[var(--canvas-raised)] text-[var(--text-secondary)]">
                   <tr>
                     <th className="px-5 py-2.5 font-medium">Key ID</th>
                     <th className="px-5 py-2.5 font-medium">Prefix</th>
@@ -441,10 +427,10 @@ export function AdminClient() {
                     <th className="px-5 py-2.5 text-right font-medium">Kill Switch</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#27272A] font-mono-tabular">
+                <tbody className="divide-y divide-[var(--line)] font-mono-tabular">
                   {(data?.keys ?? []).length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-5 py-6 text-center text-[#A1A1AA]">
+                      <td colSpan={6} className="px-5 py-6 text-center text-[var(--text-secondary)]">
                         No keys returned from engine.
                       </td>
                     </tr>
@@ -455,13 +441,13 @@ export function AdminClient() {
                       const isEnvRoot = k.key_id.startsWith("env_") && !k.tenant_namespace;
 
                       return (
-                        <tr key={k.key_id} className="hover:bg-[#18181C]/60">
-                          <td className="px-5 py-3 text-[#FAFAFA]">
+                        <tr key={k.key_id} className="hover:bg-[var(--surface-2)]/50">
+                          <td className="px-5 py-3 text-[var(--text)]">
                             <div>{k.key_id}</div>
                             {(k.agent_id || typeof k.expires_at === "number") && (
-                              <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-[#A1A1AA]">
+                              <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-[var(--text-tertiary)]">
                                 {k.agent_id && (
-                                  <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[#FAFAFA]">
+                                  <span className="rounded border border-[var(--line)] bg-[var(--canvas)] px-1.5 py-0.5 text-[var(--text)]">
                                     agent:{k.agent_id}
                                   </span>
                                 )}
@@ -474,25 +460,27 @@ export function AdminClient() {
                               </div>
                             )}
                           </td>
-                          <td className="px-5 py-3 text-[#F59E0B]">{k.key_prefix}</td>
-                          <td className="px-5 py-3 text-[#FAFAFA]">{k.role}</td>
-                          <td className="px-5 py-3 text-[#A1A1AA]">
+                          <td className="px-5 py-3 text-[var(--brand)]">{k.key_prefix}</td>
+                          <td className="px-5 py-3 text-[var(--text)]">{k.role}</td>
+                          <td className="px-5 py-3 text-[var(--text-secondary)]">
                             {k.tenant_namespace ?? "cluster-admin"}
                           </td>
-                          <td className="px-5 py-3 text-[#A1A1AA]">
+                          <td className="px-5 py-3 text-[var(--text-secondary)]">
                             {k.max_qps ?? "∞"} QPS · {k.max_docs ?? "∞"} docs ·{" "}
                             {k.max_collections ?? "∞"} cols
                           </td>
                           <td className="px-5 py-3 text-right">
                             {isEnvRoot ? (
-                              <span className="text-[11px] text-[#A1A1AA]">Env Root</span>
+                              <span className="text-[11px] text-[var(--text-tertiary)]">
+                                Env Root
+                              </span>
                             ) : confirming ? (
                               <div className="inline-flex items-center gap-2">
                                 <button
                                   type="button"
                                   onClick={() => void handleRevoke(k.key_id)}
                                   disabled={revoking}
-                                  className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] disabled:opacity-60 cursor-pointer"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--danger)] px-2.5 py-1 text-[11px] font-semibold text-[var(--on-danger)] hover:opacity-90 disabled:opacity-60 cursor-pointer"
                                 >
                                   {revoking && (
                                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -503,7 +491,7 @@ export function AdminClient() {
                                   type="button"
                                   onClick={() => setConfirmKeyId(null)}
                                   disabled={revoking}
-                                  className="rounded border border-[#27272A] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                                  className="rounded-lg border border-[var(--line)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
                                 >
                                   Cancel
                                 </button>
@@ -512,7 +500,7 @@ export function AdminClient() {
                               <button
                                 type="button"
                                 onClick={() => setConfirmKeyId(k.key_id)}
-                                className="inline-flex items-center gap-1 rounded border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-1 text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444] hover:text-white transition-colors cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] transition-colors cursor-pointer"
                               >
                                 <Trash2 className="h-3 w-3" aria-hidden="true" />
                                 <span>Revoke Key</span>
@@ -529,15 +517,15 @@ export function AdminClient() {
           </section>
 
           {/* Upgrade Requests from Supabase */}
-          <section className="rounded-xl border border-white/[0.08] bg-[#111114] overflow-hidden">
-            <div className="border-b border-[#27272A] px-5 py-3.5">
-              <h2 className="text-sm font-semibold text-[#FAFAFA]">
+          <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
+            <div className="border-b border-[var(--line)] px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-[var(--text)]">
                 Upgrade Requests ({data?.upgrade_requests.length ?? 0})
               </h2>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+              <table className="w-full min-w-[600px] text-left text-xs">
+                <thead className="border-b border-[var(--line)] bg-[var(--canvas-raised)] text-[var(--text-secondary)]">
                   <tr>
                     <th className="px-5 py-2.5 font-medium">User ID</th>
                     <th className="px-5 py-2.5 font-medium">Target</th>
@@ -546,10 +534,10 @@ export function AdminClient() {
                     <th className="px-5 py-2.5 font-medium">Submitted</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#27272A]">
+                <tbody className="divide-y divide-[var(--line)]">
                   {(data?.upgrade_requests ?? []).length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="px-5 py-6 text-center text-[#A1A1AA]">
+                      <td colSpan={5} className="px-5 py-6 text-center text-[var(--text-secondary)]">
                         No upgrade requests submitted yet.
                       </td>
                     </tr>
@@ -557,29 +545,35 @@ export function AdminClient() {
                     data!.upgrade_requests.map((req) => {
                       const matchedUser = userLookup.get(req.user_id);
                       return (
-                        <tr key={req.id} className="hover:bg-[#18181C]/60">
+                        <tr key={req.id} className="hover:bg-[var(--surface-2)]/50">
                           <td className="px-5 py-3">
                             {matchedUser ? (
                               <div>
-                                <div className="font-medium text-[#FAFAFA]">
+                                <div className="font-medium text-[var(--text)]">
                                   {matchedUser.github_username
                                     ? `@${matchedUser.github_username}`
                                     : matchedUser.first_name || req.user_id.slice(0, 8)}
                                 </div>
-                                <div className="font-mono text-[11px] text-[#A1A1AA]">
+                                <div className="font-mono text-[11px] text-[var(--text-tertiary)]">
                                   {matchedUser.tenant_namespace}
                                 </div>
                               </div>
                             ) : (
-                              <span className="font-mono text-[#A1A1AA]">{req.user_id}</span>
+                              <span className="font-mono text-[var(--text-secondary)]">
+                                {req.user_id}
+                              </span>
                             )}
                           </td>
-                          <td className="px-5 py-3 font-mono text-[#F59E0B]">
+                          <td className="px-5 py-3 font-mono text-[var(--brand)]">
                             {req.target_tier}
                           </td>
-                          <td className="px-5 py-3 text-[#FAFAFA] max-w-md">{req.use_case}</td>
-                          <td className="px-5 py-3 font-mono text-[#F59E0B]">{req.status}</td>
-                          <td className="px-5 py-3 font-mono-tabular text-[#A1A1AA]">
+                          <td className="px-5 py-3 text-[var(--text)] max-w-md">{req.use_case}</td>
+                          <td className="px-5 py-3">
+                            <StatusPill tone="brand" className="text-[10px] py-0 px-2">
+                              {req.status}
+                            </StatusPill>
+                          </td>
+                          <td className="px-5 py-3 font-mono-tabular text-[var(--text-secondary)]">
                             {new Date(req.created_at).toLocaleDateString()}
                           </td>
                         </tr>

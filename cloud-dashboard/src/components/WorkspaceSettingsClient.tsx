@@ -6,6 +6,7 @@ import { Building2, CheckCircle2, Loader2, ShieldCheck, Zap } from "lucide-react
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { useToast } from "@/components/ToastProvider";
+import { PageHeader, StatusPill, SurfaceCard } from "@/components/ui";
 import type { Profile } from "@/lib/types";
 
 const USE_CASES = [
@@ -70,28 +71,26 @@ export function WorkspaceSettingsClient() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-          Workspace Settings
-        </h1>
-        <p className="mt-1 text-sm text-[#A1A1AA]">
-          Configure your workspace display identity, inspect your immutable Workspace ID, and check
-          regional capacity quotas.
-        </p>
-      </div>
+      <PageHeader
+        title="Workspace Settings"
+        description="Configure your workspace display identity, inspect your immutable Workspace ID, and check regional capacity quotas."
+      />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <form
           onSubmit={handleSave}
-          className="lg:col-span-7 rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-5"
+          className="lg:col-span-7 rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 space-y-5"
         >
-          <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-            <Building2 className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+            <Building2 className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
             <h2>General Workspace Details</h2>
           </div>
 
           <div>
-            <label htmlFor="ws-name-input" className="block text-xs font-medium text-[#A1A1AA]">
+            <label
+              htmlFor="ws-name-input"
+              className="block text-xs font-medium text-[var(--text-secondary)]"
+            >
               Workspace Name
             </label>
             <input
@@ -101,22 +100,24 @@ export function WorkspaceSettingsClient() {
               maxLength={64}
               value={workspaceName}
               onChange={(e) => setWorkspaceName(e.target.value)}
-              className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA]"
+              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-sm text-[var(--text)] focus:border-[var(--brand)]"
             />
           </div>
 
           <div>
-            <span className="block text-xs font-medium text-[#A1A1AA]">Primary Use Case</span>
+            <span className="block text-xs font-medium text-[var(--text-secondary)]">
+              Primary Use Case
+            </span>
             <div className="mt-1.5 grid grid-cols-2 gap-2">
               {USE_CASES.map((item) => (
                 <button
                   key={item}
                   type="button"
                   onClick={() => setUseCase(item)}
-                  className={`rounded-md border px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                  className={`rounded-[10px] border px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
                     useCase === item
-                      ? "border-[#F59E0B] bg-[#F59E0B]/15 text-[#F59E0B]"
-                      : "border-[#27272A] bg-[#09090B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                      ? "border-[var(--brand)]/55 bg-[var(--brand)]/12 text-[var(--brand)]"
+                      : "border-[var(--line)] bg-[var(--canvas)] text-[var(--text-secondary)] hover:text-[var(--text)]"
                   }`}
                 >
                   {item}
@@ -126,26 +127,26 @@ export function WorkspaceSettingsClient() {
           </div>
 
           <div>
-            <span className="block text-xs font-medium text-[#A1A1AA]">
+            <span className="block text-xs font-medium text-[var(--text-secondary)]">
               Workspace ID (Immutable Prefix)
             </span>
-            <div className="mt-1.5 flex items-center justify-between gap-2 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2">
-              <code className="font-mono text-xs text-[#F59E0B]">
+            <div className="mt-1.5 flex items-center justify-between gap-2 rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2">
+              <code className="truncate font-mono text-xs text-[var(--brand)]">
                 {profile.tenant_namespace}
               </code>
               <CopyButton value={profile.tenant_namespace} ariaLabel="Copy Workspace ID" />
             </div>
-            <p className="mt-1.5 text-[11px] text-[#A1A1AA]">
+            <p className="mt-1.5 text-[11px] text-[var(--text-tertiary)]">
               All collections under this workspace begin with{" "}
-              <code className="font-mono text-[#FAFAFA]">{profile.tenant_namespace}_</code>.
+              <code className="font-mono text-[var(--text)]">{profile.tenant_namespace}_</code>.
             </p>
           </div>
 
-          <div className="flex justify-end border-t border-[#27272A] pt-4">
+          <div className="flex justify-end border-t border-[var(--line)] pt-4">
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+              className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
             >
               {saving ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -158,57 +159,54 @@ export function WorkspaceSettingsClient() {
         </form>
 
         <div className="lg:col-span-5 space-y-5">
-          <div className="rounded-lg border border-[#27272A] bg-[#111114] p-6 space-y-4">
+          <SurfaceCard className="p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-[#FAFAFA]">Plan & Region</h2>
-              <span className="rounded border border-[#F59E0B]/40 bg-[#F59E0B]/15 px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-[#F59E0B]">
+              <h2 className="text-sm font-semibold text-[var(--text)]">Plan &amp; Region</h2>
+              <StatusPill tone="brand" className="uppercase">
                 {profile.tier}
-              </span>
+              </StatusPill>
             </div>
 
-            <dl className="divide-y divide-[#27272A] text-xs">
+            <dl className="divide-y divide-[var(--line)] text-xs">
               <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#A1A1AA]">Control-Plane Region</dt>
-                <dd className="font-mono text-[#FAFAFA]">Mumbai · ap-south-1</dd>
+                <dt className="text-[var(--text-secondary)]">Control-Plane Region</dt>
+                <dd className="font-mono text-[var(--text)]">Mumbai · ap-south-1</dd>
               </div>
               <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#A1A1AA]">Max Documents</dt>
-                <dd className="font-mono-tabular text-[#FAFAFA]">
+                <dt className="text-[var(--text-secondary)]">Max Documents</dt>
+                <dd className="font-mono-tabular text-[var(--text)]">
                   {profile.max_docs.toLocaleString()}
                 </dd>
               </div>
               <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#A1A1AA]">Max Collections</dt>
-                <dd className="font-mono-tabular text-[#FAFAFA]">
-                  {profile.max_collections}
-                </dd>
+                <dt className="text-[var(--text-secondary)]">Max Collections</dt>
+                <dd className="font-mono-tabular text-[var(--text)]">{profile.max_collections}</dd>
               </div>
               <div className="flex items-center justify-between py-2.5">
-                <dt className="text-[#A1A1AA]">Rate Limit (per Key)</dt>
-                <dd className="font-mono-tabular text-[#FAFAFA]">{profile.max_qps} QPS</dd>
+                <dt className="text-[var(--text-secondary)]">Rate Limit (per Key)</dt>
+                <dd className="font-mono-tabular text-[var(--text)]">{profile.max_qps} QPS</dd>
               </div>
             </dl>
 
             <Link
               href="/dashboard/upgrade"
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2 text-xs font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] transition-colors"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-[10px] border border-[var(--brand)]/40 bg-[var(--brand)]/10 px-4 py-2 text-xs font-semibold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[#041418] transition-colors"
             >
               <Zap className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Upgrade Tier Limits</span>
             </Link>
-          </div>
+          </SurfaceCard>
 
-          <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5 text-xs text-[#A1A1AA] space-y-2">
-            <div className="flex items-center gap-2 font-medium text-[#FAFAFA]">
-              <ShieldCheck className="h-4 w-4 text-[#22C55E]" aria-hidden="true" />
+          <SurfaceCard className="p-5 text-xs text-[var(--text-secondary)] space-y-2">
+            <div className="flex items-center gap-2 font-medium text-[var(--text)]">
+              <ShieldCheck className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
               <span>Prefix Isolation Guarantee</span>
             </div>
             <p className="leading-relaxed">
-              Your Workspace ID cannot be mutated once onboarding finishes or API keys are
-              minted, ensuring cross-tenant boundary isolation across SutraDB Server and Cloudflare
-              R2.
+              Your Workspace ID cannot be mutated once onboarding finishes or API keys are minted,
+              ensuring cross-tenant boundary isolation across SutraDB Server and Cloudflare R2.
             </p>
-          </div>
+          </SurfaceCard>
         </div>
       </div>
     </div>

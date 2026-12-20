@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Award, Blocks, Bot, Code2, Cpu, ExternalLink, Sparkles, Terminal } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
+import { PageHeader, StatusPill } from "@/components/ui";
 import { buildAgentSkillMarkdown, buildMcpConfigJson } from "@/lib/agentSkill";
 
 interface RecipeCard {
@@ -11,7 +12,7 @@ interface RecipeCard {
   title: string;
   subtitle: string;
   badge?: string;
-  badgeTone?: "amber" | "green";
+  badgeTone?: "brand" | "success";
   code: string;
   icon: typeof Terminal;
 }
@@ -27,7 +28,7 @@ export function IntegrationsClient() {
       subtitle:
         "Drop this markdown file into your coding agent so it uses exact SutraDB v6.3 headers, Workspace ID prefixes, and filter operators.",
       badge: "Copy AI Agent Skill",
-      badgeTone: "amber",
+      badgeTone: "brand",
       icon: Bot,
       code: buildAgentSkillMarkdown({
         publicUrl: sutraPublicUrl,
@@ -38,9 +39,10 @@ export function IntegrationsClient() {
     {
       id: "python-sdk",
       title: "Python SDK (sutradb-core==6.3.0)",
-      subtitle: "Hybrid dense + BM25 search with Time-Decay RRF, 1-line Embedder, & ISO-8601 date filtering.",
+      subtitle:
+        "Hybrid dense + BM25 search with Time-Decay RRF, 1-line Embedder, & ISO-8601 date filtering.",
       badge: "Recommended",
-      badgeTone: "green",
+      badgeTone: "success",
       icon: Terminal,
       code: `# pip install sutradb-core==6.3.0
 from sutradb import Embedder, SutraClient
@@ -64,7 +66,8 @@ hits = db.query(
     {
       id: "node-sdk",
       title: "Node.js / TypeScript (sutradb-core@6.3.0)",
-      subtitle: "Typed zero-dependency HTTP client + createEmbedder for Next.js Route Handlers and Edge APIs.",
+      subtitle:
+        "Typed zero-dependency HTTP client + createEmbedder for Next.js Route Handlers and Edge APIs.",
       icon: Code2,
       code: `// npm install sutradb-core@6.3.0
 import { SutraClient, createEmbedder } from "sutradb-core";
@@ -85,9 +88,10 @@ const hits = await db.query("${colName}", {
     {
       id: "mcp-agents",
       title: "AI Agents (MCP Server — sutradb-mcp@0.2.1)",
-      subtitle: "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp (local $0 or SutraDB Cloud with TTL & superseding).",
+      subtitle:
+        "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp (local $0 or SutraDB Cloud with TTL & superseding).",
       badge: "Live on npm",
-      badgeTone: "green",
+      badgeTone: "success",
       icon: Bot,
       code: `// claude_desktop_config.json, ~/.cursor/mcp.json, or Windsurf mcp_config.json
 ${buildMcpConfigJson({
@@ -140,52 +144,51 @@ db.upsert("${colName}", [{
 
   return (
     <div className="space-y-6 min-w-0 max-w-full">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between min-w-0">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-            Integrations & AI Agents
-          </h1>
-          <p className="mt-1 text-sm text-[#A1A1AA]">
+      <PageHeader
+        title="Integrations & AI Agents"
+        description={
+          <>
             Copy-paste recipes pre-filled with{" "}
-            <code className="font-mono text-[#F59E0B]">{sutraPublicUrl}</code> and{" "}
-            <code className="font-mono text-[#F59E0B]">{colName}</code>.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
-          <a
-            href="https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#22C55E]/35 bg-[#22C55E]/10 px-2.5 py-1.5 font-mono text-xs text-[#22C55E] hover:border-[#22C55E]/60 transition-colors whitespace-nowrap"
-          >
-            <Award className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Glama Rated A</span>
-            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-          </a>
-          <div className="inline-flex shrink-0 max-w-full items-center gap-2 rounded-md border border-white/[0.08] bg-[#111114] px-3 py-1.5 font-mono text-xs text-[#A1A1AA] overflow-hidden">
-            <Cpu className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
-            <span
-              title="Auth: Authorization: Bearer sk_sutra_..."
-              className="whitespace-nowrap truncate max-w-full"
+            <code className="font-mono text-[var(--brand)]">{sutraPublicUrl}</code> and{" "}
+            <code className="font-mono text-[var(--brand)]">{colName}</code>.
+          </>
+        }
+        actions={
+          <>
+            <a
+              href="https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--success)]/35 bg-[var(--success)]/10 px-2.5 py-1.5 font-mono text-xs text-[var(--success)] hover:border-[var(--success)]/60 transition-colors whitespace-nowrap"
             >
-              Auth: Authorization: Bearer sk_sutra_...
-            </span>
-          </div>
-        </div>
-      </div>
+              <Award className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Glama Rated A</span>
+              <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+            </a>
+            <div className="inline-flex shrink-0 max-w-full items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1.5 font-mono text-xs text-[var(--text-secondary)] overflow-hidden">
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--brand)]" aria-hidden="true" />
+              <span
+                title="Auth: Authorization: Bearer sk_sutra_..."
+                className="whitespace-nowrap truncate max-w-full"
+              >
+                Auth: Authorization: Bearer sk_sutra_...
+              </span>
+            </div>
+          </>
+        }
+      />
 
       {/* Clear 2-Step Onboarding Banner */}
-      <div className="flex flex-col gap-3 rounded-xl border border-[#F59E0B]/30 bg-[#111114] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="text-xs text-[#A1A1AA]">
-          <span className="font-mono font-semibold text-[#F59E0B]">2-Step Setup:</span>{" "}
-          <span className="text-[#FAFAFA]">1. Mint an API key</span> →{" "}
-          <span className="text-[#FAFAFA]">2. 1-click copy pre-filled MCP JSON</span> right in the
-          post-mint dialog (or copy the template below).
+      <div className="flex flex-col gap-3 rounded-2xl border border-[var(--brand)]/35 bg-[var(--surface-1)] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="text-xs text-[var(--text-secondary)]">
+          <span className="font-mono font-semibold text-[var(--brand)]">2-Step Setup:</span>{" "}
+          <span className="text-[var(--text)]">1. Mint an API key</span> →{" "}
+          <span className="text-[var(--text)]">2. 1-click copy pre-filled MCP JSON</span> right in
+          the post-mint dialog (or copy the template below).
         </div>
         <Link
           href="/dashboard/keys?create=1"
-          className="inline-flex shrink-0 items-center justify-center rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] transition-colors whitespace-nowrap"
+          className="btn-primary-brand inline-flex shrink-0 items-center justify-center rounded-[10px] px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap"
         >
           Mint API Key →
         </Link>
@@ -194,59 +197,48 @@ db.upsert("${colName}", [{
       <div className="grid grid-cols-1 gap-5 min-w-0">
         {recipes.map((recipe) => {
           const Icon = recipe.icon;
-          const highlighted = recipe.badgeTone === "amber";
+          const highlighted = recipe.badgeTone === "brand";
           return (
             <article
               key={recipe.id}
-              className={`min-w-0 max-w-full rounded-xl border bg-[#111114] overflow-hidden ${
-                highlighted ? "border-[#F59E0B]/40" : "border-white/[0.08]"
+              className={`min-w-0 max-w-full rounded-2xl border bg-[var(--surface-1)] overflow-hidden ${
+                highlighted ? "border-[var(--brand)]/40" : "border-[var(--line)]"
               }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
                 <div className="flex min-w-0 items-start gap-3">
-                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#09090B] text-[#F59E0B]">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--canvas)] text-[var(--brand)]">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </div>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-sm font-semibold text-[#FAFAFA]">
-                        {recipe.title}
-                      </h2>
+                      <h2 className="text-sm font-semibold text-[var(--text)]">{recipe.title}</h2>
                       {recipe.badge && (
-                        <span
-                          className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                            recipe.badgeTone === "green"
-                              ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]"
-                              : "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
-                          }`}
-                        >
+                        <StatusPill tone={recipe.badgeTone === "success" ? "success" : "brand"}>
                           {recipe.badge}
-                        </span>
+                        </StatusPill>
                       )}
                       {recipe.id === "mcp-agents" && (
                         <a
                           href="https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB"
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-full border border-[#22C55E]/35 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#22C55E] hover:border-[#22C55E]/60 transition-colors"
+                          className="inline-flex items-center gap-1 rounded-full border border-[var(--success)]/35 bg-[var(--success)]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--success)] hover:border-[var(--success)]/60 transition-colors"
                         >
                           <span>Glama A</span>
                           <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
                         </a>
                       )}
                     </div>
-                    <p className="mt-0.5 text-xs text-[#A1A1AA]">{recipe.subtitle}</p>
+                    <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{recipe.subtitle}</p>
                   </div>
                 </div>
 
-                <CopyButton
-                  value={recipe.code}
-                  ariaLabel={`Copy ${recipe.title} snippet`}
-                />
+                <CopyButton value={recipe.code} ariaLabel={`Copy ${recipe.title} snippet`} />
               </div>
 
-              <div className="w-full max-w-full overflow-x-auto bg-[#09090B]">
-                <pre className="w-max min-w-full p-5 font-mono text-xs leading-relaxed text-[#FAFAFA]">
+              <div className="w-full max-w-full overflow-x-auto bg-[var(--canvas)]">
+                <pre className="w-max min-w-full p-5 font-mono text-xs leading-relaxed text-[var(--text)]">
                   <code>{recipe.code}</code>
                 </pre>
               </div>

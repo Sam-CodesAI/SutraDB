@@ -56,7 +56,7 @@ export function GitHubSignInButton({
         type="button"
         onClick={handleSignIn}
         disabled={loading}
-        className={`inline-flex items-center justify-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2.5 text-sm font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer ${className}`}
+        className={`btn-primary-brand inline-flex items-center justify-center gap-2 rounded-[10px] px-4 py-2.5 text-sm font-semibold transition-colors disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer ${className}`}
       >
         {loading ? (
           <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -72,7 +72,7 @@ export function GitHubSignInButton({
         <span>{loading ? "Redirecting to GitHub..." : label}</span>
       </button>
       {localError && !onErrorMessage && (
-        <p className="mt-2 text-xs text-[#EF4444]" role="alert">
+        <p className="mt-2 text-xs text-[var(--danger)]" role="alert">
           {localError}
         </p>
       )}

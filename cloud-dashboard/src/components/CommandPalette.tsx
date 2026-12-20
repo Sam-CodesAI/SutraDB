@@ -214,11 +214,11 @@ export function CommandPalette({
       },
       {
         id: "theme-dark",
-        label: "Switch Theme: Dark Obsidian",
+        label: "Switch Theme: Slate Dark",
         group: "Theme",
-        keywords: "dark mode obsidian amber",
+        keywords: "dark mode slate cyan",
         icon: Moon,
-        run: () => void persistTheme("dark", "Dark Obsidian"),
+        run: () => void persistTheme("dark", "Slate Dark"),
       },
       {
         id: "theme-light",
@@ -270,7 +270,7 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-[80] flex items-start justify-center bg-black/75 px-4 pt-[12vh] backdrop-blur-xs"
+      className="fixed inset-0 z-[80] flex items-start justify-center bg-[var(--dialog-backdrop)] px-4 pt-[12vh] backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
@@ -282,10 +282,10 @@ export function CommandPalette({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg overflow-hidden rounded-lg border border-[#F59E0B]/40 bg-[#111114] shadow-2xl shadow-black/70"
+        className="w-full max-w-lg overflow-hidden rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-1)] shadow-2xl shadow-black/60"
       >
-        <div className="flex items-center gap-3 border-b border-[#27272A] px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+        <div className="flex items-center gap-3 border-b border-[var(--line)] px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-[var(--brand)]" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
@@ -318,13 +318,13 @@ export function CommandPalette({
               }
             }}
             placeholder="Jump to page, copy Workspace ID, switch theme..."
-            className="w-full bg-transparent text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:outline-none"
+            className="w-full bg-transparent text-sm text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
           />
           <button
             type="button"
             onClick={handleClose}
             aria-label="Close command palette"
-            className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA] hover:border-[#F59E0B]/40 hover:text-[#FAFAFA] transition-colors cursor-pointer shrink-0"
+            className="rounded-md border border-[var(--line)] bg-[var(--canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-tertiary)] hover:border-[var(--brand)]/40 hover:text-[var(--text)] transition-colors cursor-pointer shrink-0"
           >
             ESC
           </button>
@@ -332,7 +332,7 @@ export function CommandPalette({
 
         <div className="max-h-80 overflow-y-auto p-2">
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-xs text-[#A1A1AA]">
+            <div className="py-8 text-center text-xs text-[var(--text-secondary)]">
               No matching commands for &ldquo;{query}&rdquo;
             </div>
           ) : (
@@ -348,22 +348,22 @@ export function CommandPalette({
                     setQuery("");
                     cmd.run();
                   }}
-                  className={`flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
                     isSelected
-                      ? "bg-[#F59E0B]/15 text-[#F59E0B]"
-                      : "text-[#FAFAFA] hover:bg-[#18181C]"
+                      ? "bg-[var(--brand)]/12 text-[var(--brand)]"
+                      : "text-[var(--text)] hover:bg-[var(--surface-2)]"
                   }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
-                        isSelected ? "text-[#F59E0B]" : "text-[#A1A1AA]"
+                        isSelected ? "text-[var(--brand)]" : "text-[var(--text-tertiary)]"
                       }`}
                       aria-hidden="true"
                     />
                     <span className="truncate font-medium">{cmd.label}</span>
                   </span>
-                  <span className="font-mono text-[10px] text-[#A1A1AA] shrink-0">
+                  <span className="font-mono text-[10px] text-[var(--text-tertiary)] shrink-0">
                     {cmd.hint || cmd.group}
                   </span>
                 </button>

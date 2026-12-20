@@ -17,6 +17,7 @@ import {
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
+import { ConfirmDialog, SurfaceCard } from "@/components/ui";
 import type { CollectionDetailResponse } from "@/lib/types";
 
 export function CollectionDetailClient({
@@ -181,7 +182,7 @@ export function CollectionDetailClient({
 
   if (loading) {
     return (
-      <div className="flex min-h-[40vh] items-center justify-center rounded-lg border border-[#27272A] bg-[#111114]">
+      <div className="flex min-h-[40vh] items-center justify-center rounded-2xl border border-[var(--line)] bg-[var(--surface-1)]">
         <SutraLoader size="md" label={`Inspecting ${collectionName}...`} />
       </div>
     );
@@ -198,15 +199,15 @@ export function CollectionDetailClient({
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
+        <div className="min-w-0">
           <Link
             href="/dashboard/collections"
-            className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA] hover:text-[#F59E0B] mb-2"
+            className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--brand)] mb-2"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Back to Collections</span>
           </Link>
-          <h1 className="font-mono text-xl sm:text-2xl font-semibold tracking-tight text-[#FAFAFA] break-all">
+          <h1 className="font-mono text-xl sm:text-2xl font-semibold tracking-tight text-[var(--text)] break-all">
             {collectionName}
           </h1>
         </div>
@@ -215,15 +216,15 @@ export function CollectionDetailClient({
           <button
             type="button"
             onClick={() => void refreshDetail()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-3 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--surface-1)] px-3 py-2 text-xs font-medium text-[var(--text)] hover:border-[var(--line-strong)] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <RefreshCw className="h-3.5 w-3.5 text-[#A1A1AA]" aria-hidden="true" />
+            <RefreshCw className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
             <span>Refresh</span>
           </button>
 
           <Link
             href={`/dashboard/playground?collection=${encodeURIComponent(suffix)}`}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] whitespace-nowrap shrink-0"
+            className="btn-primary-brand inline-flex items-center gap-1.5 rounded-[10px] px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
           >
             <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Query in Lab</span>
@@ -234,9 +235,9 @@ export function CollectionDetailClient({
       {standby && (
         <div
           role="status"
-          className="flex items-center gap-2.5 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 p-4 text-xs text-[#FDE68A]"
+          className="flex items-center gap-2.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning)]/10 p-4 text-xs text-[var(--text)]"
         >
-          <Clock className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+          <Clock className="h-4 w-4 shrink-0 text-[var(--warning)]" aria-hidden="true" />
           <span>
             Engine Standby: {detail?.engine_error || "Configure SUTRADB_ADMIN_KEY/URL to inspect live stats."}
           </span>
@@ -246,9 +247,9 @@ export function CollectionDetailClient({
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-xs text-[#FCA5A5]"
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-4 text-xs text-[var(--text)]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444]" aria-hidden="true" />
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--danger)]" aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
@@ -256,60 +257,60 @@ export function CollectionDetailClient({
       {col && (
         <>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
-              <div className="text-xs text-[#A1A1AA]">Vector Dimension</div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+            <SurfaceCard className="p-5">
+              <div className="text-xs text-[var(--text-secondary)]">Vector Dimension</div>
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
                 {col.dimension}d
               </div>
-              <div className="mt-1 font-mono text-[11px] text-[#A1A1AA]">
+              <div className="mt-1 font-mono text-[11px] text-[var(--text-tertiary)]">
                 metric: {col.metric}
               </div>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
-              <div className="text-xs text-[#A1A1AA]">Documents</div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+            <SurfaceCard className="p-5">
+              <div className="text-xs text-[var(--text-secondary)]">Documents</div>
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
                 {col.count.toLocaleString()}
               </div>
-              <div className="mt-1 font-mono text-[11px] text-[#A1A1AA]">
+              <div className="mt-1 font-mono text-[11px] text-[var(--text-tertiary)]">
                 {col.resident ? "Warm in Pool" : "Cold on Disk"}
               </div>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
-              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+            <SurfaceCard className="p-5">
+              <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
                 <span>Disk Footprint</span>
-                <HardDrive className="h-3.5 w-3.5 text-[#F59E0B]" aria-hidden="true" />
+                <HardDrive className="h-3.5 w-3.5 text-[var(--brand)]" aria-hidden="true" />
               </div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#FAFAFA]">
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--text)]">
                 {diskMb} MB
               </div>
-              <div className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <div className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)]">
                 {col.disk_bytes.toLocaleString()} bytes
               </div>
-            </div>
+            </SurfaceCard>
 
-            <div className="rounded-lg border border-[#27272A] bg-[#111114] p-5">
-              <div className="text-xs text-[#A1A1AA]">R2 Generation #</div>
-              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#F59E0B]">
+            <SurfaceCard className="p-5">
+              <div className="text-xs text-[var(--text-secondary)]">R2 Generation #</div>
+              <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[var(--brand)]">
                 Gen {col.generation}
               </div>
-              <div className="mt-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+              <div className="mt-1 font-mono-tabular text-[11px] text-[var(--text-tertiary)]">
                 LSN: {col.r2_synced_lsn}
               </div>
-            </div>
+            </SurfaceCard>
           </div>
 
           {/* R2 Snapshot Control */}
-          <section className="rounded-lg border border-[#F59E0B]/35 bg-[#111114] p-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <section className="rounded-2xl border border-[var(--brand)]/35 bg-[var(--surface-1)] p-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
-                <CloudUpload className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-                <h2>Cloudflare R2 Durability & Manual Snapshot</h2>
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                <CloudUpload className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                <h2>Cloudflare R2 Durability &amp; Manual Snapshot</h2>
               </div>
-              <p className="text-xs text-[#A1A1AA]">
-                Flushes memtable/SWB2 WALs and pushes an atomic manifest CAS snapshot to R2.
-                Last sync: <span className="font-mono text-[#FAFAFA]">{lastSyncStr}</span>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Flushes memtable/SWB2 WALs and pushes an atomic manifest CAS snapshot to R2. Last
+                sync: <span className="font-mono text-[var(--text)]">{lastSyncStr}</span>
               </p>
             </div>
 
@@ -317,7 +318,7 @@ export function CollectionDetailClient({
               type="button"
               disabled={backingUp || standby}
               onClick={() => void handleBackupNow()}
-              className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2.5 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+              className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2.5 text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
             >
               {backingUp ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -329,40 +330,25 @@ export function CollectionDetailClient({
           </section>
 
           {/* Danger Zone */}
-          <section className="rounded-lg border border-[#EF4444]/40 bg-[#111114] p-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <section className="rounded-2xl border border-[var(--danger)]/40 bg-[var(--surface-1)] p-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-[#EF4444]">Danger Zone</h2>
-              <p className="text-xs text-[#A1A1AA]">
-                Drop <code className="font-mono text-[#FAFAFA]">{collectionName}</code> permanently
-                from SutraDB Server (with a 5-second Undo countdown window).
+              <h2 className="text-sm font-semibold text-[var(--danger)]">Danger Zone</h2>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Drop <code className="font-mono text-[var(--text)]">{collectionName}</code>{" "}
+                permanently from SutraDB Server (with a 5-second Undo countdown window).
               </p>
             </div>
 
             {pendingDelete ? (
-              <span className="font-mono text-xs text-[#F59E0B]">Scheduled for deletion...</span>
-            ) : confirmDelete ? (
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={scheduleDelete}
-                  className="rounded-md bg-[#EF4444] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#DC2626] cursor-pointer"
-                >
-                  Confirm Delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="rounded-md border border-[#27272A] px-3 py-2 text-xs text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
+              <span className="font-mono text-xs text-[var(--warning)]">
+                Scheduled for deletion...
+              </span>
             ) : (
               <button
                 type="button"
                 disabled={standby}
                 onClick={() => setConfirmDelete(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#EF4444]/50 bg-[#EF4444]/10 px-4 py-2 text-xs font-semibold text-[#EF4444] hover:bg-[#EF4444] hover:text-white disabled:opacity-50 cursor-pointer shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--danger)]/50 bg-[var(--danger)]/10 px-4 py-2 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Delete Collection</span>
@@ -371,6 +357,16 @@ export function CollectionDetailClient({
           </section>
         </>
       )}
+
+      <ConfirmDialog
+        open={confirmDelete}
+        title={`Delete '${collectionName}'?`}
+        description="This drops the collection and its local WAL/segment files after a 5-second Undo countdown window."
+        confirmLabel="Delete Collection"
+        tone="danger"
+        onConfirm={scheduleDelete}
+        onCancel={() => setConfirmDelete(false)}
+      />
     </div>
   );
 }

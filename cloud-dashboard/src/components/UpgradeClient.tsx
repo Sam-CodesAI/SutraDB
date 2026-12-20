@@ -3,6 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, Check, CheckCircle2, Loader2, Zap } from "lucide-react";
 import { useDashboard } from "@/components/DashboardContext";
+import { PageHeader, StatusPill, SurfaceCard } from "@/components/ui";
 import type { UpgradeRequestRow } from "@/lib/types";
 
 export function UpgradeClient() {
@@ -69,104 +70,96 @@ export function UpgradeClient() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-          Plans & Upgrade
-        </h1>
-        <p className="mt-1 text-sm text-[#A1A1AA]">
-          Scale your <code className="font-mono text-[#F59E0B]">{profile.tenant_namespace}</code>{" "}
-          workspace beyond Hobby limits.
-        </p>
-      </div>
+      <PageHeader
+        title="Plans & Upgrade"
+        description={
+          <>
+            Scale your <code className="font-mono text-[var(--brand)]">{profile.tenant_namespace}</code>{" "}
+            workspace beyond Hobby limits.
+          </>
+        }
+      />
 
       {/* Plan Comparison */}
       <section aria-label="Tier comparison" className="grid grid-cols-1 gap-5 md:grid-cols-2">
         {/* Hobby */}
-        <article className="rounded-lg border border-[#27272A] bg-[#111114] p-6 flex flex-col justify-between">
+        <SurfaceCard className="p-6 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-[#FAFAFA]">Hobby</h2>
-              {profile.tier === "hobby" && (
-                <span className="rounded border border-[#22C55E]/40 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#22C55E]">
-                  Current Plan
-                </span>
-              )}
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-semibold text-[var(--text)]">Hobby</h2>
+              {profile.tier === "hobby" && <StatusPill tone="success">Current Plan</StatusPill>}
             </div>
             <div className="mt-3 flex items-baseline gap-1">
-              <span className="font-mono-tabular text-3xl font-bold text-[#FAFAFA]">
-                $0
-              </span>
-              <span className="text-xs text-[#A1A1AA]">/ month</span>
+              <span className="font-mono-tabular text-3xl font-bold text-[var(--text)]">$0</span>
+              <span className="text-xs text-[var(--text-tertiary)]">/ month</span>
             </div>
-            <p className="mt-2 text-xs text-[#A1A1AA]">
+            <p className="mt-2 text-xs text-[var(--text-secondary)]">
               Built for prototypes, benchmarks, and personal AI agents.
             </p>
 
-            <ul className="mt-6 space-y-2.5 text-xs text-[#FAFAFA]">
+            <ul className="mt-6 space-y-2.5 text-xs text-[var(--text)]">
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#22C55E]" aria-hidden="true" />
+                <Check className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
                 <span className="font-mono-tabular">50,000 documents</span>
               </li>
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#22C55E]" aria-hidden="true" />
+                <Check className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
                 <span className="font-mono-tabular">3 prefixed collections</span>
               </li>
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#22C55E]" aria-hidden="true" />
+                <Check className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
                 <span className="font-mono-tabular">10 QPS per API key (max 2 keys)</span>
               </li>
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#22C55E]" aria-hidden="true" />
-                <span>BQ-HNSW, Time-Decay RRF & Cloudflare R2 durability</span>
+                <Check className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
+                <span>BQ-HNSW, Time-Decay RRF &amp; Cloudflare R2 durability</span>
               </li>
             </ul>
           </div>
-        </article>
+        </SurfaceCard>
 
         {/* Pro */}
-        <article className="rounded-lg border border-[#F59E0B]/50 bg-[#111114] p-6 flex flex-col justify-between relative overflow-hidden">
+        <article className="specular-top rounded-2xl border border-[var(--brand)]/45 bg-[var(--surface-1)] p-6 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Zap className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-                <h2 className="text-lg font-semibold text-[#FAFAFA]">Pro</h2>
+                <Zap className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                <h2 className="text-lg font-semibold text-[var(--text)]">Pro</h2>
               </div>
-              <span className="rounded border border-[#F59E0B]/40 bg-[#F59E0B]/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#F59E0B]">
+              <StatusPill tone="brand">
                 {profile.tier === "pro" ? "Current Plan" : "20× Capacity"}
-              </span>
+              </StatusPill>
             </div>
             <div className="mt-3 flex items-baseline gap-1">
-              <span className="font-mono-tabular text-3xl font-bold text-[#F59E0B]">
-                $19
-              </span>
-              <span className="text-xs text-[#A1A1AA]">/ month</span>
+              <span className="font-mono-tabular text-3xl font-bold text-[var(--brand)]">$19</span>
+              <span className="text-xs text-[var(--text-tertiary)]">/ month</span>
             </div>
-            <p className="mt-2 text-xs text-[#A1A1AA]">
+            <p className="mt-2 text-xs text-[var(--text-secondary)]">
               Production capacity for multi-tenant RAG pipelines and live semantic apps.
             </p>
 
-            <ul className="mt-6 space-y-2.5 text-xs text-[#FAFAFA]">
+            <ul className="mt-6 space-y-2.5 text-xs text-[var(--text)]">
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <Check className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
                 <span className="font-mono-tabular">
                   <strong>1,000,000</strong> documents
                 </span>
               </li>
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <Check className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
                 <span className="font-mono-tabular">
                   <strong>25</strong> prefixed collections
                 </span>
               </li>
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+                <Check className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
                 <span className="font-mono-tabular">
                   <strong>50 QPS</strong> sustained throughput
                 </span>
               </li>
               <li className="flex items-center gap-2">
-                <Check className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-                <span>Priority R2 snapshots & higher active key quota</span>
+                <Check className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                <span>Priority R2 snapshots &amp; higher active key quota</span>
               </li>
             </ul>
           </div>
@@ -174,21 +167,21 @@ export function UpgradeClient() {
       </section>
 
       {/* Request Pro Access Form */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-6">
-        <h2 className="text-base font-semibold text-[#FAFAFA]">Request Pro Access</h2>
-        <p className="mt-1 text-xs text-[#A1A1AA]">
+      <SurfaceCard className="p-6">
+        <h2 className="text-base font-semibold text-[var(--text)]">Request Pro Access</h2>
+        <p className="mt-1 text-xs text-[var(--text-secondary)]">
           Share your workload dimensions and expected QPS; we will provision{" "}
-          <code className="font-mono text-[#F59E0B]">{profile.tenant_namespace}</code>{" "}
-          onto Pro limits.
+          <code className="font-mono text-[var(--brand)]">{profile.tenant_namespace}</code> onto Pro
+          limits.
         </p>
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
           <div>
             <label
               htmlFor="upgrade-use-case"
-              className="block text-xs font-medium text-[#FAFAFA]"
+              className="block text-xs font-medium text-[var(--text)]"
             >
-              Workload & Use Case
+              Workload &amp; Use Case
             </label>
             <textarea
               id="upgrade-use-case"
@@ -199,16 +192,19 @@ export function UpgradeClient() {
               value={useCase}
               onChange={(e) => setUseCase(e.target.value)}
               placeholder="e.g. Multi-tenant code search across ~400K chunks (384d embeddings + BM25), ~25 peak QPS."
-              className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
             />
           </div>
 
           {submitError && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+              className="flex items-start gap-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 text-xs text-[var(--text)]"
             >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
+              <AlertTriangle
+                className="h-4 w-4 shrink-0 text-[var(--danger)] mt-0.5"
+                aria-hidden="true"
+              />
               <span>{submitError}</span>
             </div>
           )}
@@ -216,12 +212,15 @@ export function UpgradeClient() {
           {submittedSuccess && (
             <div
               role="status"
-              className="flex items-start gap-2 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 p-3 text-xs text-[#86EFAC]"
+              className="flex items-start gap-2 rounded-xl border border-[var(--success)]/40 bg-[var(--success)]/10 p-3 text-xs text-[var(--text)]"
             >
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22C55E] mt-0.5" aria-hidden="true" />
+              <CheckCircle2
+                className="h-4 w-4 shrink-0 text-[var(--success)] mt-0.5"
+                aria-hidden="true"
+              />
               <span>
                 Pro upgrade request submitted! Your request has been recorded for{" "}
-                <code className="font-mono text-[#FAFAFA]">{profile.tenant_namespace}</code>.
+                <code className="font-mono text-[var(--brand)]">{profile.tenant_namespace}</code>.
               </span>
             </div>
           )}
@@ -229,7 +228,7 @@ export function UpgradeClient() {
           <button
             type="submit"
             disabled={submitting}
-            className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2.5 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+            className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
           >
             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             <span>{submitting ? "Submitting..." : "Request Pro Access"}</span>
@@ -237,22 +236,22 @@ export function UpgradeClient() {
         </form>
 
         {priorRequests.length > 0 && (
-          <div className="mt-6 border-t border-[#27272A] pt-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+          <div className="mt-6 border-t border-[var(--line)] pt-4">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
               Recent Requests
             </h3>
             <ul className="mt-2.5 space-y-2">
               {priorRequests.map((req) => (
                 <li
                   key={req.id}
-                  className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between rounded border border-[#27272A] bg-[#09090B] px-3.5 py-2.5 text-xs"
+                  className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between rounded-xl border border-[var(--line)] bg-[var(--canvas)] px-3.5 py-2.5 text-xs"
                 >
-                  <span className="text-[#FAFAFA] truncate max-w-xl">{req.use_case}</span>
+                  <span className="text-[var(--text)] truncate max-w-xl">{req.use_case}</span>
                   <div className="flex items-center gap-2 shrink-0 font-mono text-[11px]">
-                    <span className="rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 py-0.5 text-[#F59E0B]">
+                    <StatusPill tone="brand" className="py-0 px-2 text-[10px]">
                       {req.status}
-                    </span>
-                    <span className="text-[#A1A1AA]">
+                    </StatusPill>
+                    <span className="text-[var(--text-tertiary)]">
                       {new Date(req.created_at).toLocaleDateString()}
                     </span>
                   </div>
@@ -261,7 +260,7 @@ export function UpgradeClient() {
             </ul>
           </div>
         )}
-      </section>
+      </SurfaceCard>
     </div>
   );
 }

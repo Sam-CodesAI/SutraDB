@@ -19,6 +19,7 @@ import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
+import { ConfirmDialog, EmptyState, PageHeader, StatusPill } from "@/components/ui";
 import { buildAgentSkillMarkdown, buildMcpConfigJson } from "@/lib/agentSkill";
 import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
@@ -55,8 +56,8 @@ export function KeysClient() {
   const [mcpCopied, setMcpCopied] = useState(false);
   const [savedChecked, setSavedChecked] = useState(false);
 
-  // Revoke + 5s Undo State
-  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  // Revoke ConfirmDialog + 5s Undo State
+  const [revokeTarget, setRevokeTarget] = useState<ApiKeyRow | null>(null);
   const [pendingRevokeIds, setPendingRevokeIds] = useState<string[]>([]);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -194,9 +195,7 @@ export function KeysClient() {
       });
       void refreshUsage();
     } catch (err) {
-      setCreateError(
-        err instanceof Error ? err.message : "Failed to mint API key.",
-      );
+      setCreateError(err instanceof Error ? err.message : "Failed to mint API key.");
     } finally {
       setCreating(false);
     }
@@ -248,7 +247,7 @@ export function KeysClient() {
   };
 
   const scheduleRevoke = (row: ApiKeyRow) => {
-    setConfirmRevokeId(null);
+    setRevokeTarget(null);
     setError(null);
     setPendingRevokeIds((prev) => (prev.includes(row.id) ? prev : [...prev, row.id]));
 
@@ -296,52 +295,51 @@ export function KeysClient() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-            API Keys
-          </h1>
-          <p className="mt-1 text-sm text-[#A1A1AA]">
+      <PageHeader
+        title="API Keys"
+        description={
+          <>
             All keys are scoped to prefix{" "}
-            <code className="font-mono text-[#F59E0B]">{profile.tenant_namespace}_*</code>{" "}
-            ({profile.max_qps} QPS per key).
-          </p>
-        </div>
+            <code className="font-mono text-[var(--brand)]">{profile.tenant_namespace}_*</code> (
+            {profile.max_qps} QPS per key).
+          </>
+        }
+        actions={
+          <>
+            {profile.tier === "hobby" && (
+              <span
+                className={`rounded-lg border px-2.5 py-1.5 font-mono-tabular text-xs whitespace-nowrap shrink-0 ${
+                  atHobbyCap
+                    ? "border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)]"
+                    : "border-[var(--line)] bg-[var(--surface-1)] text-[var(--text-secondary)]"
+                }`}
+              >
+                {activeKeysCount} / {HOBBY_MAX_ACTIVE} active keys
+              </span>
+            )}
 
-        <div className="flex items-center gap-3 shrink-0">
-          {profile.tier === "hobby" && (
-            <span
-              className={`rounded-md border px-2.5 py-1.5 font-mono-tabular text-xs whitespace-nowrap shrink-0 ${
-                atHobbyCap
-                  ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#FCA5A5]"
-                  : "border-[#27272A] bg-[#111114] text-[#A1A1AA]"
-              }`}
+            <button
+              type="button"
+              onClick={() => setModalOpen(true)}
+              disabled={atHobbyCap || loading}
+              className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {activeKeysCount} / {HOBBY_MAX_ACTIVE} active keys
-            </span>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setModalOpen(true)}
-            disabled={atHobbyCap || loading}
-            className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Create API Key</span>
-          </button>
-        </div>
-      </div>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Create API Key</span>
+            </button>
+          </>
+        }
+      />
 
       {atHobbyCap && (
-        <div className="flex items-center justify-between gap-4 rounded-lg border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-4 py-3 text-xs text-[#FDE68A]">
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--warning)]/35 bg-[var(--warning)]/10 px-4 py-3 text-xs text-[var(--text)]">
           <span>
-            You have reached the Hobby limit of {HOBBY_MAX_ACTIVE} active API keys. Revoke
-            an unused key or upgrade to Pro.
+            You have reached the Hobby limit of {HOBBY_MAX_ACTIVE} active API keys. Revoke an unused
+            key or upgrade to Pro.
           </span>
           <Link
             href="/dashboard/upgrade"
-            className="shrink-0 font-semibold text-[#F59E0B] underline hover:text-[#D97706]"
+            className="shrink-0 font-semibold text-[var(--brand)] underline hover:opacity-85"
           >
             Upgrade →
           </Link>
@@ -351,45 +349,49 @@ export function KeysClient() {
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-xs text-[#FCA5A5]"
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-4 text-xs text-[var(--text)]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
+          <AlertTriangle
+            className="h-4 w-4 shrink-0 text-[var(--danger)] mt-0.5"
+            aria-hidden="true"
+          />
           <span>{error}</span>
         </div>
       )}
 
-      <div className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
         {loading ? (
           <div className="flex items-center justify-center p-10">
             <SutraLoader size="sm" label="Loading API keys..." />
           </div>
         ) : keys.length === 0 ? (
-          <div className="p-10 text-center">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10">
-              <KeyRound className="h-5 w-5 text-[#F59E0B]" aria-hidden="true" />
-            </div>
-            <h2 className="mt-3.5 text-sm font-semibold text-[#FAFAFA]">
-              No API keys provisioned yet
-            </h2>
-            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-[#A1A1AA]">
-              <strong className="text-[#FAFAFA]">Step 1:</strong> Mint a workspace-scoped key below.{" "}
-              <strong className="text-[#FAFAFA]">Step 2:</strong> Click{" "}
-              <span className="font-mono text-[#F59E0B]">Copy MCP JSON</span> in the post-mint modal
-              to wire Claude Desktop, Cursor, or Windsurf in seconds.
-            </p>
-            <button
-              type="button"
-              onClick={() => setModalOpen(true)}
-              className="mt-5 inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] cursor-pointer transition-colors"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Create First Key</span>
-            </button>
-          </div>
+          <EmptyState
+            icon={<KeyRound className="h-5 w-5" aria-hidden="true" />}
+            title="No API keys provisioned yet"
+            description={
+              <>
+                <strong className="text-[var(--text)]">Step 1:</strong> Mint a workspace-scoped key
+                below. <strong className="text-[var(--text)]">Step 2:</strong> Click{" "}
+                <span className="font-mono text-[var(--brand)]">Copy MCP JSON</span> in the
+                post-mint modal to wire Claude Desktop, Cursor, or Windsurf in seconds.
+              </>
+            }
+            action={
+              <button
+                type="button"
+                onClick={() => setModalOpen(true)}
+                className="btn-primary-brand inline-flex items-center gap-1.5 rounded-[10px] px-4 py-2 text-xs font-semibold cursor-pointer"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Create First Key</span>
+              </button>
+            }
+            className="border-0 rounded-none"
+          />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+            <table className="w-full min-w-[640px] text-left text-xs">
+              <thead className="border-b border-[var(--line)] bg-[var(--canvas-raised)] text-[var(--text-secondary)]">
                 <tr>
                   <th className="px-5 py-3 font-medium">Name</th>
                   <th className="px-5 py-3 font-medium">Scope</th>
@@ -399,69 +401,57 @@ export function KeysClient() {
                   <th className="px-5 py-3 text-right font-medium">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#27272A]">
+              <tbody className="divide-y divide-[var(--line)]">
                 {keys.map((key) => {
                   const isRevoked = key.revoked_at !== null;
-                  const confirming = confirmRevokeId === key.id;
                   const pendingRevoke = pendingRevokeIds.includes(key.id);
                   const roleLabel = key.role === "read" ? "Read-Only" : "Full Access";
 
                   return (
                     <tr
                       key={key.id}
-                      className={`hover:bg-[#18181C]/60 ${pendingRevoke ? "opacity-50" : ""}`}
+                      className={`hover:bg-[var(--surface-2)]/50 ${pendingRevoke ? "opacity-50" : ""}`}
                     >
                       <td className="px-5 py-3.5">
-                        <div className="font-medium text-[#FAFAFA]">{key.name}</div>
+                        <div className="font-medium text-[var(--text)]">{key.name}</div>
                         {(key.agent_id || typeof key.expires_at === "number") && (
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[#A1A1AA]">
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--text-tertiary)]">
                             {key.agent_id && (
-                              <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[#FAFAFA]">
+                              <span className="rounded border border-[var(--line)] bg-[var(--canvas)] px-1.5 py-0.5 text-[var(--text)]">
                                 agent:{key.agent_id}
                               </span>
                             )}
                             {typeof key.expires_at === "number" && (
-                              <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5">
+                              <span className="rounded border border-[var(--line)] bg-[var(--canvas)] px-1.5 py-0.5">
                                 exp{" "}
-                                {new Date(key.expires_at * 1000).toLocaleDateString(
-                                  "en-US",
-                                  { month: "short", day: "numeric", year: "numeric" },
-                                )}
+                                {new Date(key.expires_at * 1000).toLocaleDateString("en-US", {
+                                  month: "short",
+                                  day: "numeric",
+                                  year: "numeric",
+                                })}
                               </span>
                             )}
                           </div>
                         )}
                       </td>
                       <td className="px-5 py-3.5">
-                        <span
-                          className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap ${
-                            key.role === "read"
-                              ? "border-[#27272A] bg-[#09090B] text-[#A1A1AA]"
-                              : "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
-                          }`}
-                        >
+                        <StatusPill tone={key.role === "read" ? "neutral" : "brand"}>
                           {roleLabel}
-                        </span>
+                        </StatusPill>
                       </td>
-                      <td className="px-5 py-3.5 font-mono text-[#F59E0B]">
+                      <td className="px-5 py-3.5 font-mono text-[var(--brand)]">
                         {key.key_prefix}
                       </td>
                       <td className="px-5 py-3.5">
                         {isRevoked ? (
-                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EF4444]/40 bg-[#EF4444]/10 px-2 py-0.5 font-mono text-[11px] text-[#EF4444]">
-                            Revoked
-                          </span>
+                          <StatusPill tone="danger">Revoked</StatusPill>
                         ) : (
-                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#22C55E]/40 bg-[#22C55E]/10 px-2 py-0.5 font-mono text-[11px] text-[#22C55E]">
-                            <span
-                              className="h-1.5 w-1.5 rounded-full bg-[#22C55E]"
-                              aria-hidden="true"
-                            />
+                          <StatusPill tone="success" dot>
                             Active
-                          </span>
+                          </StatusPill>
                         )}
                       </td>
-                      <td className="px-5 py-3.5 font-mono-tabular text-[#A1A1AA]">
+                      <td className="px-5 py-3.5 font-mono-tabular text-[var(--text-secondary)]">
                         {new Date(key.created_at).toLocaleDateString("en-US", {
                           month: "short",
                           day: "numeric",
@@ -470,33 +460,18 @@ export function KeysClient() {
                       </td>
                       <td className="px-5 py-3.5 text-right">
                         {isRevoked ? (
-                          <span className="font-mono text-[11px] text-[#A1A1AA]">—</span>
+                          <span className="font-mono text-[11px] text-[var(--text-tertiary)]">
+                            —
+                          </span>
                         ) : pendingRevoke ? (
-                          <span className="font-mono text-[11px] text-[#F59E0B]">
+                          <span className="font-mono text-[11px] text-[var(--warning)]">
                             Revoking in 5s...
                           </span>
-                        ) : confirming ? (
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => scheduleRevoke(key)}
-                              className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] cursor-pointer"
-                            >
-                              <span>Confirm</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmRevokeId(null)}
-                              className="rounded border border-[#27272A] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
-                            >
-                              Cancel
-                            </button>
-                          </div>
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmRevokeId(key.id)}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-1 text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444] hover:text-white transition-colors cursor-pointer"
+                            onClick={() => setRevokeTarget(key)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] transition-colors cursor-pointer"
                           >
                             <Trash2 className="h-3 w-3" aria-hidden="true" />
                             <span>Revoke</span>
@@ -515,7 +490,7 @@ export function KeysClient() {
       {/* Create API Key Modal */}
       {modalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--dialog-backdrop)] px-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
           aria-labelledby="create-key-title"
@@ -525,9 +500,9 @@ export function KeysClient() {
             }
           }}
         >
-          <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-6">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-1)] p-6 shadow-2xl shadow-black/50">
             <div className="flex items-center justify-between">
-              <h2 id="create-key-title" className="text-base font-semibold text-[#FAFAFA]">
+              <h2 id="create-key-title" className="text-base font-semibold text-[var(--text)]">
                 {mintedSecret ? "Save your API key" : "Create API Key"}
               </h2>
               {(!mintedSecret || savedChecked) && (
@@ -535,7 +510,7 @@ export function KeysClient() {
                   type="button"
                   onClick={closeModal}
                   aria-label="Close modal"
-                  className="rounded p-1 text-[#A1A1AA] hover:bg-[#18181C] hover:text-[#FAFAFA] cursor-pointer"
+                  className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -547,7 +522,7 @@ export function KeysClient() {
                 <div>
                   <label
                     htmlFor="api-key-name-input"
-                    className="block text-xs font-medium text-[#A1A1AA]"
+                    className="block text-xs font-medium text-[var(--text-secondary)]"
                   >
                     Key label
                   </label>
@@ -559,45 +534,46 @@ export function KeysClient() {
                     value={keyName}
                     onChange={(e) => setKeyName(e.target.value)}
                     placeholder="e.g. Production Vercel Edge"
-                    className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#52525B]"
+                    className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-sm text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
                   />
-                  <p className="mt-1.5 font-mono text-[11px] text-[#A1A1AA]">
-                    Prefix ACL: <code className="text-[#F59E0B]">{profile.tenant_namespace}_*</code>{" "}
-                    · {profile.max_qps} QPS
+                  <p className="mt-1.5 font-mono text-[11px] text-[var(--text-tertiary)]">
+                    Prefix ACL:{" "}
+                    <code className="text-[var(--brand)]">{profile.tenant_namespace}_*</code> ·{" "}
+                    {profile.max_qps} QPS
                   </p>
                 </div>
 
                 <div>
-                  <span className="block text-xs font-medium text-[#A1A1AA]">
+                  <span className="block text-xs font-medium text-[var(--text-secondary)]">
                     Access Scope
                   </span>
                   <div className="mt-1.5 grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={() => setKeyRole("admin")}
-                      className={`rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                      className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
                         keyRole === "admin"
-                          ? "border-[#F59E0B] bg-[#F59E0B]/15"
-                          : "border-[#27272A] bg-[#09090B] hover:border-[#3F3F46]"
+                          ? "border-[var(--brand)]/55 bg-[var(--brand)]/10"
+                          : "border-[var(--line)] bg-[var(--canvas)] hover:border-[var(--line-strong)]"
                       }`}
                     >
-                      <div className="text-xs font-semibold text-[#FAFAFA]">Full Access</div>
-                      <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
-                        Create, insert, query & delete inside workspace
+                      <div className="text-xs font-semibold text-[var(--text)]">Full Access</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        Create, insert, query &amp; delete inside workspace
                       </div>
                     </button>
                     <button
                       type="button"
                       onClick={() => setKeyRole("read")}
-                      className={`rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                      className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
                         keyRole === "read"
-                          ? "border-[#F59E0B] bg-[#F59E0B]/15"
-                          : "border-[#27272A] bg-[#09090B] hover:border-[#3F3F46]"
+                          ? "border-[var(--brand)]/55 bg-[var(--brand)]/10"
+                          : "border-[var(--line)] bg-[var(--canvas)] hover:border-[var(--line-strong)]"
                       }`}
                     >
-                      <div className="text-xs font-semibold text-[#FAFAFA]">Read-Only</div>
-                      <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
-                        Query & read docs only (no writes/drops)
+                      <div className="text-xs font-semibold text-[var(--text)]">Read-Only</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        Query &amp; read docs only (no writes/drops)
                       </div>
                     </button>
                   </div>
@@ -607,7 +583,7 @@ export function KeysClient() {
                   <div>
                     <label
                       htmlFor="api-key-agent-id"
-                      className="block text-xs font-medium text-[#A1A1AA]"
+                      className="block text-xs font-medium text-[var(--text-secondary)]"
                     >
                       Agent ID (optional)
                     </label>
@@ -618,13 +594,13 @@ export function KeysClient() {
                       value={agentId}
                       onChange={(e) => setAgentId(e.target.value)}
                       placeholder="e.g. cursor-planner"
-                      className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+                      className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)]"
                     />
                   </div>
                   <div>
                     <label
                       htmlFor="api-key-expiry"
-                      className="block text-xs font-medium text-[#A1A1AA]"
+                      className="block text-xs font-medium text-[var(--text-secondary)]"
                     >
                       Expiration
                     </label>
@@ -632,7 +608,7 @@ export function KeysClient() {
                       id="api-key-expiry"
                       value={expiresInSecs}
                       onChange={(e) => setExpiresInSecs(e.target.value)}
-                      className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA]"
+                      className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
                     >
                       {EXPIRY_PRESETS.map((opt) => (
                         <option key={opt.label} value={opt.value}>
@@ -646,7 +622,7 @@ export function KeysClient() {
                 {createError && (
                   <div
                     role="alert"
-                    className="rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+                    className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 text-xs text-[var(--text)]"
                   >
                     {createError}
                   </div>
@@ -656,14 +632,14 @@ export function KeysClient() {
                   <button
                     type="button"
                     onClick={closeModal}
-                    className="rounded-md border border-[#27272A] px-3.5 py-2 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                    className="rounded-[10px] border border-[var(--line)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={creating}
-                    className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+                    className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
                   >
                     {creating && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                     <span>{creating ? "Minting..." : "Mint Secret Key"}</span>
@@ -672,32 +648,32 @@ export function KeysClient() {
               </form>
             ) : (
               <div className="mt-4 space-y-4">
-                <div className="rounded-md border border-[#F59E0B]/50 bg-[#F59E0B]/10 p-4 space-y-3">
-                  <div className="flex items-start gap-2 text-xs text-[#FDE68A]">
+                <div className="rounded-xl border border-[var(--warning)]/45 bg-[var(--warning)]/10 p-4 space-y-3">
+                  <div className="flex items-start gap-2 text-xs text-[var(--text)]">
                     <ShieldAlert
-                      className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5"
+                      className="h-4 w-4 shrink-0 text-[var(--warning)] mt-0.5"
                       aria-hidden="true"
                     />
                     <span>
-                      This secret key is displayed <strong>only once</strong> and never
-                      saved in Supabase. Copy it now.
+                      This secret key is displayed <strong>only once</strong> and never saved in
+                      Supabase. Copy it now.
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 rounded border border-[#27272A] bg-[#09090B] px-3 py-2">
-                    <code className="overflow-x-auto font-mono text-xs text-[#F59E0B] select-all">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--canvas)] px-3 py-2">
+                    <code className="overflow-x-auto font-mono text-xs text-[var(--brand)] select-all">
                       {mintedSecret}
                     </code>
                     <CopyButton value={mintedSecret} ariaLabel="Copy secret API key" />
                   </div>
                 </div>
 
-                <label className="flex items-center gap-2.5 text-xs text-[#FAFAFA] cursor-pointer select-none">
+                <label className="flex items-center gap-2.5 text-xs text-[var(--text)] cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={savedChecked}
                     onChange={(e) => setSavedChecked(e.target.checked)}
-                    className="h-4 w-4 rounded border-[#27272A] bg-[#09090B] accent-[#F59E0B]"
+                    className="h-4 w-4 rounded border-[var(--line)] bg-[var(--canvas)] accent-[var(--brand)]"
                   />
                   <span>I&apos;ve saved this key securely</span>
                 </label>
@@ -707,10 +683,10 @@ export function KeysClient() {
                     <button
                       type="button"
                       onClick={() => void handleCopyMcpConfig()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-2 text-xs font-medium text-[#22C55E] hover:bg-[#22C55E]/20 cursor-pointer whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--success)]/40 bg-[var(--success)]/10 px-3 py-2 text-xs font-medium text-[var(--success)] hover:bg-[var(--success)]/20 cursor-pointer whitespace-nowrap"
                     >
                       {mcpCopied ? (
-                        <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
                       ) : (
                         <Braces className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
@@ -722,10 +698,10 @@ export function KeysClient() {
                     <button
                       type="button"
                       onClick={() => void handleCopyAgentSkill()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 cursor-pointer whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--brand)]/40 bg-[var(--brand)]/10 px-3 py-2 text-xs font-medium text-[var(--brand)] hover:bg-[var(--brand)]/18 cursor-pointer whitespace-nowrap"
                     >
                       {skillCopied ? (
-                        <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                        <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
                       ) : (
                         <Bot className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
@@ -737,7 +713,7 @@ export function KeysClient() {
                     type="button"
                     disabled={!savedChecked}
                     onClick={closeModal}
-                    className="rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    className="btn-primary-brand rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                   >
                     Done
                   </button>
@@ -747,6 +723,22 @@ export function KeysClient() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        title={revokeTarget ? `Revoke '${revokeTarget.name}'?` : "Revoke API key?"}
+        description={
+          revokeTarget
+            ? `Prefix ${revokeTarget.key_prefix}... will stop authenticating requests after a 5-second Undo countdown window.`
+            : ""
+        }
+        confirmLabel="Revoke Key"
+        tone="danger"
+        onConfirm={() => {
+          if (revokeTarget) scheduleRevoke(revokeTarget);
+        }}
+        onCancel={() => setRevokeTarget(null)}
+      />
     </div>
   );
 }

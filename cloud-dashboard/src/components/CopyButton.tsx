@@ -65,15 +65,15 @@ export function CopyButton({
       type="button"
       onClick={handleCopy}
       aria-label={ariaLabel ?? (copied ? copiedLabel : `${label} to clipboard`)}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs font-medium text-[#FAFAFA] transition-colors hover:border-[#3F3F46] hover:bg-[#18181C] active:scale-[0.98] cursor-pointer ${className}`}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--surface-3)] active:scale-[0.98] cursor-pointer ${className}`}
     >
       {copied ? (
-        <Check className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+        <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
       ) : (
-        <Copy className="h-3.5 w-3.5 text-[#A1A1AA]" aria-hidden="true" />
+        <Copy className="h-3.5 w-3.5 text-[var(--text-secondary)]" aria-hidden="true" />
       )}
       {!iconOnly && (
-        <span className={copied ? "text-[#22C55E]" : "text-[#FAFAFA]"}>
+        <span className={copied ? "text-[var(--success)]" : "text-[var(--text)]"}>
           {copied ? copiedLabel : label}
         </span>
       )}

@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
+import { AuthLayout } from "@/components/auth";
 import { OnboardingWizard } from "@/components/OnboardingWizard";
 import { SutraLoader } from "@/components/SutraLogo";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
@@ -28,10 +29,15 @@ async function OnboardingGate() {
 
 export default function OnboardingPage() {
   return (
-    <div className="min-h-screen bg-[#09090B] px-4 py-12 flex items-center justify-center">
+    <AuthLayout
+      wide
+      eyebrow="Workspace Onboarding"
+      headline="Configure once. Build locally or in the cloud."
+      description="Choose your locked workspace namespace prefix and preferred embedding dimension so every collection, API key, and MCP config is ready immediately."
+    >
       <Suspense fallback={<SutraLoader size="md" label="Loading onboarding setup..." />}>
         <OnboardingGate />
       </Suspense>
-    </div>
+    </AuthLayout>
   );
 }

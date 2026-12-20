@@ -23,6 +23,7 @@ import {
 import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { useToast } from "@/components/ToastProvider";
+import { PageHeader, StatusPill } from "@/components/ui";
 import type {
   QueryHistoryEntry,
   QueryLabResultItem,
@@ -119,11 +120,11 @@ function normalizeModalityPct(val: number | null, maxVal: number): number {
 function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
   if (results.length === 0) {
     return (
-      <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center text-xs text-[#A1A1AA]">
-        <p className="font-mono text-[#FAFAFA]">0 matching documents</p>
+      <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center text-xs text-[var(--text-secondary)]">
+        <p className="font-mono text-[var(--text)]">0 matching documents</p>
         <p className="mt-1 max-w-sm">
-          Try relaxing your ISO-8601 date filter, adjusting your text query, or seeding
-          the 5 sample documents first.
+          Try relaxing your ISO-8601 date filter, adjusting your text query, or seeding the 5
+          sample documents first.
         </p>
       </div>
     );
@@ -148,48 +149,48 @@ function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
         return (
           <article
             key={`${hit.id}-${idx}`}
-            className={`rounded-md border bg-[#111114] p-4 space-y-3 ${
-              idx === 0 ? "border-[#F59E0B]/40" : "border-[#27272A]"
+            className={`rounded-xl border bg-[var(--surface-1)] p-4 space-y-3 ${
+              idx === 0 ? "border-[var(--brand)]/40" : "border-[var(--line)]"
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="inline-flex h-5 items-center rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 font-mono-tabular text-[11px] font-semibold text-[#F59E0B]">
+                <span className="inline-flex h-5 items-center rounded border border-[var(--brand)]/35 bg-[var(--brand)]/10 px-1.5 font-mono-tabular text-[11px] font-semibold text-[var(--brand)]">
                   #{idx + 1}
                 </span>
-                <code className="truncate font-mono text-xs font-semibold text-[#FAFAFA]">
+                <code className="truncate font-mono text-xs font-semibold text-[var(--text)]">
                   {hit.id}
                 </code>
               </div>
 
-              <div className="flex items-center gap-1.5 rounded border border-[#27272A] bg-[#09090B] px-2 py-0.5 font-mono-tabular text-xs">
-                <span className="text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+              <div className="flex items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--canvas)] px-2 py-0.5 font-mono-tabular text-xs">
+                <span className="text-[10px] uppercase tracking-wider text-[var(--text-tertiary)]">
                   RRF
                 </span>
-                <span className="font-semibold text-[#F59E0B]">
+                <span className="font-semibold text-[var(--brand)]">
                   {Number(hit.score).toFixed(4)}
                 </span>
               </div>
             </div>
 
             {hit.text && (
-              <p className="text-xs leading-relaxed text-[#FAFAFA]">{hit.text}</p>
+              <p className="text-xs leading-relaxed text-[var(--text)]">{hit.text}</p>
             )}
 
             {/* Dense vs BM25 Visual Score Bars */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 rounded border border-[#27272A] bg-[#09090B] p-2.5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 rounded-lg border border-[var(--line)] bg-[var(--canvas)] p-2.5">
               <div>
                 <div className="flex items-center justify-between font-mono-tabular text-[11px]">
-                  <span className="text-[#A1A1AA]">Dense Score</span>
-                  <span className="text-[#FAFAFA]">
+                  <span className="text-[var(--text-secondary)]">Dense Score</span>
+                  <span className="text-[var(--text)]">
                     {typeof hit.dense_score === "number"
                       ? hit.dense_score.toFixed(4)
                       : "N/A"}
                   </span>
                 </div>
-                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#18181C]">
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
                   <div
-                    className="h-full bg-[#F59E0B]"
+                    className="h-full bg-[var(--violet)]"
                     style={{ width: `${densePct}%` }}
                   />
                 </div>
@@ -197,16 +198,16 @@ function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
 
               <div>
                 <div className="flex items-center justify-between font-mono-tabular text-[11px]">
-                  <span className="text-[#A1A1AA]">BM25 Score</span>
-                  <span className="text-[#FAFAFA]">
+                  <span className="text-[var(--text-secondary)]">BM25 Score</span>
+                  <span className="text-[var(--text)]">
                     {typeof hit.bm25_score === "number"
                       ? hit.bm25_score.toFixed(4)
                       : "N/A"}
                   </span>
                 </div>
-                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#18181C]">
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
                   <div
-                    className="h-full bg-[#22C55E]"
+                    className="h-full bg-[var(--brand)]"
                     style={{ width: `${bm25Pct}%` }}
                   />
                 </div>
@@ -218,10 +219,10 @@ function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
                 {metaEntries.map(([k, v]) => (
                   <span
                     key={k}
-                    className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2 py-0.5 font-mono text-[10px] text-[#A1A1AA]"
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--canvas)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
                   >
-                    <span className="text-[#F59E0B]">{k}:</span>
-                    <span className="text-[#FAFAFA]">
+                    <span className="text-[var(--brand)]">{k}:</span>
+                    <span className="text-[var(--text)]">
                       {typeof v === "string" ? v : JSON.stringify(v)}
                     </span>
                   </span>
@@ -556,32 +557,27 @@ export function QueryLabClient() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-          Query Lab
-        </h1>
-        <p className="mt-1 text-sm text-[#A1A1AA]">
-          Seed sample documents in one click and test Hybrid RRF, Time-Decay ranking, and
-          ISO-8601 date filters live. Your pasted secret stays in browser memory only.
-        </p>
-      </div>
+      <PageHeader
+        title="Query Lab"
+        description="Seed sample documents in one click and test Hybrid RRF, Time-Decay ranking, and ISO-8601 date filters live. Your pasted secret stays in browser memory only."
+      />
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Request Builder */}
         <form
           onSubmit={handleSubmit}
-          className="xl:col-span-6 space-y-5 rounded-lg border border-[#27272A] bg-[#111114] p-5"
+          className="xl:col-span-6 space-y-5 rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-5"
         >
           {/* Ephemeral API Key + 1-Click Seed */}
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label
                 htmlFor="query-lab-api-key"
-                className="text-xs font-medium text-[#FAFAFA]"
+                className="text-xs font-medium text-[var(--text)]"
               >
                 Secret API Key
               </label>
-              <span className="font-mono text-[10px] uppercase tracking-wider text-[#22C55E]">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--success)]">
                 Memory-only · Never saved
               </span>
             </div>
@@ -594,13 +590,13 @@ export function QueryLabClient() {
                 placeholder="sk_sutra_..."
                 autoComplete="off"
                 spellCheck={false}
-                className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-[#F59E0B] placeholder:text-[#52525B]"
+                className="w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 font-mono text-xs text-[var(--brand)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
               />
               <button
                 type="button"
                 onClick={() => setShowKey((prev) => !prev)}
                 aria-label={showKey ? "Hide API key" : "Reveal API key"}
-                className="rounded-md border border-[#27272A] bg-[#09090B] p-2 text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                className="rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] p-2 text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
               >
                 {showKey ? (
                   <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -614,35 +610,39 @@ export function QueryLabClient() {
               type="button"
               onClick={() => void handleSeedSamples()}
               disabled={seeding || running}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs font-semibold text-[#F59E0B] transition-colors hover:bg-[#F59E0B]/20 disabled:opacity-50 cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 rounded-[10px] border border-[var(--brand)]/40 bg-[var(--brand)]/10 px-3 py-2 text-xs font-semibold text-[var(--brand)] transition-colors hover:bg-[var(--brand)]/18 disabled:opacity-50 cursor-pointer"
             >
               {seeding ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              <span>
+              <span className="truncate">
                 {seeding
                   ? `Creating & Seeding ${fullCollectionPreview}...`
                   : "Create & Seed v6.3 Sample Docs (TTL + Supersede)"}
               </span>
             </button>
 
-            <div className="rounded-md border border-[#27272A] bg-[#09090B]">
+            <div className="rounded-xl border border-[var(--line)] bg-[var(--canvas)]">
               <button
                 type="button"
                 onClick={() => setUpsertOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
               >
-                <span>Write / Supersede Memory (v6.3 `ttl_secs` &amp; `logical_key`)</span>
+                <span className="truncate">
+                  Write / Supersede Memory (v6.3 `ttl_secs` &amp; `logical_key`)
+                </span>
                 <ChevronDown
-                  className={`h-3.5 w-3.5 transition-transform ${upsertOpen ? "rotate-180 text-[#F59E0B]" : ""}`}
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                    upsertOpen ? "rotate-180 text-[var(--brand)]" : ""
+                  }`}
                   aria-hidden="true"
                 />
               </button>
 
               {upsertOpen && (
-                <div className="border-t border-[#27272A] p-3 space-y-2.5">
+                <div className="border-t border-[var(--line)] p-3 space-y-2.5">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     <input
                       type="text"
@@ -650,7 +650,7 @@ export function QueryLabClient() {
                       onChange={(e) => setUpsertId(e.target.value)}
                       placeholder="Doc ID"
                       aria-label="Upsert document ID"
-                      className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono text-xs text-[var(--text)]"
                     />
                     <input
                       type="text"
@@ -658,7 +658,7 @@ export function QueryLabClient() {
                       onChange={(e) => setUpsertLogicalKey(e.target.value)}
                       placeholder="logical_key (optional)"
                       aria-label="Logical key to supersede"
-                      className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#F59E0B]"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono text-xs text-[var(--brand)]"
                     />
                     <input
                       type="number"
@@ -667,7 +667,7 @@ export function QueryLabClient() {
                       onChange={(e) => setUpsertTtlSecs(e.target.value)}
                       placeholder="ttl_secs (e.g. 300)"
                       aria-label="TTL seconds"
-                      className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FAFAFA]"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono-tabular text-xs text-[var(--text)]"
                     />
                   </div>
                   <div className="flex flex-col gap-2 sm:flex-row">
@@ -677,13 +677,13 @@ export function QueryLabClient() {
                       onChange={(e) => setUpsertText(e.target.value)}
                       placeholder="Updated agent memory text..."
                       aria-label="Upsert memory text"
-                      className="flex-1 rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-[#FAFAFA]"
+                      className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 text-xs text-[var(--text)]"
                     />
                     <button
                       type="button"
                       disabled={upserting || seeding}
                       onClick={() => void handleQuickUpsert()}
-                      className="inline-flex items-center justify-center gap-1.5 rounded border border-[#F59E0B]/50 bg-[#F59E0B]/15 px-3 py-1.5 text-xs font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--brand)]/45 bg-[var(--brand)]/12 px-3 py-1.5 text-xs font-semibold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[#041418] disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
                       {upserting && (
                         <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -692,7 +692,7 @@ export function QueryLabClient() {
                     </button>
                   </div>
                   {upsertMessage && (
-                    <p className="font-mono text-[11px] text-[#86EFAC]">{upsertMessage}</p>
+                    <p className="font-mono text-[11px] text-[var(--success)]">{upsertMessage}</p>
                   )}
                 </div>
               )}
@@ -701,9 +701,12 @@ export function QueryLabClient() {
             {seedMessage && (
               <div
                 role="status"
-                className="flex items-start gap-2 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 p-2.5 text-xs text-[#86EFAC]"
+                className="flex items-start gap-2 rounded-xl border border-[var(--success)]/35 bg-[var(--success)]/10 p-2.5 text-xs text-[var(--text)]"
               >
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22C55E] mt-0.5" aria-hidden="true" />
+                <CheckCircle2
+                  className="h-4 w-4 shrink-0 text-[var(--success)] mt-0.5"
+                  aria-hidden="true"
+                />
                 <span>{seedMessage}</span>
               </div>
             )}
@@ -713,12 +716,12 @@ export function QueryLabClient() {
           <div>
             <label
               htmlFor="query-lab-collection"
-              className="block text-xs font-medium text-[#FAFAFA]"
+              className="block text-xs font-medium text-[var(--text)]"
             >
               Collection Name
             </label>
-            <div className="mt-1.5 flex items-stretch overflow-hidden rounded-md border border-[#27272A] bg-[#09090B]">
-              <span className="flex items-center border-r border-[#27272A] bg-[#18181C] px-3 font-mono text-xs text-[#F59E0B] select-none">
+            <div className="mt-1.5 flex items-stretch overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--canvas)]">
+              <span className="flex items-center border-r border-[var(--line)] bg-[var(--surface-2)] px-3 font-mono text-xs text-[var(--brand)] select-none">
                 {profile.tenant_namespace}_
               </span>
               <input
@@ -728,7 +731,7 @@ export function QueryLabClient() {
                 onChange={(e) => setCollectionSuffix(e.target.value)}
                 placeholder="docs"
                 spellCheck={false}
-                className="w-full bg-transparent px-3 py-2 font-mono text-xs text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none"
+                className="w-full bg-transparent px-3 py-2 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
               />
             </div>
           </div>
@@ -737,7 +740,7 @@ export function QueryLabClient() {
           <div>
             <label
               htmlFor="query-lab-text"
-              className="block text-xs font-medium text-[#FAFAFA]"
+              className="block text-xs font-medium text-[var(--text)]"
             >
               Search Query Text
             </label>
@@ -747,7 +750,7 @@ export function QueryLabClient() {
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
               placeholder="Enter text query for BM25 / hybrid search..."
-              className="mt-1.5 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
             />
           </div>
 
@@ -755,7 +758,7 @@ export function QueryLabClient() {
             <div>
               <label
                 htmlFor="query-lab-topk"
-                className="block text-xs font-medium text-[#A1A1AA]"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
               >
                 top_k
               </label>
@@ -766,26 +769,26 @@ export function QueryLabClient() {
                 max={100}
                 value={topK}
                 onChange={(e) => setTopK(Math.max(1, Number(e.target.value) || 1))}
-                className="mt-1 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-1.5 font-mono-tabular text-xs text-[#FAFAFA]"
+                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--canvas)] px-3 py-1.5 font-mono-tabular text-xs text-[var(--text)]"
               />
             </div>
 
             <div className="flex flex-col justify-end gap-2 pb-1">
-              <label className="inline-flex items-center gap-2 text-xs text-[#FAFAFA] cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={hybrid}
                   onChange={(e) => setHybrid(e.target.checked)}
-                  className="h-4 w-4 accent-[#F59E0B]"
+                  className="h-4 w-4 accent-[var(--brand)]"
                 />
                 <span>Hybrid RRF Fusion</span>
               </label>
-              <label className="inline-flex items-center gap-2 text-xs text-[#A1A1AA] cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={vectorEnabled}
                   onChange={(e) => setVectorEnabled(e.target.checked)}
-                  className="h-4 w-4 accent-[#F59E0B]"
+                  className="h-4 w-4 accent-[var(--brand)]"
                 />
                 <span>Include Dense Vector</span>
               </label>
@@ -796,7 +799,7 @@ export function QueryLabClient() {
             <div>
               <label
                 htmlFor="query-lab-vector"
-                className="block text-xs font-medium text-[#A1A1AA]"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
               >
                 Dense Vector (JSON float array)
               </label>
@@ -805,22 +808,22 @@ export function QueryLabClient() {
                 type="text"
                 value={vectorJson}
                 onChange={(e) => setVectorJson(e.target.value)}
-                className="mt-1 w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-[#FAFAFA]"
+                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 font-mono text-xs text-[var(--text)]"
               />
             </div>
           )}
 
           {/* Optional Time-Decay RRF */}
-          <fieldset className="rounded-md border border-[#27272A] bg-[#09090B] p-4 space-y-3">
-            <legend className="px-1 text-xs font-medium text-[#FAFAFA]">
+          <fieldset className="rounded-xl border border-[var(--line)] bg-[var(--canvas)] p-4 space-y-3">
+            <legend className="px-1 text-xs font-medium text-[var(--text)]">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={timeDecayEnabled}
                   onChange={(e) => setTimeDecayEnabled(e.target.checked)}
-                  className="h-4 w-4 accent-[#F59E0B]"
+                  className="h-4 w-4 accent-[var(--brand)]"
                 />
-                <Clock className="h-3.5 w-3.5 text-[#F59E0B]" aria-hidden="true" />
+                <Clock className="h-3.5 w-3.5 text-[var(--amber)]" aria-hidden="true" />
                 <span>Time-Decay RRF Boost</span>
               </label>
             </legend>
@@ -830,7 +833,7 @@ export function QueryLabClient() {
                 <div>
                   <label
                     htmlFor="decay-field"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     Metadata Field
                   </label>
@@ -839,13 +842,13 @@ export function QueryLabClient() {
                     type="text"
                     value={decayField}
                     onChange={(e) => setDecayField(e.target.value)}
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono text-xs text-[var(--text)]"
                   />
                 </div>
                 <div>
                   <label
                     htmlFor="decay-scale"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     scale_seconds
                   </label>
@@ -857,13 +860,13 @@ export function QueryLabClient() {
                     onChange={(e) =>
                       setDecayScaleSeconds(Math.max(1, Number(e.target.value) || 86400))
                     }
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono-tabular text-xs text-[var(--text)]"
                   />
                 </div>
                 <div>
                   <label
                     htmlFor="decay-curve"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     Curve
                   </label>
@@ -871,7 +874,7 @@ export function QueryLabClient() {
                     id="decay-curve"
                     value={decayCurve}
                     onChange={(e) => setDecayCurve(e.target.value as TimeDecayCurve)}
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono text-xs text-[var(--text)]"
                   >
                     <option value="exponential">exponential</option>
                     <option value="linear">linear</option>
@@ -881,7 +884,7 @@ export function QueryLabClient() {
                 <div>
                   <label
                     htmlFor="decay-weight"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     Weight (0.0 – 1.0)
                   </label>
@@ -897,7 +900,7 @@ export function QueryLabClient() {
                         Math.min(1, Math.max(0, Number(e.target.value) || 0)),
                       )
                     }
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono-tabular text-xs text-[var(--text)]"
                   />
                 </div>
               </div>
@@ -905,16 +908,16 @@ export function QueryLabClient() {
           </fieldset>
 
           {/* Optional ISO-8601 Date Filter */}
-          <fieldset className="rounded-md border border-[#27272A] bg-[#09090B] p-4 space-y-3">
-            <legend className="px-1 text-xs font-medium text-[#FAFAFA]">
+          <fieldset className="rounded-xl border border-[var(--line)] bg-[var(--canvas)] p-4 space-y-3">
+            <legend className="px-1 text-xs font-medium text-[var(--text)]">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={dateFilterEnabled}
                   onChange={(e) => setDateFilterEnabled(e.target.checked)}
-                  className="h-4 w-4 accent-[#F59E0B]"
+                  className="h-4 w-4 accent-[var(--brand)]"
                 />
-                <Calendar className="h-3.5 w-3.5 text-[#F59E0B]" aria-hidden="true" />
+                <Calendar className="h-3.5 w-3.5 text-[var(--brand)]" aria-hidden="true" />
                 <span>ISO-8601 Date Filter</span>
               </label>
             </legend>
@@ -924,7 +927,7 @@ export function QueryLabClient() {
                 <div className="sm:col-span-2">
                   <label
                     htmlFor="date-filter-field"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     Field
                   </label>
@@ -933,13 +936,13 @@ export function QueryLabClient() {
                     type="text"
                     value={dateField}
                     onChange={(e) => setDateField(e.target.value)}
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono text-xs text-[var(--text)]"
                   />
                 </div>
                 <div>
                   <label
                     htmlFor="date-filter-op"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     Op
                   </label>
@@ -947,7 +950,7 @@ export function QueryLabClient() {
                     id="date-filter-op"
                     value={dateOp}
                     onChange={(e) => setDateOp(e.target.value as DateOperator)}
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2 py-1.5 font-mono text-xs text-[var(--text)]"
                   >
                     <option value="$gte">$gte</option>
                     <option value="$gt">$gt</option>
@@ -958,7 +961,7 @@ export function QueryLabClient() {
                 <div className="sm:col-span-2">
                   <label
                     htmlFor="date-filter-value"
-                    className="block text-[11px] text-[#A1A1AA]"
+                    className="block text-[11px] text-[var(--text-secondary)]"
                   >
                     RFC-3339 Timestamp
                   </label>
@@ -968,7 +971,7 @@ export function QueryLabClient() {
                     value={dateIso}
                     onChange={(e) => setDateIso(e.target.value)}
                     placeholder="2026-01-01T00:00:00Z"
-                    className="mt-1 w-full rounded border border-[#27272A] bg-[#111114] px-2.5 py-1.5 font-mono text-xs text-[#FAFAFA]"
+                    className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1.5 font-mono text-xs text-[var(--text)]"
                   />
                 </div>
               </div>
@@ -978,40 +981,46 @@ export function QueryLabClient() {
           {clientError && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+              className="flex items-start gap-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 text-xs text-[var(--text)]"
             >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
+              <AlertTriangle
+                className="h-4 w-4 shrink-0 text-[var(--danger)] mt-0.5"
+                aria-hidden="true"
+              />
               <span>{clientError}</span>
             </div>
           )}
 
-          <button
-            type="submit"
-            disabled={running || seeding}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2.5 text-sm font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
-          >
-            {running ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Play className="h-4 w-4" aria-hidden="true" />
-            )}
-            <span>
-              {running
-                ? "Executing query..."
-                : `POST /collections/${fullCollectionPreview}/query`}
-            </span>
-          </button>
+          {/* Sticky Run action on mobile/tablet, standard inline on split desktop */}
+          <div className="sticky bottom-3 z-20 xl:static">
+            <button
+              type="submit"
+              disabled={running || seeding}
+              className="btn-primary-brand w-full inline-flex items-center justify-center gap-2 rounded-[10px] px-4 py-2.5 text-sm font-semibold shadow-lg shadow-black/40 xl:shadow-none disabled:opacity-60 cursor-pointer"
+            >
+              {running ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Play className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span className="truncate">
+                {running
+                  ? "Executing query..."
+                  : `POST /collections/${fullCollectionPreview}/query`}
+              </span>
+            </button>
+          </div>
         </form>
 
         {/* Response Inspector */}
         <section
           aria-label="Query response inspector"
-          className="xl:col-span-6 flex flex-col rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden"
+          className="xl:col-span-6 flex flex-col rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272A] px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-5 py-3.5">
             <div className="flex items-center gap-2">
-              <FlaskConical className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
-              <h2 className="text-sm font-semibold text-[#FAFAFA]">Engine Response</h2>
+              <FlaskConical className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-[var(--text)]">Engine Response</h2>
             </div>
 
             {responseState && (
@@ -1019,17 +1028,17 @@ export function QueryLabClient() {
                 <div
                   role="tablist"
                   aria-label="Response view mode"
-                  className="inline-flex rounded-md border border-[#27272A] bg-[#09090B] p-0.5"
+                  className="inline-flex rounded-lg border border-[var(--line)] bg-[var(--canvas)] p-0.5"
                 >
                   <button
                     type="button"
                     role="tab"
                     aria-selected={viewMode === "cards"}
                     onClick={() => setViewMode("cards")}
-                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
                       viewMode === "cards"
-                        ? "bg-[#F59E0B] text-[#09090B] font-semibold"
-                        : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                        ? "bg-[var(--brand)]/15 text-[var(--brand)] font-semibold"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text)]"
                     }`}
                   >
                     <LayoutGrid className="h-3 w-3" aria-hidden="true" />
@@ -1040,10 +1049,10 @@ export function QueryLabClient() {
                     role="tab"
                     aria-selected={viewMode === "json"}
                     onClick={() => setViewMode("json")}
-                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
                       viewMode === "json"
-                        ? "bg-[#F59E0B] text-[#09090B] font-semibold"
-                        : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                        ? "bg-[var(--brand)]/15 text-[var(--brand)] font-semibold"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text)]"
                     }`}
                   >
                     <Code2 className="h-3 w-3" aria-hidden="true" />
@@ -1051,19 +1060,19 @@ export function QueryLabClient() {
                   </button>
                 </div>
 
-                <span
-                  className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[11px] font-semibold ${
+                <StatusPill
+                  tone={
                     responseState.status >= 200 && responseState.status < 300
-                      ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]"
-                      : "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444]"
-                  }`}
+                      ? "success"
+                      : "danger"
+                  }
                 >
                   HTTP {responseState.status}
-                </span>
+                </StatusPill>
 
                 {latencyMs !== null && (
                   <span
-                    className="rounded border border-[#27272A] bg-[#09090B] px-2 py-0.5 font-mono-tabular text-[11px] text-[#F59E0B]"
+                    className="rounded-md border border-[var(--line)] bg-[var(--canvas)] px-2 py-0.5 font-mono-tabular text-[11px] text-[var(--brand)]"
                     title={`${responseState.body.latency_micros} µs`}
                   >
                     {latencyMs} ms
@@ -1071,15 +1080,15 @@ export function QueryLabClient() {
                 )}
 
                 {responseState.requestId && (
-                  <div className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] pl-2 pr-0.5 py-0.5">
-                    <span className="font-mono text-[10px] text-[#A1A1AA]">
+                  <div className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--canvas)] pl-2 pr-0.5 py-0.5">
+                    <span className="font-mono text-[10px] text-[var(--text-tertiary)]">
                       req:{responseState.requestId.slice(0, 8)}
                     </span>
                     <CopyButton
                       value={responseState.requestId}
                       iconOnly
                       ariaLabel="Copy X-Request-Id header"
-                      className="border-0 bg-transparent px-1 py-0.5"
+                      className="!border-0 !bg-transparent !px-1 !py-0.5"
                     />
                   </div>
                 )}
@@ -1089,21 +1098,21 @@ export function QueryLabClient() {
             )}
           </div>
 
-          <div className="flex-1 bg-[#09090B] p-5 min-h-[420px] overflow-auto">
+          <div className="flex-1 bg-[var(--canvas)] p-5 min-h-[420px] overflow-auto">
             {!responseState ? (
-              <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center text-xs text-[#A1A1AA]">
-                <FlaskConical className="h-7 w-7 text-[#27272A]" aria-hidden="true" />
-                <p className="mt-3 font-mono text-[#FAFAFA]">Ready for live query execution</p>
+              <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center text-xs text-[var(--text-secondary)]">
+                <FlaskConical className="h-7 w-7 text-[var(--line-strong)]" aria-hidden="true" />
+                <p className="mt-3 font-mono text-[var(--text)]">Ready for live query execution</p>
                 <p className="mt-1 max-w-sm">
-                  Paste your <code className="text-[#F59E0B]">sk_sutra_...</code> key,
-                  click <strong>Create & Seed v6.3 Sample Docs (TTL + Supersede)</strong>, and execute hybrid
-                  ranking.
+                  Paste your <code className="text-[var(--brand)]">sk_sutra_...</code> key, click{" "}
+                  <strong>Create &amp; Seed v6.3 Sample Docs (TTL + Supersede)</strong>, and execute
+                  hybrid ranking.
                 </p>
               </div>
             ) : viewMode === "cards" && Array.isArray(responseState.body.results) ? (
               <ResultScoreCards results={responseState.body.results} />
             ) : (
-              <pre className="font-mono text-xs leading-relaxed text-[#FAFAFA]">
+              <pre className="font-mono text-xs leading-relaxed text-[var(--text)]">
                 <code>{formattedJson}</code>
               </pre>
             )}
@@ -1112,17 +1121,17 @@ export function QueryLabClient() {
       </div>
 
       {/* Recent Activity / Request Inspector */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#27272A] px-5 py-3.5">
+      <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
           <button
             type="button"
             onClick={() => setHistoryOpen((prev) => !prev)}
-            className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#FAFAFA] cursor-pointer"
+            className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--text)] cursor-pointer"
           >
-            <History className="h-4 w-4 text-[#F59E0B]" aria-hidden="true" />
+            <History className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
             <span>Recent Activity ({history.length} / 15)</span>
             <ChevronDown
-              className={`h-3.5 w-3.5 text-[#A1A1AA] transition-transform ${
+              className={`h-3.5 w-3.5 text-[var(--text-tertiary)] transition-transform ${
                 historyOpen ? "rotate-180" : ""
               }`}
               aria-hidden="true"
@@ -1136,7 +1145,7 @@ export function QueryLabClient() {
                 clearHistoryEntries(historyStorageKey);
                 setInspectedId(null);
               }}
-              className="inline-flex items-center gap-1 rounded border border-[#27272A] px-2.5 py-1 text-[11px] text-[#A1A1AA] hover:border-[#EF4444]/40 hover:text-[#EF4444] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--danger)]/40 hover:text-[var(--danger)] cursor-pointer"
             >
               <Trash2 className="h-3 w-3" aria-hidden="true" />
               <span>Clear history</span>
@@ -1145,43 +1154,37 @@ export function QueryLabClient() {
         </div>
 
         {historyOpen && (
-          <div className="divide-y divide-[#27272A]">
+          <div className="divide-y divide-[var(--line)]">
             {history.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#A1A1AA]">
-                Executed queries appear here for 1-click payload inspection and re-runs (secrets
-                are never saved).
+              <div className="p-6 text-center text-xs text-[var(--text-secondary)]">
+                Executed queries appear here for 1-click payload inspection and re-runs (secrets are
+                never saved).
               </div>
             ) : (
               history.map((entry) => {
                 const isInspected = inspectedId === entry.id;
                 const ok = entry.status >= 200 && entry.status < 300;
                 return (
-                  <div key={entry.id} className="bg-[#09090B]/50">
+                  <div key={entry.id} className="bg-[var(--canvas)]/50">
                     <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs">
                       <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                        <span
-                          className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10px] font-semibold ${
-                            ok
-                              ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]"
-                              : "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444]"
-                          }`}
-                        >
+                        <StatusPill tone={ok ? "success" : "danger"} className="text-[10px]">
                           {entry.method} {entry.status}
-                        </span>
-                        <code className="truncate font-mono text-[#FAFAFA]">
+                        </StatusPill>
+                        <code className="truncate font-mono text-[var(--text)]">
                           {entry.collection}
                         </code>
                         {entry.latency_ms !== null && (
-                          <span className="font-mono-tabular text-[11px] text-[#F59E0B]">
+                          <span className="font-mono-tabular text-[11px] text-[var(--brand)]">
                             {entry.latency_ms} ms
                           </span>
                         )}
                         {entry.request_id && (
-                          <span className="hidden sm:inline font-mono text-[10px] text-[#A1A1AA]">
+                          <span className="hidden sm:inline font-mono text-[10px] text-[var(--text-tertiary)]">
                             req:{entry.request_id.slice(0, 8)}
                           </span>
                         )}
-                        <span className="font-mono text-[10px] text-[#71717A]">
+                        <span className="font-mono text-[10px] text-[var(--text-tertiary)]">
                           {new Date(entry.timestamp).toLocaleTimeString()}
                         </span>
                       </div>
@@ -1190,7 +1193,7 @@ export function QueryLabClient() {
                         <button
                           type="button"
                           onClick={() => setInspectedId(isInspected ? null : entry.id)}
-                          className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1 text-[11px] font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 cursor-pointer"
+                          className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--brand)]/40 cursor-pointer"
                         >
                           {isInspected ? "Hide" : "Inspect"}
                         </button>
@@ -1198,7 +1201,7 @@ export function QueryLabClient() {
                           type="button"
                           disabled={running}
                           onClick={() => void handleRerunHistory(entry)}
-                          className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2.5 py-1 text-[11px] font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] disabled:opacity-50 cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--brand)]/40 bg-[var(--brand)]/10 px-2.5 py-1 text-[11px] font-semibold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[#041418] disabled:opacity-50 cursor-pointer"
                         >
                           <RotateCw className="h-3 w-3" aria-hidden="true" />
                           <span>Re-run</span>
@@ -1207,20 +1210,20 @@ export function QueryLabClient() {
                     </div>
 
                     {isInspected && (
-                      <div className="grid grid-cols-1 gap-4 border-t border-[#27272A] bg-[#09090B] p-4 lg:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-4 border-t border-[var(--line)] bg-[var(--canvas)] p-4 lg:grid-cols-2">
                         <div>
-                          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)]">
                             Request Payload (sanitized)
                           </div>
-                          <pre className="max-h-56 overflow-auto rounded border border-[#27272A] bg-[#111114] p-3 font-mono text-[11px] text-[#FAFAFA]">
+                          <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-3 font-mono text-[11px] text-[var(--text)]">
                             <code>{JSON.stringify(entry.payload, null, 2)}</code>
                           </pre>
                         </div>
                         <div>
-                          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)]">
                             Response Body
                           </div>
-                          <pre className="max-h-56 overflow-auto rounded border border-[#27272A] bg-[#111114] p-3 font-mono text-[11px] text-[#FAFAFA]">
+                          <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-3 font-mono text-[11px] text-[var(--text)]">
                             <code>{JSON.stringify(entry.response, null, 2)}</code>
                           </pre>
                         </div>

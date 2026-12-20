@@ -18,6 +18,7 @@ import {
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
+import { EmptyState, PageHeader, StatusPill } from "@/components/ui";
 import type { CollectionsListResponse, CollectionSummary } from "@/lib/types";
 
 const DIMENSION_PRESETS = [128, 384, 768, 1536] as const;
@@ -147,9 +148,7 @@ export function CollectionsClient() {
       });
       await Promise.all([refreshCollections(), refreshUsage()]);
     } catch (err) {
-      setCreateError(
-        err instanceof Error ? err.message : "Failed to create collection.",
-      );
+      setCreateError(err instanceof Error ? err.message : "Failed to create collection.");
     } finally {
       setCreating(false);
     }
@@ -206,62 +205,61 @@ export function CollectionsClient() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#FAFAFA]">
-            Collections
-          </h1>
-          <p className="mt-1 text-sm text-[#A1A1AA]">
+      <PageHeader
+        title="Collections"
+        description={
+          <>
             Manage isolated collections under{" "}
-            <code className="font-mono text-[#F59E0B]">{profile.tenant_namespace}_*</code>.
-          </p>
-        </div>
+            <code className="font-mono text-[var(--brand)]">{profile.tenant_namespace}_*</code>.
+          </>
+        }
+        actions={
+          <>
+            <span
+              className={`rounded-lg border px-2.5 py-1.5 font-mono-tabular text-xs whitespace-nowrap shrink-0 ${
+                atLimit
+                  ? "border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)]"
+                  : "border-[var(--line)] bg-[var(--surface-1)] text-[var(--text-secondary)]"
+              }`}
+            >
+              {collections.length} / {profile.max_collections} collections
+            </span>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          <span
-            className={`rounded-md border px-2.5 py-1.5 font-mono-tabular text-xs whitespace-nowrap shrink-0 ${
-              atLimit
-                ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#FCA5A5]"
-                : "border-[#27272A] bg-[#111114] text-[#A1A1AA]"
-            }`}
-          >
-            {collections.length} / {profile.max_collections} collections
-          </span>
+            <button
+              type="button"
+              onClick={() => void refreshCollections()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--surface-1)] px-3 py-2 text-xs font-medium text-[var(--text)] hover:border-[var(--line-strong)] hover:bg-[var(--surface-2)] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[var(--brand)]" : "text-[var(--text-tertiary)]"}`}
+                aria-hidden="true"
+              />
+              <span>Refresh</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => void refreshCollections()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-3 py-2 text-xs font-medium text-[#FAFAFA] hover:border-[#3F3F46] hover:bg-[#18181C] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[#F59E0B]" : "text-[#A1A1AA]"}`}
-              aria-hidden="true"
-            />
-            <span>Refresh</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setModalOpen(true)}
-            disabled={atLimit || !engineOnline || loading}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Create Collection</span>
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={() => setModalOpen(true)}
+              disabled={atLimit || !engineOnline || loading}
+              className="btn-primary-brand inline-flex items-center gap-1.5 rounded-[10px] px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Create Collection</span>
+            </button>
+          </>
+        }
+      />
 
       {!loading && (!engineOnline || engineStandby) && (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-3 text-xs text-[#FDE68A]"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-4 py-3 text-xs text-[var(--text)]"
         >
           <div className="flex items-start gap-2.5">
-            <Clock className="h-4 w-4 shrink-0 text-[#F59E0B] mt-0.5" aria-hidden="true" />
+            <Clock className="h-4 w-4 shrink-0 text-[var(--warning)] mt-0.5" aria-hidden="true" />
             <span>
-              <strong>Engine Standby:</strong>{" "}
+              <strong className="text-[var(--warning)]">Engine Standby:</strong>{" "}
               {engineError
                 ? `Unable to reach SutraDB engine (${engineError}).`
                 : "Configure `SUTRADB_ADMIN_KEY` and `SUTRADB_ADMIN_URL` on Vercel to create or inspect collections from this tab."}
@@ -270,7 +268,7 @@ export function CollectionsClient() {
           <button
             type="button"
             onClick={() => void refreshCollections()}
-            className="rounded border border-[#F59E0B]/50 px-2.5 py-1 font-medium text-[#F59E0B] hover:bg-[#F59E0B]/15 cursor-pointer"
+            className="rounded-lg border border-[var(--warning)]/45 px-2.5 py-1 font-medium text-[var(--warning)] hover:bg-[var(--warning)]/15 cursor-pointer"
           >
             Retry
           </button>
@@ -280,46 +278,49 @@ export function CollectionsClient() {
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-xs text-[#FCA5A5]"
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-4 text-xs text-[var(--text)]"
         >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" aria-hidden="true" />
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--danger)] mt-0.5" aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
 
-      <div className="rounded-lg border border-[#27272A] bg-[#111114] overflow-hidden">
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] overflow-hidden">
         {loading ? (
           <div className="flex items-center justify-center p-10">
             <SutraLoader size="sm" label="Loading collections..." />
           </div>
         ) : collections.length === 0 ? (
-          <div className="p-10 text-center">
-            <Layers className="mx-auto h-8 w-8 text-[#A1A1AA]" aria-hidden="true" />
-            <h2 className="mt-3 text-sm font-semibold text-[#FAFAFA]">
-              No collections yet
-            </h2>
-            <p className="mt-1 text-xs text-[#A1A1AA]">
-              Create a collection with WAL persistence enabled or seed 5 sample docs inside{" "}
-              <Link href="/dashboard/playground" className="text-[#F59E0B] underline">
-                Query Lab
-              </Link>
-              .
-            </p>
-            {engineOnline && !atLimit && (
-              <button
-                type="button"
-                onClick={() => setModalOpen(true)}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] cursor-pointer"
-              >
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                <span>Create Collection</span>
-              </button>
-            )}
-          </div>
+          <EmptyState
+            icon={<Layers className="h-5 w-5" aria-hidden="true" />}
+            title="No collections yet"
+            description={
+              <>
+                Create a collection with WAL persistence enabled or seed 5 sample docs inside{" "}
+                <Link href="/dashboard/playground" className="text-[var(--brand)] underline">
+                  Query Lab
+                </Link>
+                .
+              </>
+            }
+            action={
+              engineOnline && !atLimit ? (
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(true)}
+                  className="btn-primary-brand inline-flex items-center gap-1.5 rounded-[10px] px-4 py-2 text-xs font-semibold cursor-pointer"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Create Collection</span>
+                </button>
+              ) : undefined
+            }
+            className="border-0 rounded-none"
+          />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[#27272A] bg-[#09090B] text-[#A1A1AA]">
+            <table className="w-full min-w-[640px] text-left text-xs">
+              <thead className="border-b border-[var(--line)] bg-[var(--canvas-raised)] text-[var(--text-secondary)]">
                 <tr>
                   <th className="px-5 py-3 font-medium">Name</th>
                   <th className="px-5 py-3 font-medium">Docs</th>
@@ -328,7 +329,7 @@ export function CollectionsClient() {
                   <th className="px-5 py-3 text-right font-medium">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#27272A]">
+              <tbody className="divide-y divide-[var(--line)]">
                 {collections.map((col) => {
                   const confirming = confirmDeleteName === col.name;
                   const pendingDelete = pendingDeleteNames.includes(col.name);
@@ -339,43 +340,37 @@ export function CollectionsClient() {
                   return (
                     <tr
                       key={col.name}
-                      className={`hover:bg-[#18181C]/60 ${pendingDelete ? "opacity-50" : ""}`}
+                      className={`hover:bg-[var(--surface-2)]/50 ${pendingDelete ? "opacity-50" : ""}`}
                     >
-                      <td className="px-5 py-3.5 font-mono text-[#FAFAFA]">
+                      <td className="px-5 py-3.5 font-mono text-[var(--text)]">
                         <Link
                           href={`/dashboard/collections/${encodeURIComponent(col.name)}`}
-                          className="text-[#FAFAFA] hover:text-[#F59E0B] underline-offset-4 hover:underline"
+                          className="text-[var(--text)] hover:text-[var(--brand)] underline-offset-4 hover:underline"
                         >
                           {col.name}
                         </Link>
                       </td>
-                      <td className="px-5 py-3.5 font-mono-tabular text-[#FAFAFA]">
+                      <td className="px-5 py-3.5 font-mono-tabular text-[var(--text)]">
                         {col.count.toLocaleString()}
                       </td>
-                      <td className="px-5 py-3.5 font-mono-tabular text-[#A1A1AA]">
+                      <td className="px-5 py-3.5 font-mono-tabular text-[var(--text-secondary)]">
                         {col.dimension}d · {col.metric}
                       </td>
                       <td className="px-5 py-3.5">
-                        <div className="inline-flex items-center gap-1.5 font-mono text-[11px]">
-                          <span
-                            className={`rounded-full border px-2 py-0.5 ${
-                              col.enable_wal
-                                ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]"
-                                : "border-[#27272A] bg-[#09090B] text-[#A1A1AA]"
-                            }`}
-                          >
+                        <div className="inline-flex items-center gap-1.5">
+                          <StatusPill tone={col.enable_wal ? "success" : "neutral"}>
                             {col.enable_wal ? "WAL" : "Mem"}
-                          </span>
-                          <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[#A1A1AA]">
+                          </StatusPill>
+                          <StatusPill tone="neutral">
                             {col.resident ? "Warm" : "Cold"}
-                          </span>
+                          </StatusPill>
                         </div>
                       </td>
                       <td className="px-5 py-3.5 text-right">
                         <div className="inline-flex items-center gap-2">
                           <Link
                             href={`/dashboard/collections/${encodeURIComponent(col.name)}`}
-                            className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[11px] font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 hover:text-[#F59E0B]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--brand)]/40 hover:text-[var(--brand)]"
                           >
                             <Settings2 className="h-3 w-3" aria-hidden="true" />
                             <span>Settings</span>
@@ -383,14 +378,14 @@ export function CollectionsClient() {
 
                           <Link
                             href={`/dashboard/playground?collection=${encodeURIComponent(suffixName)}`}
-                            className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[11px] font-medium text-[#FAFAFA] hover:border-[#F59E0B]/40 hover:text-[#F59E0B]"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] hover:border-[var(--brand)]/40 hover:text-[var(--brand)]"
                           >
                             <FlaskConical className="h-3 w-3" aria-hidden="true" />
                             <span>Query</span>
                           </Link>
 
                           {pendingDelete ? (
-                            <span className="font-mono text-[11px] text-[#F59E0B]">
+                            <span className="font-mono text-[11px] text-[var(--warning)]">
                               Deleting in 5s...
                             </span>
                           ) : confirming ? (
@@ -398,14 +393,14 @@ export function CollectionsClient() {
                               <button
                                 type="button"
                                 onClick={() => scheduleDelete(col.name)}
-                                className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DC2626] cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--danger)] px-2.5 py-1 text-[11px] font-semibold text-[var(--on-danger)] hover:opacity-90 cursor-pointer"
                               >
                                 <span>Confirm Delete</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteName(null)}
-                                className="rounded border border-[#27272A] px-2 py-1 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                                className="rounded-lg border border-[var(--line)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
                               >
                                 Cancel
                               </button>
@@ -414,7 +409,7 @@ export function CollectionsClient() {
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteName(col.name)}
-                              className="inline-flex items-center gap-1 rounded border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-1 text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444] hover:text-white transition-colors cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] transition-colors cursor-pointer"
                             >
                               <Trash2 className="h-3 w-3" aria-hidden="true" />
                               <span>Delete</span>
@@ -434,7 +429,7 @@ export function CollectionsClient() {
       {/* Create Collection Modal */}
       {modalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--dialog-backdrop)] px-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
           aria-labelledby="create-collection-title"
@@ -442,11 +437,11 @@ export function CollectionsClient() {
             if (e.target === e.currentTarget) closeModal();
           }}
         >
-          <div className="w-full max-w-md rounded-lg border border-[#F59E0B]/40 bg-[#111114] p-6">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-1)] p-6 shadow-2xl shadow-black/50">
             <div className="flex items-center justify-between">
               <h2
                 id="create-collection-title"
-                className="text-base font-semibold text-[#FAFAFA]"
+                className="text-base font-semibold text-[var(--text)]"
               >
                 Create Collection
               </h2>
@@ -454,7 +449,7 @@ export function CollectionsClient() {
                 type="button"
                 onClick={closeModal}
                 aria-label="Close modal"
-                className="rounded p-1 text-[#A1A1AA] hover:bg-[#18181C] hover:text-[#FAFAFA] cursor-pointer"
+                className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -464,12 +459,12 @@ export function CollectionsClient() {
               <div>
                 <label
                   htmlFor="collection-suffix-input"
-                  className="block text-xs font-medium text-[#A1A1AA]"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
                 >
                   Collection suffix
                 </label>
-                <div className="mt-1.5 flex items-stretch overflow-hidden rounded-md border border-[#27272A] bg-[#09090B]">
-                  <span className="flex items-center border-r border-[#27272A] bg-[#18181C] px-3 font-mono text-xs text-[#F59E0B] select-none">
+                <div className="mt-1.5 flex items-stretch overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--canvas)]">
+                  <span className="flex items-center border-r border-[var(--line)] bg-[var(--surface-2)] px-3 font-mono text-xs text-[var(--brand)] select-none">
                     {profile.tenant_namespace}_
                   </span>
                   <input
@@ -481,13 +476,13 @@ export function CollectionsClient() {
                     onChange={(e) => setSuffix(e.target.value)}
                     placeholder="docs"
                     spellCheck={false}
-                    className="w-full bg-transparent px-3 py-2 font-mono text-xs text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none"
+                    className="w-full bg-transparent px-3 py-2 font-mono text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
                   />
                 </div>
               </div>
 
               <div>
-                <span className="block text-xs font-medium text-[#A1A1AA]">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
                   Vector Dimension
                 </span>
                 <div className="mt-1.5 grid grid-cols-4 gap-2">
@@ -496,10 +491,10 @@ export function CollectionsClient() {
                       key={dim}
                       type="button"
                       onClick={() => setDimension(dim)}
-                      className={`rounded-md border px-2 py-2 font-mono-tabular text-xs font-medium transition-colors cursor-pointer ${
+                      className={`rounded-lg border px-2 py-2 font-mono-tabular text-xs font-medium transition-colors cursor-pointer ${
                         dimension === dim
-                          ? "border-[#F59E0B] bg-[#F59E0B]/15 text-[#F59E0B]"
-                          : "border-[#27272A] bg-[#09090B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                          ? "border-[var(--brand)]/55 bg-[var(--brand)]/12 text-[var(--brand)]"
+                          : "border-[var(--line)] bg-[var(--canvas)] text-[var(--text-secondary)] hover:text-[var(--text)]"
                       }`}
                     >
                       {dim}
@@ -509,7 +504,7 @@ export function CollectionsClient() {
               </div>
 
               <div>
-                <span className="block text-xs font-medium text-[#A1A1AA]">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
                   Distance Metric
                 </span>
                 <div className="mt-1.5 grid grid-cols-3 gap-2">
@@ -518,10 +513,10 @@ export function CollectionsClient() {
                       key={m}
                       type="button"
                       onClick={() => setMetric(m)}
-                      className={`rounded-md border px-2 py-2 font-mono text-xs font-medium transition-colors cursor-pointer ${
+                      className={`rounded-lg border px-2 py-2 font-mono text-xs font-medium transition-colors cursor-pointer ${
                         metric === m
-                          ? "border-[#F59E0B] bg-[#F59E0B]/15 text-[#F59E0B]"
-                          : "border-[#27272A] bg-[#09090B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                          ? "border-[var(--brand)]/55 bg-[var(--brand)]/12 text-[var(--brand)]"
+                          : "border-[var(--line)] bg-[var(--canvas)] text-[var(--text-secondary)] hover:text-[var(--text)]"
                       }`}
                     >
                       {m}
@@ -533,7 +528,7 @@ export function CollectionsClient() {
               {createError && (
                 <div
                   role="alert"
-                  className="rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+                  className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 p-3 text-xs text-[var(--text)]"
                 >
                   {createError}
                 </div>
@@ -543,14 +538,14 @@ export function CollectionsClient() {
                 <button
                   type="button"
                   onClick={closeModal}
-                  className="rounded-md border border-[#27272A] px-3.5 py-2 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                  className="rounded-[10px] border border-[var(--line)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creating}
-                  className="inline-flex items-center gap-2 rounded-md bg-[#F59E0B] px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#D97706] disabled:opacity-60 cursor-pointer"
+                  className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
                 >
                   {creating && (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

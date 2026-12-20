@@ -7,23 +7,23 @@ import { getSutraPublicUrl } from "@/lib/sutradb";
 
 function DashboardShellSkeleton() {
   return (
-    <div className="flex min-h-screen bg-[#09090B] text-[#FAFAFA]">
-      <aside className="hidden lg:flex lg:w-60 lg:flex-col border-r border-[#27272A] bg-[#111114] p-4 animate-pulse">
-        <div className="h-8 w-32 rounded bg-[#18181C]" />
+    <div className="flex min-h-screen bg-[var(--canvas)] text-[var(--text)]">
+      <aside className="hidden lg:flex lg:w-[248px] lg:flex-col border-r border-[var(--line)] bg-[var(--canvas-raised)] p-4">
+        <div className="h-8 w-32 rounded-lg skeleton-shimmer" />
         <div className="mt-8 space-y-2">
-          <div className="h-9 w-full rounded bg-[#18181C]" />
-          <div className="h-9 w-full rounded bg-[#18181C]" />
-          <div className="h-9 w-full rounded bg-[#18181C]" />
-          <div className="h-9 w-full rounded bg-[#18181C]" />
+          <div className="h-9 w-full rounded-lg skeleton-shimmer" />
+          <div className="h-9 w-full rounded-lg skeleton-shimmer" />
+          <div className="h-9 w-full rounded-lg skeleton-shimmer" />
+          <div className="h-9 w-full rounded-lg skeleton-shimmer" />
         </div>
       </aside>
       <div className="flex-1 flex flex-col">
-        <header className="h-14 border-b border-[#27272A] px-6 flex items-center justify-between animate-pulse">
-          <div className="h-6 w-40 rounded bg-[#111114]" />
-          <div className="h-7 w-32 rounded bg-[#111114]" />
+        <header className="h-14 border-b border-[var(--line)] px-6 flex items-center justify-between">
+          <div className="h-6 w-40 rounded-lg skeleton-shimmer" />
+          <div className="h-7 w-32 rounded-lg skeleton-shimmer" />
         </header>
         <main className="p-6 max-w-6xl w-full mx-auto space-y-4">
-          <div className="flex min-h-[45vh] items-center justify-center rounded-lg border border-[#27272A] bg-[#111114]/70">
+          <div className="flex min-h-[45vh] items-center justify-center rounded-2xl border border-[var(--line)] bg-[var(--surface-1)]/70">
             <SutraLoader size="md" label="Loading SutraDB Cloud workspace..." />
           </div>
         </main>

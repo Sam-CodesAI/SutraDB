@@ -541,7 +541,7 @@ html.light .text-\[\#FCA5A5\] {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(245, 158, 11, 0.22) 50%,
+    color-mix(in srgb, var(--brand) 22%, transparent) 50%,
     transparent 100%
   );
   animation: otp-shimmer-slide 1.1s ease-in-out infinite;

@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { AuthLayout } from "@/components/auth";
 import { MfaVerifyClient } from "@/components/MfaVerifyClient";
 import { SutraLoader } from "@/components/SutraLogo";
 
@@ -8,10 +9,14 @@ export const metadata = {
 
 export default function MfaVerifyPage() {
   return (
-    <div className="min-h-screen bg-[#09090B] px-4 py-12 flex items-center justify-center">
+    <AuthLayout
+      eyebrow="Security Challenge"
+      headline="Verify your second factor."
+      description="Your SutraDB Cloud account enforces TOTP two-factor authentication before accessing workspace keys and collections."
+    >
       <Suspense fallback={<SutraLoader size="md" label="Loading 2FA challenge..." />}>
         <MfaVerifyClient />
       </Suspense>
-    </div>
+    </AuthLayout>
   );
 }

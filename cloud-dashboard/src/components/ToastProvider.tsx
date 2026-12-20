@@ -228,12 +228,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           const isWarning = item.variant === "warning" || item.kind === "countdown";
 
           const borderClass = isError
-            ? "border-[#EF4444]/50"
+            ? "border-[var(--danger)]/45"
             : isSuccess
-              ? "border-[#22C55E]/50"
+              ? "border-[var(--success)]/45"
               : isWarning
-                ? "border-[#F59E0B]/55"
-                : "border-[#27272A]";
+                ? "border-[var(--warning)]/45"
+                : "border-[var(--line-strong)]";
 
           const Icon = isError
             ? AlertTriangle
@@ -244,24 +244,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 : Info;
 
           const iconColor = isError
-            ? "text-[#EF4444]"
+            ? "text-[var(--danger)]"
             : isSuccess
-              ? "text-[#22C55E]"
+              ? "text-[var(--success)]"
               : isWarning
-                ? "text-[#F59E0B]"
-                : "text-[#A1A1AA]";
+                ? "text-[var(--warning)]"
+                : "text-[var(--text-secondary)]";
 
           return (
             <div
               key={item.id}
               role={isError ? "alert" : "status"}
-              className={`pointer-events-auto relative overflow-hidden rounded-lg border ${borderClass} bg-[#111114] p-3.5 shadow-2xl shadow-black/60`}
+              className={`pointer-events-auto relative overflow-hidden rounded-xl border ${borderClass} bg-[var(--surface-1)] p-3.5 shadow-2xl shadow-black/50`}
             >
               <div className="flex items-start gap-2.5">
                 <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${iconColor}`} aria-hidden="true" />
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-start justify-between gap-2">
-                    <p className="text-xs font-semibold text-[#FAFAFA]">{item.title}</p>
+                    <p className="text-xs font-semibold text-[var(--text)]">{item.title}</p>
                     <button
                       type="button"
                       onClick={() =>
@@ -274,27 +274,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                           ? "Cancel action and dismiss"
                           : "Dismiss notification"
                       }
-                      className="rounded p-0.5 text-[#A1A1AA] hover:bg-[#18181C] hover:text-[#FAFAFA] cursor-pointer"
+                      className="rounded p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
 
                   {item.description && (
-                    <p className="text-[11px] leading-relaxed text-[#A1A1AA]">
+                    <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
                       {item.description}
                     </p>
                   )}
 
                   {item.kind === "countdown" && (
                     <div className="flex items-center justify-between gap-3 pt-1">
-                      <span className="font-mono-tabular text-[11px] text-[#F59E0B]">
+                      <span className="font-mono-tabular text-[11px] text-[var(--warning)]">
                         Executing in {item.secondsLeft ?? 0}s
                       </span>
                       <button
                         type="button"
                         onClick={() => cancelCountdown(item.id)}
-                        className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/50 bg-[#F59E0B]/15 px-2.5 py-1 text-[11px] font-semibold text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#09090B] transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--warning)]/45 bg-[var(--warning)]/12 px-2.5 py-1 text-[11px] font-semibold text-[var(--warning)] hover:bg-[var(--warning)] hover:text-[#171204] transition-colors cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" aria-hidden="true" />
                         <span>{item.undoLabel}</span>
@@ -307,7 +307,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                       <button
                         type="button"
                         onClick={() => toggleDetails(item.id)}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#F59E0B] hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--brand)] hover:underline cursor-pointer"
                       >
                         <span>{item.detailsOpen ? "Hide details" : "Details"}</span>
                         <ChevronDown
@@ -318,7 +318,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                         />
                       </button>
                       {item.detailsOpen && (
-                        <pre className="mt-1.5 max-h-28 overflow-auto rounded border border-[#27272A] bg-[#09090B] p-2 font-mono text-[10px] text-[#A1A1AA] whitespace-pre-wrap break-all">
+                        <pre className="mt-1.5 max-h-28 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--canvas)] p-2 font-mono text-[10px] text-[var(--text-secondary)] whitespace-pre-wrap break-all">
                           {item.details}
                         </pre>
                       )}
@@ -329,7 +329,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
               {item.kind === "countdown" && item.totalSeconds && (
                 <div
-                  className="absolute bottom-0 left-0 h-0.5 bg-[#F59E0B]"
+                  className="absolute bottom-0 left-0 h-0.5 bg-[var(--warning)]"
                   style={{
                     animation: `toast-progress ${item.totalSeconds}s linear forwards`,
                   }}

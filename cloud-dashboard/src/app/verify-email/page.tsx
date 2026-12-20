@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { AuthLayout } from "@/components/auth";
 import { SutraLoader } from "@/components/SutraLogo";
 import { VerifyEmailClient } from "@/components/VerifyEmailClient";
 
@@ -8,10 +9,14 @@ export const metadata = {
 
 export default function VerifyEmailPage() {
   return (
-    <div className="min-h-screen bg-[#09090B] px-4 py-12 flex items-center justify-center">
+    <AuthLayout
+      eyebrow="Email Verification"
+      headline="One quick check to unlock your workspace."
+      description="Enter or paste the 6-digit verification code sent to your inbox to finish creating your SutraDB Cloud account."
+    >
       <Suspense fallback={<SutraLoader size="md" label="Loading email verification..." />}>
         <VerifyEmailClient />
       </Suspense>
-    </div>
+    </AuthLayout>
   );
 }

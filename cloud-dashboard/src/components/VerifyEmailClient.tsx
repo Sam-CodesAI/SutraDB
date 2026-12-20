@@ -116,24 +116,29 @@ export function VerifyEmailClient() {
   };
 
   return (
-    <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-6 sm:p-8 shadow-2xl shadow-black/50 space-y-6">
+    <div className="w-full rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 sm:p-8 specular-top space-y-6">
       <div className="flex items-center gap-3">
-        <SutraLogo size={40} />
+        <SutraLogo size={38} />
         <div>
-          <h1 className="text-lg font-semibold text-[#FAFAFA]">Verify your email</h1>
-          <p className="text-xs text-[#A1A1AA]">
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--text)]">
+            Verify your email
+          </h1>
+          <p className="text-xs text-[var(--text-secondary)]">
             Paste or enter the 6-digit code sent to your inbox
           </p>
         </div>
       </div>
 
       <div className="space-y-2">
-        <label htmlFor="verify-email-input" className="block text-xs font-medium text-[#A1A1AA]">
+        <label
+          htmlFor="verify-email-input"
+          className="block text-xs font-medium text-[var(--text-secondary)]"
+        >
           Account Email
         </label>
         <div className="relative">
           <MailCheck
-            className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#F59E0B]"
+            className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--brand)]"
             aria-hidden="true"
           />
           <input
@@ -142,7 +147,7 @@ export function VerifyEmailClient() {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="you@company.com"
-            className="w-full rounded-md border border-[#27272A] bg-[#09090B] pl-9 pr-3 py-2 text-xs text-[#FAFAFA] placeholder:text-[#52525B]"
+            className="w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] pl-9 pr-3 py-2 text-xs text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--brand)]"
           />
         </div>
       </div>
@@ -162,12 +167,12 @@ export function VerifyEmailClient() {
         label="Email verification code"
       />
 
-      <div className="flex items-center justify-between gap-3 border-t border-[#27272A] pt-4 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4 text-xs">
         <button
           type="button"
           onClick={() => void handleResend()}
           disabled={cooldown > 0 || resending || !email.trim()}
-          className="inline-flex items-center gap-1.5 font-medium text-[#F59E0B] hover:text-[#D97706] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          className="inline-flex items-center gap-1.5 font-medium text-[var(--brand)] hover:opacity-85 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${resending ? "animate-spin" : ""}`} aria-hidden="true" />
           <span>
@@ -177,7 +182,7 @@ export function VerifyEmailClient() {
 
         <Link
           href="/signup"
-          className="inline-flex items-center gap-1 text-[#A1A1AA] hover:text-[#FAFAFA]"
+          className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Back</span>

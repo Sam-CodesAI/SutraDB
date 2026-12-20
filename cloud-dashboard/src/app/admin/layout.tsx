@@ -7,10 +7,10 @@ import { getSutraPublicUrl } from "@/lib/sutradb";
 
 function AdminShellSkeleton() {
   return (
-    <div className="min-h-screen bg-[#09090B] p-8 animate-pulse">
+    <div className="min-h-screen bg-[var(--canvas)] p-8">
       <div className="max-w-6xl mx-auto space-y-4">
-        <div className="h-8 w-56 rounded bg-[#111114]" />
-        <div className="h-32 rounded-lg border border-[#27272A] bg-[#111114]" />
+        <div className="h-8 w-56 rounded-lg skeleton-shimmer" />
+        <div className="h-32 rounded-2xl border border-[var(--line)] skeleton-shimmer" />
       </div>
     </div>
   );

@@ -115,26 +115,28 @@ export function MfaVerifyClient() {
 
   if (loadingFactor) {
     return (
-      <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-10 flex items-center justify-center">
+      <div className="w-full rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-10 flex items-center justify-center">
         <SutraLoader size="md" label="Checking 2FA security status..." />
       </div>
     );
   }
 
   return (
-    <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-6 sm:p-8 shadow-2xl shadow-black/50 space-y-6">
+    <div className="w-full rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-6 sm:p-8 specular-top space-y-6">
       <div className="flex items-center gap-3">
-        <SutraLogo size={40} />
+        <SutraLogo size={38} />
         <div>
-          <h1 className="text-lg font-semibold text-[#FAFAFA]">Two-Factor Authentication</h1>
-          <p className="text-xs text-[#A1A1AA]">
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--text)]">
+            Two-Factor Authentication
+          </h1>
+          <p className="text-xs text-[var(--text-secondary)]">
             Enter the 6-digit code from your authenticator app
           </p>
         </div>
       </div>
 
-      <div className="flex items-center gap-2 rounded-md border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3 py-2 text-xs text-[#FDE68A]">
-        <ShieldCheck className="h-4 w-4 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+      <div className="flex items-center gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--brand)]/10 px-3 py-2 text-xs text-[var(--text)]">
+        <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--brand)]" aria-hidden="true" />
         <span>Your account is protected with TOTP 2FA verification.</span>
       </div>
 
@@ -153,11 +155,11 @@ export function MfaVerifyClient() {
         label="Authenticator 6-digit code"
       />
 
-      <div className="flex items-center justify-end border-t border-[#27272A] pt-4">
+      <div className="flex items-center justify-end border-t border-[var(--line)] pt-4">
         <button
           type="button"
           onClick={() => void handleSignOut()}
-          className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
         >
           <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Switch account</span>
