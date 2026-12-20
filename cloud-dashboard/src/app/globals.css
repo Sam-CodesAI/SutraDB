@@ -1,7 +1,33 @@
 @import "tailwindcss";
 
+@property --beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
 :root,
 html.dark {
+  /* Slate + Cyan Redesign System Tokens (Section 2) */
+  --canvas: #07090D;
+  --canvas-raised: #0B0F16;
+  --surface-1: #101722;
+  --surface-2: #151F2D;
+  --surface-3: #1B2838;
+  --line: rgba(163, 184, 207, 0.13);
+  --line-strong: rgba(163, 184, 207, 0.23);
+  --text: #F3F7FC;
+  --text-secondary: #A7B4C5;
+  --text-tertiary: #718096;
+  --brand: #64D8E8;
+  --brand-strong: #29B9D0;
+  --violet: #9A8CFF;
+  --amber: #F2B766;
+  --success: #42D69A;
+  --warning: #F4C66A;
+  --danger: #FF7185;
+
+  /* Legacy tokens preserved for existing pages until Batches B & C */
   --bg-canvas: #09090B;
   --bg-surface: #111114;
   --bg-surface-hover: #18181C;
@@ -12,10 +38,41 @@ html.dark {
   --accent-amber-hover: #D97706;
   --status-healthy: #22C55E;
   --status-danger: #EF4444;
+
+  /* Theme-aware visual effect internals */
+  --grid-line: rgba(163, 184, 207, 0.055);
+  --grid-dot: rgba(100, 216, 232, 0.16);
+  --aurora-cyan: rgba(100, 216, 232, 0.11);
+  --aurora-violet: rgba(154, 140, 255, 0.1);
+  --spotlight-glow: rgba(100, 216, 232, 0.09);
+  --shimmer-peak: rgba(163, 184, 207, 0.09);
+  --scrollbar-thumb: rgba(163, 184, 207, 0.2);
+  --scrollbar-thumb-hover: rgba(163, 184, 207, 0.34);
+
   color-scheme: dark;
 }
 
 html.light {
+  /* Light Theme Overrides for Redesign Tokens */
+  --canvas: #F6F8FB;
+  --canvas-raised: #EEF2F7;
+  --surface-1: #FFFFFF;
+  --surface-2: #F1F5F9;
+  --surface-3: #E6ECF4;
+  --line: rgba(15, 23, 42, 0.1);
+  --line-strong: rgba(15, 23, 42, 0.19);
+  --text: #0B1220;
+  --text-secondary: #435266;
+  --text-tertiary: #64748B;
+  --brand: #0891B2;
+  --brand-strong: #0E7490;
+  --violet: #6D28D9;
+  --amber: #B45309;
+  --success: #059669;
+  --warning: #B45309;
+  --danger: #E11D48;
+
+  /* Legacy light overrides */
   --bg-canvas: #FAFAFA;
   --bg-surface: #FFFFFF;
   --bg-surface-hover: #F4F4F5;
@@ -26,10 +83,41 @@ html.light {
   --accent-amber-hover: #B45309;
   --status-healthy: #16A34A;
   --status-danger: #DC2626;
+
+  /* Theme-aware visual effect internals */
+  --grid-line: rgba(15, 23, 42, 0.045);
+  --grid-dot: rgba(8, 145, 178, 0.16);
+  --aurora-cyan: rgba(8, 145, 178, 0.08);
+  --aurora-violet: rgba(109, 40, 217, 0.06);
+  --spotlight-glow: rgba(8, 145, 178, 0.07);
+  --shimmer-peak: rgba(15, 23, 42, 0.06);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.22);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.36);
+
   color-scheme: light;
 }
 
 @theme inline {
+  /* Redesign semantic palette */
+  --color-canvas: var(--canvas);
+  --color-canvas-raised: var(--canvas-raised);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-text: var(--text);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-tertiary: var(--text-tertiary);
+  --color-brand: var(--brand);
+  --color-brand-strong: var(--brand-strong);
+  --color-violet: var(--violet);
+  --color-amber: var(--amber);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+
+  /* Legacy Tailwind aliases */
   --color-background: var(--bg-canvas);
   --color-surface: var(--bg-surface);
   --color-surface-hover: var(--bg-surface-hover);
@@ -39,7 +127,7 @@ html.light {
   --color-amber-accent: var(--accent-amber);
   --color-amber-accent-hover: var(--accent-amber-hover);
   --color-healthy: var(--status-healthy);
-  --color-danger: var(--status-danger);
+
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -52,9 +140,14 @@ body {
   scroll-behavior: smooth;
 }
 
+::selection {
+  background-color: color-mix(in srgb, var(--brand) 26%, transparent);
+  color: var(--text);
+}
+
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--border-hairline) var(--bg-canvas);
+  scrollbar-color: var(--scrollbar-thumb) var(--canvas);
 }
 
 *::-webkit-scrollbar {
@@ -63,20 +156,196 @@ body {
 }
 
 *::-webkit-scrollbar-track {
-  background: var(--bg-canvas);
+  background: var(--canvas);
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: var(--border-hairline);
+  background-color: var(--scrollbar-thumb);
   border-radius: 9999px;
-  border: 2px solid var(--bg-canvas);
+  border: 2px solid var(--canvas);
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: #3f3f46;
+  background-color: var(--scrollbar-thumb-hover);
 }
 
-/* Crisp Light overrides for Obsidian dark tokens across shared screens */
+/* Global accessible cyan focus ring */
+*:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.font-mono-tabular,
+.tabular-nums-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Advanced Visual & Motion Utilities (Pure CSS, Zero Dependencies) ─────── */
+
+/* Subtle masked architectural line + dot grid */
+.bg-arch-grid {
+  background-image:
+    radial-gradient(circle at 1px 1px, var(--grid-dot) 1px, transparent 0),
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+  -webkit-mask-image: radial-gradient(ellipse 82% 72% at 50% 24%, #000 35%, transparent 100%);
+  mask-image: radial-gradient(ellipse 82% 72% at 50% 24%, #000 35%, transparent 100%);
+}
+
+/* Ultra-slow (20s) drifting cyan / violet radial glow */
+@keyframes aurora-drift-kf {
+  0% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+    opacity: 0.85;
+  }
+  33% {
+    transform: translate3d(4%, 3%, 0) scale(1.06);
+    opacity: 1;
+  }
+  66% {
+    transform: translate3d(-2%, 5%, 0) scale(0.97);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+    opacity: 0.85;
+  }
+}
+
+.aurora-drift {
+  background:
+    radial-gradient(ellipse 46% 42% at 28% 22%, var(--aurora-cyan), transparent 72%),
+    radial-gradient(ellipse 42% 38% at 72% 18%, var(--aurora-violet), transparent 72%);
+  filter: blur(28px);
+  animation: aurora-drift-kf 20s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Rotating conic cyan -> violet border beam with static border fallback */
+@keyframes border-beam-spin {
+  to {
+    --beam-angle: 360deg;
+  }
+}
+
+.border-beam {
+  position: relative;
+  border: 1px solid var(--line-strong);
+}
+
+.border-beam::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--beam-angle),
+    transparent 0deg,
+    transparent 210deg,
+    color-mix(in srgb, var(--brand) 78%, transparent) 265deg,
+    color-mix(in srgb, var(--violet) 72%, transparent) 305deg,
+    transparent 350deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: border-beam-spin 7.5s linear infinite;
+}
+
+/* Pointer-tracking spotlight surface overlay using --mx / --my CSS variables */
+.spotlight-card {
+  position: relative;
+}
+
+.spotlight-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms ease;
+  background: radial-gradient(
+    360px circle at var(--mx, 50%) var(--my, 50%),
+    var(--spotlight-glow),
+    transparent 65%
+  );
+}
+
+.spotlight-card:hover::after {
+  opacity: 1;
+}
+
+/* Animated SVG stroke-dashoffset signal pulse for architecture/retrieval diagrams */
+@keyframes signal-flow-kf {
+  from {
+    stroke-dashoffset: 120;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.signal-flow {
+  stroke-dasharray: 18 102;
+  animation: signal-flow-kf 2.4s linear infinite;
+}
+
+/* Restrained horizontal loading shimmer */
+@keyframes skeleton-shimmer-kf {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--surface-2);
+}
+
+.skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--shimmer-peak) 50%,
+    transparent 100%
+  );
+  animation: skeleton-shimmer-kf 1.6s ease-in-out infinite;
+}
+
+/* Scroll-triggered upward reveal */
+.reveal-item {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+  transition:
+    opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity, transform;
+}
+
+.reveal-item[data-revealed="true"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+/* ── Crisp Light Overrides for Existing Pre-Redesign Pages ────────────────── */
 html.light .bg-\[\#09090B\] {
   background-color: #FAFAFA;
 }
@@ -136,20 +405,20 @@ html.light .text-\[\#FDE68A\] {
   color: #92400E;
 }
 
+html.light .btn-primary-brand {
+  background-color: var(--brand-strong);
+  color: #FFFFFF;
+}
+
+html.light .btn-primary-brand:hover {
+  background-color: #155E75;
+}
+
 html.light .text-\[\#FCA5A5\] {
   color: #B91C1C;
 }
 
-*:focus-visible {
-  outline: 2px solid var(--accent-amber);
-  outline-offset: 2px;
-}
-
-.font-mono-tabular {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
+/* ── Existing Brand Loader, OTP & Toast Keyframes ─────────────────────────── */
 @keyframes sutra-thread-flow {
   0% {
     stroke-dashoffset: 166;
@@ -257,7 +526,17 @@ html.light .text-\[\#FCA5A5\] {
   animation: otp-shake 340ms ease-in-out;
 }
 
+/* ── Reduced Motion Fallbacks (All Non-Essential Animations Disabled) ─────── */
 @media (prefers-reduced-motion: reduce) {
+  html,
+  body {
+    scroll-behavior: auto;
+  }
+
+  .aurora-drift,
+  .signal-flow,
+  .skeleton-shimmer::after,
+  .border-beam::before,
   .sutra-thread-pulse,
   .sutra-node-seq-1,
   .sutra-node-seq-2,
@@ -265,6 +544,20 @@ html.light .text-\[\#FCA5A5\] {
   .otp-digit-pop,
   .otp-shimmer,
   .otp-shake {
-    animation: none;
+    animation: none !important;
+  }
+
+  .border-beam::before {
+    background: none;
+  }
+
+  .reveal-item {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+
+  .spotlight-card::after {
+    transition: none !important;
   }
 }
