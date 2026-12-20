@@ -14,6 +14,9 @@ async function OnboardingGate() {
   if (!auth) {
     redirect("/login");
   }
+  if (auth.mfaRequired) {
+    redirect("/mfa-verify?next=%2Fonboarding");
+  }
 
   if (auth.profile.onboarding_completed) {
     redirect("/dashboard");

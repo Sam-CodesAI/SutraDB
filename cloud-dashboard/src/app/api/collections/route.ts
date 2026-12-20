@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { requireApiAuth } from "@/lib/supabase/server";
 import {
   fetchSutraJson,
   getSutraServerConfig,
@@ -37,10 +37,11 @@ function normalizeCollections(raw: unknown, prefix: string): CollectionSummary[]
 }
 
 export async function GET() {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { profile } = auth;
   const prefix = `${profile.tenant_namespace}_`;
@@ -96,10 +97,11 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { profile } = auth;
   const prefix = `${profile.tenant_namespace}_`;

@@ -45,14 +45,32 @@ interface PaletteColors {
   isLight: boolean;
 }
 
-function parseHexToRgb(raw: string, fallback: [number, number, number]): [number, number, number] {
+function parseColorToRgb(raw: string, fallback: [number, number, number]): [number, number, number] {
   const value = raw.trim();
-  const hex = value.startsWith("#") ? value.slice(1) : "";
-  if (hex.length === 6) {
-    const r = Number.parseInt(hex.slice(0, 2), 16);
-    const g = Number.parseInt(hex.slice(2, 4), 16);
-    const b = Number.parseInt(hex.slice(4, 6), 16);
-    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+  if (value.startsWith("#")) {
+    const hex = value.slice(1);
+    if (hex.length === 6) {
+      const r = Number.parseInt(hex.slice(0, 2), 16);
+      const g = Number.parseInt(hex.slice(2, 4), 16);
+      const b = Number.parseInt(hex.slice(4, 6), 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return [r, g, b];
+      }
+    } else if (hex.length === 3) {
+      const r = Number.parseInt(hex[0] + hex[0], 16);
+      const g = Number.parseInt(hex[1] + hex[1], 16);
+      const b = Number.parseInt(hex[2] + hex[2], 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return [r, g, b];
+      }
+    }
+  }
+  const rgbMatch = value.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[\d.]+)?\s*\)$/i);
+  if (rgbMatch) {
+    const r = Number.parseInt(rgbMatch[1], 10);
+    const g = Number.parseInt(rgbMatch[2], 10);
+    const b = Number.parseInt(rgbMatch[3], 10);
+    if (r <= 255 && g <= 255 && b <= 255) {
       return [r, g, b];
     }
   }
@@ -70,9 +88,9 @@ function readPalette(): PaletteColors {
   }
   const styles = window.getComputedStyle(document.documentElement);
   return {
-    brand: parseHexToRgb(styles.getPropertyValue("--brand"), [100, 216, 232]),
-    violet: parseHexToRgb(styles.getPropertyValue("--violet"), [154, 140, 255]),
-    amber: parseHexToRgb(styles.getPropertyValue("--amber"), [242, 183, 102]),
+    brand: parseColorToRgb(styles.getPropertyValue("--brand"), [100, 216, 232]),
+    violet: parseColorToRgb(styles.getPropertyValue("--violet"), [154, 140, 255]),
+    amber: parseColorToRgb(styles.getPropertyValue("--amber"), [242, 183, 102]),
     isLight: document.documentElement.classList.contains("light"),
   };
 }
@@ -169,12 +187,14 @@ export function SpatialMemoryCore({
     waveCount: number;
   }>({ active: false, startedAt: 0, originIdx: 0, waveCount: 0 });
 
+  const nodeCountRef = useRef(72);
+
   useEffect(() => {
     if (pulseTrigger > 0 && pulseTrigger !== pulseStateRef.current.waveCount) {
       pulseStateRef.current = {
         active: true,
         startedAt: performance.now(),
-        originIdx: (pulseTrigger * 13 + 7) % 30,
+        originIdx: (pulseTrigger * 13 + 7) % Math.max(1, nodeCountRef.current),
         waveCount: pulseTrigger,
       };
     }
@@ -190,6 +210,7 @@ export function SpatialMemoryCore({
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
     const isMobile = window.matchMedia?.("(max-width: 767px)").matches ?? false;
     const nodeCount = isMobile ? 30 : 72;
+    nodeCountRef.current = nodeCount;
     const { nodes, edges, adjacency } = buildLattice(nodeCount);
 
     let palette = readPalette();

@@ -1,22 +1,28 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isAdminUser } from "@/lib/admin";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { safeDecodeURIComponent } from "@/lib/safeRedirect";
+import { createServiceRoleClient, requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 
 export async function DELETE(
   _request: NextRequest,
   context: { params: Promise<{ keyId: string }> },
 ) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
   if (!isAdminUser(auth.user)) {
     return NextResponse.json({ error: "Forbidden: owner admin access required" }, { status: 403 });
   }
 
   const { keyId } = await context.params;
-  const decodedKeyId = decodeURIComponent(keyId).trim();
+  const decodedRaw = safeDecodeURIComponent(keyId);
+  if (decodedRaw === null) {
+    return NextResponse.json({ error: "Malformed key_id encoding." }, { status: 400 });
+  }
+  const decodedKeyId = decodedRaw.trim();
   if (!decodedKeyId || decodedKeyId.length > 128 || /[\r\n/\\]/.test(decodedKeyId)) {
     return NextResponse.json({ error: "Invalid key_id parameter." }, { status: 400 });
   }
@@ -58,8 +64,9 @@ export async function DELETE(
       );
     }
 
-    // Best-effort sync in Supabase metadata table if present
-    await auth.supabase
+    // Use service_role when configured (owner already verified above); RLS owner-update policy covers fallback
+    const db = createServiceRoleClient() ?? auth.supabase;
+    await db
       .from("api_keys")
       .update({ revoked_at: new Date().toISOString() })
       .eq("sutra_key_id", decodedKeyId)

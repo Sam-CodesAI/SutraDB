@@ -37,6 +37,9 @@ async function AuthenticatedDashboardGate({ children }: { children: ReactNode })
   if (!auth) {
     redirect("/login");
   }
+  if (auth.mfaRequired) {
+    redirect("/mfa-verify?next=%2Fdashboard");
+  }
   if (!auth.profile.onboarding_completed) {
     redirect("/onboarding");
   }

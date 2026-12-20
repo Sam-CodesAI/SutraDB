@@ -1044,7 +1044,10 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {str(e)}")
 
         docs: Any = []
+        batch_ttl_secs: Optional[Any] = None
         if isinstance(body, dict):
+            if "ttl_secs" in body and body["ttl_secs"] is not None:
+                batch_ttl_secs = body["ttl_secs"]
             if "documents" in body:
                 docs = body["documents"]
             elif "vector" in body or "text" in body:
@@ -1052,7 +1055,15 @@ def create_app(data_dir: Optional[str] = None, db: Optional[SutraDB] = None) -> 
         elif isinstance(body, list):
             docs = body
 
+        if batch_ttl_secs is not None:
+            if isinstance(batch_ttl_secs, bool) or not isinstance(batch_ttl_secs, int) or batch_ttl_secs < 0:
+                raise HTTPException(status_code=400, detail="'ttl_secs' must be a non-negative integer")
+
         docs = _validate_doc_batch(docs)
+        if batch_ttl_secs is not None:
+            for d in docs:
+                if isinstance(d, dict) and d.get("ttl_secs") is None:
+                    d["ttl_secs"] = batch_ttl_secs
 
         try:
             total_count = await asyncio.to_thread(col.upsert, docs)

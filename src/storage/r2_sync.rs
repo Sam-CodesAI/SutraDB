@@ -230,6 +230,13 @@ impl R2Config {
                     endpoint_trimmed
                 ))
             })?;
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower != "http" && scheme_lower != "https" {
+            return Err(R2Error::Config(format!(
+                "SUTRA_R2_ENDPOINT scheme '{}' is unsupported; expected http or https",
+                scheme
+            )));
+        }
         let (host_header, base_path_raw) = match after_scheme.find('/') {
             Some(idx) => (&after_scheme[..idx], after_scheme[idx..].trim_end_matches('/')),
             None => (after_scheme, ""),
@@ -239,7 +246,7 @@ impl R2Config {
                 "SUTRA_R2_ENDPOINT is missing host authority".into(),
             ));
         }
-        let origin = format!("{}://{}", scheme, host_header);
+        let origin = format!("{}://{}", scheme_lower, host_header);
 
         let bucket = raw_bucket.trim().trim_matches('/').to_string();
         let prefix = lookup("SUTRA_R2_PREFIX")
@@ -247,6 +254,14 @@ impl R2Config {
             .trim()
             .trim_matches('/')
             .to_string();
+        if prefix.chars().any(|c| c.is_control())
+            || prefix.contains('\\')
+            || prefix.split('/').any(|seg| seg == "..")
+        {
+            return Err(R2Error::Config(
+                "SUTRA_R2_PREFIX contains disallowed traversal or control characters".into(),
+            ));
+        }
         let region = lookup("SUTRA_R2_REGION")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -631,7 +646,7 @@ impl R2Client {
         }
         if !status.is_success() {
             let code = status.as_u16();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = read_capped_error_text(resp).await;
             return Err(R2Error::Http { status: code, body: txt });
         }
         let etag = resp
@@ -653,7 +668,7 @@ impl R2Client {
         }
         if !status.is_success() {
             let code = status.as_u16();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = read_capped_error_text(resp).await;
             return Err(R2Error::Http { status: code, body: txt });
         }
         let etag = resp
@@ -723,7 +738,7 @@ impl R2Client {
 
         let status = resp.status();
         if status == StatusCode::PRECONDITION_FAILED {
-            let body_txt = resp.text().await.unwrap_or_default();
+            let body_txt = read_capped_error_text(resp).await;
             return Err(R2Error::PreconditionFailed(format!(
                 "CAS rejected for '{}': {}",
                 key, body_txt
@@ -731,7 +746,7 @@ impl R2Client {
         }
         if !status.is_success() {
             let code = status.as_u16();
-            let body_txt = resp.text().await.unwrap_or_default();
+            let body_txt = read_capped_error_text(resp).await;
             return Err(R2Error::Http {
                 status: code,
                 body: body_txt,
@@ -768,7 +783,7 @@ impl R2Client {
             return Ok(());
         }
         let code = status.as_u16();
-        let body_txt = resp.text().await.unwrap_or_default();
+        let body_txt = read_capped_error_text(resp).await;
         Err(R2Error::Http {
             status: code,
             body: body_txt,
@@ -794,7 +809,7 @@ impl R2Client {
             }
             if !status.is_success() {
                 let code = status.as_u16();
-                let txt = resp.text().await.unwrap_or_default();
+                let txt = read_capped_error_text(resp).await;
                 return Err(R2Error::Http { status: code, body: txt });
             }
             let xml = resp.text().await.map_err(|e| R2Error::Network(e.to_string()))?;
@@ -889,7 +904,7 @@ impl R2Client {
             if !sutra_local.is_file() {
                 return Err(R2Error::Storage(format!(
                     "Segment file '{}' disappeared before R2 upload",
-                    sutra_local.display()
+                    seg_meta.dir_name
                 )));
             }
             let sutra_key = self
@@ -1408,6 +1423,24 @@ impl R2Client {
     }
 }
 
+const MAX_R2_ERROR_BODY_BYTES: usize = 4096;
+
+async fn read_capped_error_text(mut resp: reqwest::Response) -> String {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_R2_ERROR_BODY_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= MAX_R2_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn write_synced_bytes(path: &Path, data: &[u8]) -> Result<(), SutraError> {
     atomic_write_with(path, 64 * 1024, |writer| {
         writer.write_all(data)?;
@@ -1838,5 +1871,45 @@ mod tests {
         assert!(!reqs[0].headers.contains_key("if-match"));
         assert_eq!(reqs[1].method, "GET");
         assert_eq!(reqs[1].path, "/test-bucket/prod/__meta/keys.json");
+    }
+
+    #[test]
+    fn rejects_invalid_r2_scheme_and_traversal_prefix() {
+        let bad_scheme = R2Config::from_env_with(base_env("file:///etc/passwd", &[]));
+        assert!(matches!(bad_scheme, Err(R2Error::Config(_))));
+
+        let ftp_scheme = R2Config::from_env_with(base_env("ftp://example.com", &[]));
+        assert!(matches!(ftp_scheme, Err(R2Error::Config(_))));
+
+        let dotdot_prefix = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[("SUTRA_R2_PREFIX", "prod/../escape")],
+        ));
+        assert!(matches!(dotdot_prefix, Err(R2Error::Config(_))));
+
+        let ctrl_prefix = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[("SUTRA_R2_PREFIX", "prod\nheader")],
+        ));
+        assert!(matches!(ctrl_prefix, Err(R2Error::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn caps_r2_error_body_reads_at_4kb() {
+        let big_body = vec![b'E'; MAX_R2_ERROR_BODY_BYTES * 4];
+        let (origin, server) = spawn_mock_s3(vec![(500, Vec::new(), big_body)]);
+        let client = client_for(&origin, true);
+        let err = client
+            .get_object("missing")
+            .await
+            .expect_err("expected HTTP 500 error");
+        let _ = server.join().unwrap();
+        match err {
+            R2Error::Http { status, body } => {
+                assert_eq!(status, 500);
+                assert_eq!(body.len(), MAX_R2_ERROR_BODY_BYTES);
+            }
+            other => panic!("expected R2Error::Http, got {:?}", other),
+        }
     }
 }

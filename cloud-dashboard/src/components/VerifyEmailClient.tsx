@@ -7,6 +7,7 @@ import { ArrowLeft, MailCheck, RefreshCw } from "lucide-react";
 import { OtpCodeInput, type OtpInputStatus } from "@/components/OtpCodeInput";
 import { SutraLogo } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
+import { isMfaVerificationRequired, safeRedirectPath } from "@/lib/safeRedirect";
 import { createClient } from "@/lib/supabase/client";
 
 export function VerifyEmailClient() {
@@ -16,10 +17,7 @@ export function VerifyEmailClient() {
 
   const initialEmail = searchParams.get("email") || "";
   const nextParam = searchParams.get("next");
-  const safeNext =
-    nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//")
-      ? nextParam
-      : "/onboarding";
+  const safeNext = safeRedirectPath(nextParam, "/onboarding");
 
   const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState("");
@@ -71,7 +69,7 @@ export function VerifyEmailClient() {
 
       const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
       const target =
-        aal?.currentLevel === "aal1" && aal?.nextLevel === "aal2"
+        isMfaVerificationRequired(aal)
           ? `/mfa-verify?next=${encodeURIComponent(safeNext)}`
           : "/onboarding";
 

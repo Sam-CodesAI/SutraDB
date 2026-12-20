@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { isMfaVerificationRequired } from "@/lib/safeRedirect";
 
 const PROTECTED_PREFIXES = ["/dashboard", "/admin", "/onboarding", "/mfa-verify"];
 const AUTH_ENTRY_PATHS = new Set(["/login", "/signup", "/verify-email"]);
@@ -90,7 +91,7 @@ export async function proxy(request: NextRequest) {
       : Promise.resolve({ data: null }),
   ]);
 
-  const needsMfa = aal?.currentLevel === "aal1" && aal?.nextLevel === "aal2";
+  const needsMfa = isMfaVerificationRequired(aal);
 
   if (needsMfa) {
     if (pathname !== "/mfa-verify") {

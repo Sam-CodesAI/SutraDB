@@ -217,18 +217,43 @@ class SutraDBLlamaIndexVectorStore:
                     op = getattr(f, "operator", None)
                     if key is not None and val is not None:
                         op_str = str(op).lower() if op else "exact"
-                        if "exact" in op_str or "==" in op_str:
+                        # Check compound/negated operators before substring matches ("nin"/"not_in" before "in", "!=" before "=")
+                        if op_str in ("exact", "eq", "==") or "filteroperator.eq" in op_str or "exact" in op_str:
                             filter_dict[key] = val
-                        elif ">=" in op_str:
-                            filter_dict[key] = {"$gte": val}
-                        elif ">" in op_str:
-                            filter_dict[key] = {"$gt": val}
-                        elif "<=" in op_str:
-                            filter_dict[key] = {"$lte": val}
-                        elif "<" in op_str:
-                            filter_dict[key] = {"$lt": val}
-                        elif "in" in op_str:
-                            filter_dict[key] = {"$in": val}
+                        elif "nin" in op_str or "not_in" in op_str or "not in" in op_str:
+                            filter_dict[key] = {"$nin": val if isinstance(val, (list, tuple, set)) else [val]}
+                        elif op_str in ("!=", "ne", "neq") or "filteroperator.ne" in op_str or "!=" in op_str:
+                            filter_dict[key] = {"$ne": val}
+                        elif ">=" in op_str or op_str == "gte" or "filteroperator.gte" in op_str:
+                            existing = filter_dict.get(key)
+                            if isinstance(existing, dict):
+                                existing["$gte"] = val
+                            else:
+                                filter_dict[key] = {"$gte": val}
+                        elif ">" in op_str or op_str == "gt" or "filteroperator.gt" in op_str:
+                            existing = filter_dict.get(key)
+                            if isinstance(existing, dict):
+                                existing["$gt"] = val
+                            else:
+                                filter_dict[key] = {"$gt": val}
+                        elif "<=" in op_str or op_str == "lte" or "filteroperator.lte" in op_str:
+                            existing = filter_dict.get(key)
+                            if isinstance(existing, dict):
+                                existing["$lte"] = val
+                            else:
+                                filter_dict[key] = {"$lte": val}
+                        elif "<" in op_str or op_str == "lt" or "filteroperator.lt" in op_str:
+                            existing = filter_dict.get(key)
+                            if isinstance(existing, dict):
+                                existing["$lt"] = val
+                            else:
+                                filter_dict[key] = {"$lt": val}
+                        elif "contains" in op_str:
+                            # SutraDB's metadata filter engine supports array membership via $contains
+                            # and does not silently degrade unknown operators into equality checks.
+                            filter_dict[key] = {"$contains": val}
+                        elif op_str in ("in", "any") or "filteroperator.in" in op_str or "filteroperator.any" in op_str:
+                            filter_dict[key] = {"$in": val if isinstance(val, (list, tuple, set)) else [val]}
                         else:
                             filter_dict[key] = val
 

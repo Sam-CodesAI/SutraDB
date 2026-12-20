@@ -278,9 +278,12 @@ begin
     end if;
 
     if new.github_username is distinct from old.github_username
-      and lower(coalesce(new.github_username, '')) = 'sam-codesai'
       and not public.is_sutra_owner() then
-      raise exception 'Reserved owner handle cannot be claimed.';
+      raise exception 'github_username cannot be modified directly.';
+    end if;
+
+    if old.onboarding_completed and not new.onboarding_completed then
+      raise exception 'onboarding_completed cannot be reverted after completion.';
     end if;
 
     if new.tenant_namespace is distinct from old.tenant_namespace then
@@ -350,23 +353,18 @@ create policy "Admin owner can view all api keys"
   using (public.is_sutra_owner());
 
 drop policy if exists "Users can insert own api keys" on public.api_keys;
-create policy "Users can insert own api keys"
-  on public.api_keys
-  for insert
-  with check (auth.uid() = user_id);
-
 drop policy if exists "Users can update own api keys" on public.api_keys;
-create policy "Users can update own api keys"
+drop policy if exists "Users can delete own api keys" on public.api_keys;
+
+drop policy if exists "Admin owner can update api keys" on public.api_keys;
+create policy "Admin owner can update api keys"
   on public.api_keys
   for update
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  using (public.is_sutra_owner())
+  with check (public.is_sutra_owner());
 
-drop policy if exists "Users can delete own api keys" on public.api_keys;
-create policy "Users can delete own api keys"
-  on public.api_keys
-  for delete
-  using (auth.uid() = user_id);
+-- All tenant API key mutations must go through server-side Next.js routes (service_role)
+revoke insert, update, delete on table public.api_keys from anon, authenticated;
 
 drop policy if exists "Users can view own upgrade requests" on public.upgrade_requests;
 create policy "Users can view own upgrade requests"

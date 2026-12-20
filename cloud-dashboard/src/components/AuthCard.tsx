@@ -13,6 +13,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { SutraLogo } from "@/components/SutraLogo";
+import { safeRedirectPath } from "@/lib/safeRedirect";
 import { createClient } from "@/lib/supabase/client";
 
 type AuthMode = "login" | "signup";
@@ -22,10 +23,7 @@ export function AuthCard({ initialMode }: { initialMode: AuthMode }) {
   const searchParams = useSearchParams();
   const queryError = searchParams.get("error");
   const nextParam = searchParams.get("next");
-  const safeNext =
-    nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//")
-      ? nextParam
-      : "/dashboard";
+  const safeNext = safeRedirectPath(nextParam, "/dashboard");
 
   const [oauthLoading, setOauthLoading] = useState<"github" | "google" | null>(null);
   const [email, setEmail] = useState("");

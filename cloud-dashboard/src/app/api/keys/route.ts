@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { createServiceRoleClient, requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
@@ -24,10 +24,11 @@ interface AdminKeyMetadataEntry {
 }
 
 export async function GET(request: NextRequest) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { supabase, user } = auth;
   const { data, error } = await supabase
@@ -87,10 +88,11 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { supabase, user, profile } = auth;
 
@@ -254,7 +256,9 @@ export async function POST(request: NextRequest) {
   }
 
   // Keep Supabase columns backward-compatible with v6.2 schema; agent_id & expires_at live on engine
-  const { data: insertedRow, error: insertError } = await supabase
+  // Use service_role client once SUPABASE_SERVICE_ROLE_KEY is set (direct client writes are revoked by schema.sql)
+  const writeDb = createServiceRoleClient() ?? supabase;
+  const { data: insertedRow, error: insertError } = await writeDb
     .from("api_keys")
     .insert({
       user_id: user.id,
@@ -276,10 +280,11 @@ export async function POST(request: NextRequest) {
     } catch {
       // Best-effort cleanup
     }
-    return NextResponse.json(
-      { error: insertError?.message || "Failed to persist API key metadata in Supabase" },
-      { status: 500 },
-    );
+    const errMsg =
+      insertError?.code === "42501"
+        ? "Server requires SUPABASE_SERVICE_ROLE_KEY to persist API key metadata."
+        : insertError?.message || "Failed to persist API key metadata in Supabase";
+    return NextResponse.json({ error: errMsg }, { status: 500 });
   }
 
   const computedExpiresAt =

@@ -24,7 +24,7 @@ export interface McpConfig {
 }
 
 export const DEFAULT_COLLECTION = "agent_memory";
-const COLLECTION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const COLLECTION_NAME_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 const BLOCKED_SSRF_HOSTS = new Set([
   "metadata.google.internal",
@@ -85,9 +85,16 @@ function parsePositiveIntEnv(raw: string | undefined, name: string): number | un
   return parsed;
 }
 
+function assertSafeHeaderValue(value: string, name: string): string {
+  if (/[\r\n\x00]/.test(value)) {
+    throw new Error(`Invalid ${name}: contains control or newline characters`);
+  }
+  return value;
+}
+
 export function resolveEmbeddingConfig(env: NodeJS.ProcessEnv = process.env): EmbeddingConfig {
-  const geminiKey = env.GEMINI_API_KEY?.trim() || "";
-  const openaiKey = env.OPENAI_API_KEY?.trim() || "";
+  const geminiKey = assertSafeHeaderValue(env.GEMINI_API_KEY?.trim() || "", "GEMINI_API_KEY");
+  const openaiKey = assertSafeHeaderValue(env.OPENAI_API_KEY?.trim() || "", "OPENAI_API_KEY");
   const forcedProvider = env.SUTRA_EMBEDDING_PROVIDER?.trim().toLowerCase();
   const explicitDim = parsePositiveIntEnv(env.SUTRA_EMBEDDING_DIM, "SUTRA_EMBEDDING_DIM");
   const explicitModel = env.SUTRA_EMBEDDING_MODEL?.trim() || "";
@@ -152,8 +159,8 @@ export function resolveConfig(env: NodeJS.ProcessEnv = process.env): McpConfig {
   if ((rawUrl && !rawKey) || (!rawUrl && rawKey)) {
     throw new Error("Cloud mode requires both SUTRA_URL and SUTRA_API_KEY to be set");
   }
-  if (rawKey && /[\r\n\x00]/.test(rawKey)) {
-    throw new Error("Invalid SUTRA_API_KEY: contains control or newline characters");
+  if (rawKey) {
+    assertSafeHeaderValue(rawKey, "SUTRA_API_KEY");
   }
 
   const mode: StorageMode = rawUrl && rawKey ? "cloud" : "local";
@@ -208,7 +215,7 @@ export function resolveCollectionName(
 
   if (resolved.length > 128 || !COLLECTION_NAME_RE.test(resolved)) {
     throw new Error(
-      `Invalid collection name '${resolved}': must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`
+      `Invalid collection name '${resolved}': must match ^[a-zA-Z0-9_-]{1,128}$`
     );
   }
   return resolved;

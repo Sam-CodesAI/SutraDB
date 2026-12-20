@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getAdminGithubUsername, isAdminUser } from "@/lib/admin";
-import { getAuthenticatedProfile, WORKSPACE_ID_RE } from "@/lib/supabase/server";
+import { requireApiAuth, WORKSPACE_ID_RE } from "@/lib/supabase/server";
 import type { Profile, ThemePreference } from "@/lib/types";
 
 const ALLOWED_THEMES = new Set<ThemePreference>(["dark", "light", "system"]);
@@ -8,10 +8,11 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const FORBIDDEN_FIELDS = ["tier", "max_docs", "max_collections", "max_qps", "id", "created_at"];
 
 export async function GET() {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { supabase, user, profile } = auth;
   const { count } = await supabase
@@ -29,10 +30,11 @@ export async function GET() {
 }
 
 export async function PATCH(request: NextRequest) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   let rawBody: Record<string, unknown>;
   try {

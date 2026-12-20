@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type {
   CollectionR2SyncItem,
@@ -27,10 +27,11 @@ interface UpstreamUsageBody {
 }
 
 export async function GET() {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { supabase, user, profile } = auth;
   const zeroUsage: TenantUsageSnapshot = {

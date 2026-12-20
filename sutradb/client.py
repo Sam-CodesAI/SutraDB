@@ -191,11 +191,12 @@ class SutraClient:
             json_body={"metadata": metadata},
         )
 
-    def delete(self, collection_name: str, ids: List[str]) -> Dict[str, Any]:
+    def delete(self, collection_name: str, ids: Union[str, Sequence[str]]) -> Dict[str, Any]:
+        id_list = [ids] if isinstance(ids, str) else list(ids)
         return self._request(
             "DELETE",
             f"/collections/{_seg(collection_name, 'collection')}/documents",
-            json_body={"ids": list(ids)},
+            json_body={"ids": id_list},
         )
 
     def query(

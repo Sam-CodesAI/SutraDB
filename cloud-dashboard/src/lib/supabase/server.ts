@@ -1,6 +1,8 @@
 import { createServerClient } from "@supabase/ssr";
-import type { SupabaseClient, User } from "@supabase/supabase-js";
+import { createClient as createSupabaseClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
+import { NextResponse } from "next/server";
+import { isMfaVerificationRequired } from "@/lib/safeRedirect";
 import type { Profile } from "@/lib/types";
 
 export const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9-]{2,28}-[a-z0-9]{4}$/;
@@ -47,6 +49,25 @@ export interface AuthProfileResult {
   supabase: SupabaseClient;
   user: User;
   profile: Profile;
+  mfaRequired: boolean;
+}
+
+/**
+ * Creates a server-only Supabase client authenticated with `SUPABASE_SERVICE_ROLE_KEY`.
+ * Returns `null` when the env var is not yet configured. Never expose this key to client bundles.
+ */
+export function createServiceRoleClient(): SupabaseClient | null {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceRoleKey) {
+    return null;
+  }
+  return createSupabaseClient(url, serviceRoleKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
 }
 
 export function deriveSlugNamespace(seed: string | null | undefined, userId: string): string {
@@ -118,16 +139,18 @@ export async function getAuthenticatedProfile(): Promise<AuthProfileResult | nul
     return null;
   }
 
-  const { data: existingProfile, error: profileError } = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("id", user.id)
-    .maybeSingle();
+  // Enforce AAL2 check concurrently with profile lookup so MFA cannot be bypassed on /api/** or SSR
+  const [{ data: aalData }, { data: existingProfile, error: profileError }] = await Promise.all([
+    supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+    supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
+  ]);
+  const mfaRequired = isMfaVerificationRequired(aalData);
 
   if (existingProfile) {
     return {
       supabase,
       user,
+      mfaRequired,
       profile: {
         ...(existingProfile as Profile),
         theme_preference:
@@ -166,10 +189,33 @@ export async function getAuthenticatedProfile(): Promise<AuthProfileResult | nul
       return {
         supabase,
         user,
+        mfaRequired,
         profile: insertedProfile as Profile,
       };
     }
   }
 
   return null;
+}
+
+export async function requireApiAuth(): Promise<
+  { ok: true; auth: AuthProfileResult } | { ok: false; response: NextResponse }
+> {
+  const auth = await getAuthenticatedProfile();
+  if (!auth) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    };
+  }
+  if (auth.mfaRequired) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "MFA verification required (aal2)" },
+        { status: 403 },
+      ),
+    };
+  }
+  return { ok: true, auth };
 }

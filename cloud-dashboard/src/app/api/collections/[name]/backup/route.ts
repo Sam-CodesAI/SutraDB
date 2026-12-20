@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { safeDecodeURIComponent } from "@/lib/safeRedirect";
+import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 
 const SAFE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -8,21 +9,26 @@ export async function POST(
   _request: NextRequest,
   context: { params: Promise<{ name: string }> },
 ) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { profile } = auth;
   const { name } = await context.params;
-  const decodedName = decodeURIComponent(name).trim();
+  const decodedRaw = safeDecodeURIComponent(name);
+  if (decodedRaw === null) {
+    return NextResponse.json({ error: "Malformed collection name encoding." }, { status: 400 });
+  }
+  const decodedName = decodedRaw.trim();
 
   if (!SAFE_NAME_RE.test(decodedName) || decodedName.includes("..")) {
     return NextResponse.json({ error: "Invalid collection name." }, { status: 400 });
   }
 
   const requiredPrefix = `${profile.tenant_namespace}_`;
-  if (!decodedName.startsWith(requiredPrefix)) {
+  if (!decodedName.startsWith(requiredPrefix) || decodedName.length <= requiredPrefix.length) {
     return NextResponse.json(
       {
         error: `Forbidden: collection must belong to workspace prefix '${requiredPrefix}'.`,

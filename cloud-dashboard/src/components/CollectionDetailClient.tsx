@@ -18,6 +18,7 @@ import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
 import { ConfirmDialog, SurfaceCard } from "@/components/ui";
+import { safeDecodeURIComponent } from "@/lib/safeRedirect";
 import type { CollectionDetailResponse } from "@/lib/types";
 
 export function CollectionDetailClient({
@@ -28,7 +29,7 @@ export function CollectionDetailClient({
   const router = useRouter();
   const routeParams = useParams<{ name?: string }>();
   const rawParam = propName ?? routeParams?.name ?? "";
-  const collectionName = decodeURIComponent(rawParam);
+  const collectionName = safeDecodeURIComponent(rawParam) ?? rawParam;
   const { profile, refreshUsage } = useDashboard();
   const { toast, countdownToast } = useToast();
 

@@ -6,6 +6,7 @@ import { LogOut, ShieldCheck } from "lucide-react";
 import { OtpCodeInput, type OtpInputStatus } from "@/components/OtpCodeInput";
 import { SutraLoader, SutraLogo } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
+import { safeRedirectPath } from "@/lib/safeRedirect";
 import { createClient } from "@/lib/supabase/client";
 
 export function MfaVerifyClient() {
@@ -14,10 +15,7 @@ export function MfaVerifyClient() {
   const { toast } = useToast();
 
   const nextParam = searchParams.get("next");
-  const safeNext =
-    nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//")
-      ? nextParam
-      : "/dashboard";
+  const safeNext = safeRedirectPath(nextParam, "/dashboard");
 
   const [factorId, setFactorId] = useState<string | null>(null);
   const [loadingFactor, setLoadingFactor] = useState(true);

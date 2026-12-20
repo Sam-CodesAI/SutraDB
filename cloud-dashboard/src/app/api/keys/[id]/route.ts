@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { createServiceRoleClient, requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type { ApiKeyRow } from "@/lib/types";
 
@@ -7,10 +7,11 @@ export async function DELETE(
   _request: NextRequest,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { id } = await context.params;
   if (!id || id.length > 128) {
@@ -81,7 +82,8 @@ export async function DELETE(
   }
 
   const revokedAt = keyRow.revoked_at ?? new Date().toISOString();
-  const { data: updatedRow, error: updateError } = await supabase
+  const writeDb = createServiceRoleClient() ?? supabase;
+  const { data: updatedRow, error: updateError } = await writeDb
     .from("api_keys")
     .update({ revoked_at: revokedAt })
     .eq("id", keyRow.id)
@@ -90,7 +92,11 @@ export async function DELETE(
     .single();
 
   if (updateError) {
-    return NextResponse.json({ error: updateError.message }, { status: 500 });
+    const errMsg =
+      updateError.code === "42501"
+        ? "Server requires SUPABASE_SERVICE_ROLE_KEY to update API key metadata."
+        : updateError.message;
+    return NextResponse.json({ error: errMsg }, { status: 500 });
   }
 
   return NextResponse.json(

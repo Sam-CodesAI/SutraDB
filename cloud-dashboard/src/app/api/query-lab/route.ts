@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, resolveTenantCollection } from "@/lib/sutradb";
 import type { QueryLabTimeDecay } from "@/lib/types";
 
@@ -17,10 +17,11 @@ interface QueryLabInput {
 const VALID_CURVES = new Set(["exponential", "linear", "gaussian", "exp", "lin", "gauss"]);
 
 export async function POST(request: NextRequest) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { profile } = auth;
 

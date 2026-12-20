@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { safeDecodeURIComponent } from "@/lib/safeRedirect";
+import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type { CollectionDetailResponse } from "@/lib/types";
 
@@ -9,12 +10,16 @@ function validateTenantCollectionAccess(
   tenantNamespace: string,
   rawName: string,
 ): { ok: true; name: string } | { ok: false; status: number; error: string } {
-  const decodedName = decodeURIComponent(rawName).trim();
+  const decodedRaw = safeDecodeURIComponent(rawName);
+  if (decodedRaw === null) {
+    return { ok: false, status: 400, error: "Malformed collection name encoding." };
+  }
+  const decodedName = decodedRaw.trim();
   if (!SAFE_NAME_RE.test(decodedName) || decodedName.includes("..")) {
     return { ok: false, status: 400, error: "Invalid collection name." };
   }
   const requiredPrefix = `${tenantNamespace}_`;
-  if (!decodedName.startsWith(requiredPrefix)) {
+  if (!decodedName.startsWith(requiredPrefix) || decodedName.length <= requiredPrefix.length) {
     return {
       ok: false,
       status: 403,
@@ -28,10 +33,11 @@ export async function GET(
   _request: NextRequest,
   context: { params: Promise<{ name: string }> },
 ) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { name } = await context.params;
   const check = validateTenantCollectionAccess(auth.profile.tenant_namespace, name);
@@ -151,10 +157,11 @@ export async function DELETE(
   _request: NextRequest,
   context: { params: Promise<{ name: string }> },
 ) {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
 
   const { name } = await context.params;
   const check = validateTenantCollectionAccess(auth.profile.tenant_namespace, name);

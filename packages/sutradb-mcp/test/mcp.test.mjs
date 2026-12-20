@@ -488,6 +488,15 @@ test("config validation, SSRF blocks, and deterministic fallback vector invarian
     /Blocked/
   );
   assert.throws(() => resolveCollectionName("../secret", "local"), /disallowed/);
+  assert.throws(() => resolveCollectionName("bad.name", "local"), /Invalid collection name/);
+  assert.throws(
+    () => resolveConfig({ GEMINI_API_KEY: "gem\r\nX-Injected: 1" }),
+    /control or newline/
+  );
+  assert.throws(
+    () => resolveConfig({ OPENAI_API_KEY: "sk\x00bad" }),
+    /control or newline/
+  );
 
   assert.equal(resolveCollectionName(undefined, "cloud", "t_abc_"), "t_abc_agent_memory");
   assert.equal(resolveCollectionName("t_abc_notes", "cloud", "t_abc"), "t_abc_notes");

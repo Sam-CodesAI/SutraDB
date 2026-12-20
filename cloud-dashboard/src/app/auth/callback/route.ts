@@ -1,13 +1,7 @@
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { NextResponse, type NextRequest } from "next/server";
+import { isMfaVerificationRequired, safeRedirectPath } from "@/lib/safeRedirect";
 import { createClient, extractUserSeedProfile } from "@/lib/supabase/server";
-
-function safeRedirectPath(raw: string | null): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
-    return "/dashboard";
-  }
-  return raw;
-}
 
 export async function GET(request: NextRequest) {
   const { searchParams, origin } = new URL(request.url);
@@ -15,7 +9,7 @@ export async function GET(request: NextRequest) {
   const tokenHash = searchParams.get("token_hash");
   const otpType = searchParams.get("type") as EmailOtpType | null;
   const requestedNext = searchParams.get("next");
-  const nextPath = safeRedirectPath(requestedNext);
+  const nextPath = safeRedirectPath(requestedNext, "/dashboard");
 
   try {
     const supabase = await createClient();
@@ -62,7 +56,7 @@ export async function GET(request: NextRequest) {
       );
 
       const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-      if (aal?.currentLevel === "aal1" && aal?.nextLevel === "aal2") {
+      if (isMfaVerificationRequired(aal)) {
         return NextResponse.redirect(
           `${origin}/mfa-verify?next=${encodeURIComponent(nextPath)}`,
         );

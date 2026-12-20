@@ -179,3 +179,71 @@ def test_embedder_mock_http_gemini_and_openai():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_llamaindex_filter_operators_and_range_merge():
+    from types import SimpleNamespace
+    from sutradb.integrations.llamaindex import SutraDBLlamaIndexVectorStore
+
+    captured = {}
+
+    class _FakeCol:
+        def query(self, **kwargs):
+            captured.clear()
+            captured.update(kwargs)
+            return []
+
+    store = SutraDBLlamaIndexVectorStore.__new__(SutraDBLlamaIndexVectorStore)
+    store.collection = _FakeCol()
+    store.default_namespace = None
+
+    filters = SimpleNamespace(
+        filters=[
+            SimpleNamespace(key="status", value=["draft", "archived"], operator="nin"),
+            SimpleNamespace(key="env", value="staging", operator="not_in"),
+            SimpleNamespace(key="owner", value="bot", operator="!="),
+            SimpleNamespace(key="tier", value="free", operator="ne"),
+            SimpleNamespace(key="tags", value="urgent", operator="contains"),
+            SimpleNamespace(key="region", value=["us", "eu"], operator="in"),
+            SimpleNamespace(key="year", value=2022, operator=">="),
+            SimpleNamespace(key="year", value=2026, operator="<="),
+            SimpleNamespace(key="kind", value="memo", operator="=="),
+        ]
+    )
+    q = SimpleNamespace(
+        mode=None,
+        similarity_top_k=5,
+        query_embedding=[0.1, 0.2],
+        query_str=None,
+        alpha=None,
+        namespace=None,
+        filters=filters,
+    )
+    store.query(q)
+    assert captured["filter"] == {
+        "status": {"$nin": ["draft", "archived"]},
+        "env": {"$nin": ["staging"]},
+        "owner": {"$ne": "bot"},
+        "tier": {"$ne": "free"},
+        "tags": {"$contains": "urgent"},
+        "region": {"$in": ["us", "eu"]},
+        "year": {"$gte": 2022, "$lte": 2026},
+        "kind": "memo",
+    }
+
+
+def test_client_delete_single_str_wraps_as_list():
+    from sutradb.client import SutraClient
+
+    calls = []
+
+    class _StubClient(SutraClient):
+        def _request(self, method, path, json_body=None, params=None):
+            calls.append((method, path, json_body))
+            return {"deleted": 1}
+
+    client = _StubClient(base_url="http://127.0.0.1:8765")
+    client.delete("notes", "doc-123")
+    client.delete("notes", ["a", "b"])
+    assert calls[0] == ("DELETE", "/collections/notes/documents", {"ids": ["doc-123"]})
+    assert calls[1] == ("DELETE", "/collections/notes/documents", {"ids": ["a", "b"]})

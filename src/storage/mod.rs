@@ -193,7 +193,10 @@ impl CollectionDirLock {
             }),
             Err(TryLockError::WouldBlock) => Err(SutraError::Lock(format!(
                 "Collection lock '{}' is already held by another process",
-                lock_path.display()
+                lock_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("collection.lock")
             ))),
             Err(TryLockError::Error(e)) => Err(SutraError::Io(e)),
         }

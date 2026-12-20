@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isAdminUser } from "@/lib/admin";
 
 export const maxDuration = 30;
-import { getAuthenticatedProfile } from "@/lib/supabase/server";
+import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type {
   AdminKeyPolicyView,
@@ -65,10 +65,11 @@ function buildUsersList(
 }
 
 export async function GET() {
-  const auth = await getAuthenticatedProfile();
-  if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const gate = await requireApiAuth();
+  if (!gate.ok) {
+    return gate.response;
   }
+  const { auth } = gate;
   if (!isAdminUser(auth.user)) {
     return NextResponse.json(
       { error: "Forbidden: owner admin access required" },

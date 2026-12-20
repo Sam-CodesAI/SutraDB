@@ -22,6 +22,8 @@ use crate::index::hnsw::HNSWConfig;
 use crate::sparse::SparseVector;
 
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
+pub const MAX_BATCH_DOCS: usize = 10_000;
+pub const MAX_AGENT_ID_LEN: usize = 128;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HNSW_EF: u64 = 100_000;
@@ -1077,6 +1079,33 @@ fn parse_string_list_field(obj: &Map<String, Value>, key: &str) -> Result<Option
     }
 }
 
+fn validate_tenant_namespace_input(raw: &str) -> Result<String, &'static str> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 128
+        || t.contains("..")
+        || t.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+    {
+        return Err("Invalid 'tenant_namespace'");
+    }
+    Ok(t.to_string())
+}
+
+fn validate_agent_id_input(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("'agent_id' must not be empty");
+    }
+    if trimmed.len() > MAX_AGENT_ID_LEN {
+        return Err("'agent_id' must be at most 128 characters");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("'agent_id' must not contain control characters");
+    }
+    Ok(trimmed.to_string())
+}
+
 fn authorize_cluster_admin(
     service: &SutraGrpcService,
     headers: &HashMap<String, String>,
@@ -1327,7 +1356,7 @@ async fn execute_json_query(
         )
     })
     .await
-    .map_err(|e| HttpResponse::error(500, format!("query task panicked: {}", e)))?
+    .map_err(|_| HttpResponse::error(500, "Query execution failed"))?
     .map_err(|e| status_to_http(sutra_err_to_status(e)))?;
 
     let results_json: Vec<Value> = search_results
@@ -1437,11 +1466,10 @@ async fn route_request(
                     let Some(s) = v.as_str() else {
                         return HttpResponse::error(400, "'tenant_namespace' must be a string");
                     };
-                    let t = s.trim();
-                    if t.is_empty() || t.len() > 128 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                        return HttpResponse::error(400, "Invalid 'tenant_namespace'");
+                    match validate_tenant_namespace_input(s) {
+                        Ok(t) => Some(t),
+                        Err(msg) => return HttpResponse::error(400, msg),
                     }
-                    Some(t.to_string())
                 }
                 _ => None,
             };
@@ -1488,11 +1516,10 @@ async fn route_request(
                     let Some(s) = v.as_str() else {
                         return HttpResponse::error(400, "'agent_id' must be a string");
                     };
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        return HttpResponse::error(400, "'agent_id' must not be empty");
+                    match validate_agent_id_input(s) {
+                        Ok(a) => Some(a),
+                        Err(msg) => return HttpResponse::error(400, msg),
                     }
-                    Some(trimmed.to_string())
                 }
                 _ => None,
             };
@@ -2129,6 +2156,12 @@ async fn route_request(
             if raw_docs.is_empty() {
                 return HttpResponse::error(400, "Missing 'documents' list");
             }
+            if raw_docs.len() > MAX_BATCH_DOCS {
+                return HttpResponse::error(
+                    400,
+                    format!("Batch supports at most {} documents per request", MAX_BATCH_DOCS),
+                );
+            }
 
             let mut native_docs = Vec::with_capacity(raw_docs.len());
             let mut vectors = Vec::with_capacity(raw_docs.len());
@@ -2371,7 +2404,7 @@ async fn route_request(
             .await;
             let res = match res {
                 Ok(r) => r,
-                Err(e) => return HttpResponse::error(500, format!("insert task panicked: {}", e)),
+                Err(_) => return HttpResponse::error(500, "Insert task failed"),
             };
             match res {
                 Ok((total_count, needs_compact)) => {
@@ -2456,7 +2489,7 @@ async fn route_request(
                     )
                 }
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("delete task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "Delete task failed"),
             }
         }
 
@@ -2554,7 +2587,7 @@ async fn route_request(
                     )
                 }
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("batch delete task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "Delete task failed"),
             }
         }
 
@@ -2610,7 +2643,7 @@ async fn route_request(
                     format!("Document '{}' not found in collection '{}'", doc_id, name),
                 ),
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("update_metadata task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "Metadata update task failed"),
             }
         }
 
@@ -2679,11 +2712,8 @@ async fn route_request(
                     match join_set.join_next().await {
                         Some(Ok((done_idx, Ok(val)))) => ordered[done_idx] = Some(val),
                         Some(Ok((_, Err(err_resp)))) => return err_resp,
-                        Some(Err(e)) => {
-                            return HttpResponse::error(
-                                500,
-                                format!("batch_query worker failed: {}", e),
-                            )
+                        Some(Err(_)) => {
+                            return HttpResponse::error(500, "batch_query worker failed")
                         }
                         None => break,
                     }
@@ -2701,11 +2731,8 @@ async fn route_request(
                 match joined {
                     Ok((idx, Ok(val))) => ordered[idx] = Some(val),
                     Ok((_, Err(err_resp))) => return err_resp,
-                    Err(e) => {
-                        return HttpResponse::error(
-                            500,
-                            format!("batch_query worker failed: {}", e),
-                        )
+                    Err(_) => {
+                        return HttpResponse::error(500, "batch_query worker failed")
                     }
                 }
             }
@@ -2794,7 +2821,7 @@ async fn route_request(
                     }),
                 ),
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("build_hnsw task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "HNSW index build failed"),
             }
         }
 
@@ -2823,7 +2850,7 @@ async fn route_request(
                         "stats": stats,
                     }),
                 ),
-                Err(e) => HttpResponse::error(500, format!("enable_sq8 task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "SQ8 enable failed"),
             }
         }
 
@@ -2852,7 +2879,7 @@ async fn route_request(
                         "stats": stats,
                     }),
                 ),
-                Err(e) => HttpResponse::error(500, format!("enable_bq task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "BQ enable failed"),
             }
         }
 
@@ -2904,7 +2931,7 @@ async fn route_request(
                     }),
                 ),
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("train_pq task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "PQ training failed"),
             }
         }
 
@@ -2934,7 +2961,7 @@ async fn route_request(
                     }),
                 ),
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("enable_pq task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "PQ enable failed"),
             }
         }
 
@@ -2997,7 +3024,7 @@ async fn route_request(
                     )
                 }
                 Ok(Err(e)) => status_to_http(sutra_err_to_status(e)),
-                Err(e) => HttpResponse::error(500, format!("compact task panicked: {}", e)),
+                Err(_) => HttpResponse::error(500, "Compaction task failed"),
             }
         }
 
@@ -3561,5 +3588,93 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = srv.await;
+    }
+
+    #[test]
+    fn validates_tenant_namespace_and_agent_id_inputs() {
+        use super::{validate_agent_id_input, validate_tenant_namespace_input, MAX_AGENT_ID_LEN};
+        assert_eq!(validate_tenant_namespace_input("t_abc123").unwrap(), "t_abc123");
+        assert!(validate_tenant_namespace_input("t_a/../b").is_err());
+        assert!(validate_tenant_namespace_input("t_a/b").is_err());
+        assert!(validate_tenant_namespace_input("t_a\\b").is_err());
+        assert!(validate_tenant_namespace_input("t_a\nb").is_err());
+        assert!(validate_tenant_namespace_input("").is_err());
+
+        assert_eq!(validate_agent_id_input("agent-01").unwrap(), "agent-01");
+        assert!(validate_agent_id_input("").is_err());
+        assert!(validate_agent_id_input("a\r\nX-Injected: 1").is_err());
+        assert!(validate_agent_id_input("a\0b").is_err());
+        let too_long = "a".repeat(MAX_AGENT_ID_LEN + 1);
+        assert!(validate_agent_id_input(&too_long).is_err());
+    }
+
+    #[test]
+    fn clamps_huge_ttl_secs_into_i64_range() {
+        use super::{NativeCollection, NativeDocument, UpsertDocMeta};
+        let mut col = NativeCollection::new(
+            "ttl_clamp_test".into(),
+            2,
+            crate::distance::Metric::Cosine,
+            None,
+            false,
+        )
+        .unwrap();
+        let doc = NativeDocument {
+            id: "d1".into(),
+            text: "hello".into(),
+            metadata: serde_json::json!({}),
+            namespace: None,
+            sparse_vector: None,
+            colbert_tokens: None,
+        };
+        let opt = UpsertDocMeta {
+            ttl_secs: Some(u64::MAX),
+            supersedes_id: None,
+            logical_key: None,
+        };
+        col.upsert_with_options(vec![doc], vec![vec![1.0, 0.0]], &[opt])
+            .unwrap();
+        let stored = col.get_document_by_id("d1").unwrap();
+        assert_eq!(
+            stored.metadata.get("expires_at").and_then(|v| v.as_u64()),
+            Some(i64::MAX as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_batch_docs_above_cap() {
+        use super::{
+            route_request, HashMap, HttpRequest, NativeCollection, RequestAudit,
+            SutraGrpcService, MAX_BATCH_DOCS,
+        };
+        let mut docs = Vec::with_capacity(MAX_BATCH_DOCS + 1);
+        for i in 0..=MAX_BATCH_DOCS {
+            docs.push(serde_json::json!({ "id": format!("d{}", i), "vector": [1.0] }));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({ "documents": docs })).unwrap();
+        let svc = SutraGrpcService::with_collection_and_auth(
+            "cap_test".into(),
+            NativeCollection::new(
+                "cap_test".into(),
+                1,
+                crate::distance::Metric::Cosine,
+                None,
+                false,
+            )
+            .unwrap(),
+            crate::grpc::auth::AuthConfig::default(),
+        );
+        let req = HttpRequest {
+            method: "POST".into(),
+            target: "/collections/cap_test/upsert".into(),
+            version: "HTTP/1.1".into(),
+            headers: HashMap::new(),
+            body,
+        };
+        let mut audit = RequestAudit::new("req-cap".into());
+        let resp = route_request(&svc, req, &mut audit).await;
+        assert_eq!(resp.status_code, 400);
+        let txt = String::from_utf8_lossy(&resp.body);
+        assert!(txt.contains("at most"), "unexpected error: {}", txt);
     }
 }

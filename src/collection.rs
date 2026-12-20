@@ -1994,9 +1994,11 @@ impl NativeCollection {
                     )
                 })?;
                 if let Some(ttl) = opt.ttl_secs {
+                    // Clamp into signed i64 epoch range so query/compaction expiry checks (`as i64`) never miss huge TTLs.
+                    let clamped_expires_at = now_s.saturating_add(ttl).min(i64::MAX as u64);
                     map.insert(
                         "expires_at".to_string(),
-                        serde_json::json!(now_s.saturating_add(ttl)),
+                        serde_json::json!(clamped_expires_at),
                     );
                 }
                 if let Some(ref lk) = lk_clean {

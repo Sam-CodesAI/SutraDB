@@ -21,6 +21,9 @@ async function OwnerAdminGate({ children }: { children: ReactNode }) {
   if (!auth) {
     redirect("/login");
   }
+  if (auth.mfaRequired) {
+    redirect("/mfa-verify?next=%2Fadmin");
+  }
   if (!isAdminUser(auth.user)) {
     redirect("/dashboard");
   }

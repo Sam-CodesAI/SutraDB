@@ -9,8 +9,22 @@ import { resolveConfig, stderrLog } from "./config";
 import { JsonRpcResponse, SutraMcpServer } from "./server";
 import { createMemoryStore, MemoryStore } from "./store";
 
+const MAX_STDIN_BUFFER_BYTES = 16 * 1024 * 1024;
+let stdoutBroken = false;
+
 function writeJsonRpc(msg: JsonRpcResponse): void {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+  if (stdoutBroken || process.stdout.destroyed) return;
+  try {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+      stdoutBroken = true;
+      return;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[sutradb-mcp] Error writing stdout: ${detail}\n`);
+  }
 }
 
 async function main(): Promise<void> {
@@ -52,32 +66,60 @@ async function main(): Promise<void> {
     void shutdown("SIGTERM");
   });
 
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+      stdoutBroken = true;
+      void shutdown("stdout-epipe");
+      return;
+    }
+    process.stderr.write(`[sutradb-mcp] stdout error: ${err.message}\n`);
+  });
+
   const enqueueLine = (rawLine: string): void => {
     const trimmed = rawLine.trim();
     if (!trimmed) return;
 
-    queue = queue.then(async () => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
+    queue = queue
+      .then(async () => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          writeJsonRpc({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: "Parse error: invalid JSON" },
+          });
+          return;
+        }
+
+        const response = await server.handleRawMessage(parsed);
+        if (response !== null) {
+          writeJsonRpc(response);
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[sutradb-mcp] Request handling error: ${msg}\n`);
         writeJsonRpc({
           jsonrpc: "2.0",
           id: null,
-          error: { code: -32700, message: "Parse error: invalid JSON" },
+          error: { code: -32603, message: "Internal error" },
         });
-        return;
-      }
-
-      const response = await server.handleRawMessage(parsed);
-      if (response !== null) {
-        writeJsonRpc(response);
-      }
-    });
+      });
   };
 
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk: string) => {
+    if (buffer.length + chunk.length > MAX_STDIN_BUFFER_BYTES) {
+      buffer = "";
+      writeJsonRpc({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Request exceeds maximum frame size (16 MiB)" },
+      });
+      return;
+    }
     buffer += chunk;
     let newlineIdx = buffer.indexOf("\n");
     while (newlineIdx !== -1) {
