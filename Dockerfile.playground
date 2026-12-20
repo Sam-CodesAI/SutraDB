@@ -1,11 +1,11 @@
-# Multi-stage Dockerfile for SutraDB v6.0.1 Live Playground on Hugging Face Spaces
+# Multi-stage Dockerfile for SutraDB v6.3.0 Live Playground on Hugging Face Spaces
 FROM python:3.12-slim AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir sutradb-core==6.0.1
+    && /opt/venv/bin/pip install --no-cache-dir sutradb-core==6.3.0
 
 
 FROM python:3.12-slim

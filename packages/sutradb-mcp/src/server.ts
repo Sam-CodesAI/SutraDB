@@ -46,7 +46,7 @@ function readPackageVersion(): string {
   } catch {
     // Fallback if package.json isn't adjacent in a custom bundle.
   }
-  return "0.2.0";
+  return "0.2.1";
 }
 
 export const MCP_TOOLS: McpToolDefinition[] = [

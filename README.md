@@ -1,14 +1,14 @@
-# सूत्र DB (SutraDB) v6.0.1: Multi-Segment LSM Engine, Quantized HNSW & Networked Raft/gRPC
+# सूत्र DB (SutraDB) v6.3.0: Multi-Segment LSM Engine, Quantized HNSW & Networked Raft/gRPC
 
 [![PyPI](https://img.shields.io/pypi/v/sutradb-core.svg?style=flat&color=blue&logo=pypi)](https://pypi.org/project/sutradb-core/)
 [![npm](https://img.shields.io/npm/v/sutradb-core.svg?style=flat&color=cb3837&logo=npm)](https://www.npmjs.com/package/sutradb-core)
+[![sutradb-mcp npm](https://img.shields.io/npm/v/sutradb-mcp.svg?style=flat&color=cb3837&logo=npm&label=sutradb-mcp)](https://www.npmjs.com/package/sutradb-mcp)
 [![crates.io](https://img.shields.io/crates/v/sutradb-core.svg?style=flat&color=orange&logo=rust)](https://crates.io/crates/sutradb-core)
 [![Live Demo](https://img.shields.io/badge/Live_Demo-Playground-00C7B7?style=flat)](https://sutradb-playground.onrender.com)
 [![docs.rs](https://img.shields.io/docsrs/sutradb-core?style=flat&logo=docs.rs)](https://docs.rs/sutradb-core)
 [![Docker Pulls](https://img.shields.io/docker/pulls/samcodesai/sutradb.svg?style=flat&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
-[![Docker Image Version](https://img.shields.io/docker/v/samcodesai/sutradb/6.0.1?style=flat&logo=docker&logoColor=white&label=docker%20image&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
-[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fsam--codesai%2Fsutradb-blue?logo=github)](https://github.com/Sam-CodesAI/SutraDB/pkgs/container/sutradb)
-[![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=purple)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.0.1)
+[![Docker Image Version](https://img.shields.io/docker/v/samcodesai/sutradb/latest?style=flat&logo=docker&logoColor=white&label=docker%20hub&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
+[![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=purple)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.3.0)
 [![Tests](https://img.shields.io/badge/Tests-400%2F400%20Passing-brightgreen)](https://github.com/Sam-CodesAI/SutraDB)
 [![Rust](https://img.shields.io/badge/Engine-Rust%20SIMD%20%2B%20gRPC-orange?logo=rust)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.14-blue?logo=python)](https://python.org)
@@ -24,7 +24,7 @@
 
 **Try Live Playground:** [https://sutradb-playground.onrender.com](https://sutradb-playground.onrender.com) *(Render free tier may take ~45s to wake if idle).*
 
-**SutraDB v6.0.1** is an **embedded & distributed Rust + Python + Node.js/TypeScript hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel (`pip install sutradb-core==6.0.1`, including Linux `x86_64` & `aarch64`), native `napi-rs` Node.js package (`npm install sutradb-core@6.0.1`), `crates.io` library (`sutradb-core`), or standalone `sutradb-server` binary, it combines a **multi-segment LSM storage engine** (`SWB2` LSN WAL + immutable mmap segments + non-blocking background compaction), **Quantized SQ8/BQ HNSW** with Stage-2 disk mmap FP32 reranking (**`22.89 MiB`** heap for **250K × 768d** at **`99.80%`** Recall@10), **BM25**, **WAND sparse**, **ColBERT** MaxSim, and **networked Tonic gRPC shards + persisted Raft**. Durable disk WAL (`enable_wal=True` when `storage_path` is set), auto-ANN query routing, and `2,048`-doc batch chunking work out of the box with zero configuration.
+**SutraDB v6.3.0** is an **embedded & distributed Rust + Python + Node.js/TypeScript hybrid vector database** engineered for **local RAG**, AI agents, and voice pipelines with **zero Docker** required. Inside a single PyO3 ABI3 wheel (`pip install sutradb-core==6.3.0`, including Linux `x86_64` & `aarch64`), native `napi-rs` Node.js package (`npm install sutradb-core@6.3.0`), `crates.io` library (`sutradb-core = "6.3.0"`), or standalone `sutradb-server` binary (plus MCP server `sutradb-mcp@0.2.1` via `npx -y sutradb-mcp`), it combines a **multi-segment LSM storage engine** (`SWB2` LSN WAL + immutable mmap segments + non-blocking background compaction), **Quantized SQ8/BQ HNSW** with Stage-2 disk mmap FP32 reranking (**`22.89 MiB`** heap for **250K × 768d** at **`99.80%`** Recall@10), **native TTL & atomic memory superseding**, **BM25**, **WAND sparse**, **ColBERT** MaxSim, **object-storage R2/B2 durability**, and **networked Tonic gRPC shards + persisted Raft**. Durable disk WAL (`enable_wal=True` when `storage_path` is set), auto-ANN query routing, and `2,048`-doc batch chunking work out of the box with zero configuration.
 
 ---
 
@@ -32,10 +32,10 @@
 
 ### Python (PyO3 ABI3 Wheel — Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `x64`)
 
-Install prebuilt Linux, macOS, or Windows wheels (`pip install sutradb-core==6.0.1`) and run embedded hybrid search with **zero Docker** setup:
+Install prebuilt Linux, macOS, or Windows wheels (`pip install sutradb-core==6.3.0`) and run embedded hybrid search with **zero Docker** setup:
 
 ```bash
-pip install sutradb-core==6.0.1
+pip install sutradb-core==6.3.0
 ```
 
 ```python
@@ -48,10 +48,10 @@ print(col.search("sub-millisecond metadata filtering", filter={"tier": "prod"}, 
 
 ### Node.js / TypeScript (Native `napi-rs`)
 
-Install prebuilt binaries (`npm install sutradb-core@6.0.1` for Linux x64/arm64, macOS arm64/x64, and Windows x64) for zero-copy `Float32Array` Rust SIMD search or zero-native Edge HTTP access:
+Install prebuilt binaries (`npm install sutradb-core@6.3.0` for Linux x64/arm64, macOS arm64/x64, and Windows x64) for zero-copy `Float32Array` Rust SIMD search or zero-native Edge HTTP access:
 
 ```bash
-npm install sutradb-core@6.0.1
+npm install sutradb-core@6.3.0
 ```
 
 ```ts
@@ -78,7 +78,7 @@ const vec = await createEmbedder().embed("SutraDB agent memory");
 
 ### Rust (`crates.io` Standalone Engine & Binary)
 
-Install the standalone `sutradb-server` binary cleanly without `libpython` linkage, or add `sutradb-core` (`default-features = false`) to `Cargo.toml` ([docs.rs](https://docs.rs/sutradb-core)):
+Install the standalone `sutradb-server` binary cleanly without `libpython` linkage, or add `sutradb-core = "6.3.0"` (`default-features = false`) to `Cargo.toml` ([docs.rs](https://docs.rs/sutradb-core)):
 
 ```bash
 cargo install sutradb-core --no-default-features
@@ -105,7 +105,8 @@ sutra (kb)> COMPACT;
 ### Optional: 1-Click Workbench & Standalone Rust Server (`:8765` / `:50051`)
 
 ```bash
-docker run -d --name sutradb -p 8765:8765 -p 50051:50051 -v sutra_data:/data samcodesai/sutradb:6.0.1
+docker run -d --name sutradb -p 8765:8765 -p 50051:50051 -v sutra_data:/data samcodesai/sutradb:latest
+# Docker Hub :latest currently serves v5.5.0; build Dockerfile.cloud from source for v6.3.0
 # Standalone Rust sutradb-server serves gRPC + REST + Developer Workbench /ui with zero Python process
 ```
 
@@ -122,20 +123,22 @@ Give Claude Desktop, Cursor, Windsurf, or custom LangChain / Vercel AI SDK agent
 npx -y sutradb-mcp
 ```
 
-- **MCP Server Package:** [`packages/sutradb-mcp`](./packages/sutradb-mcp) (`sutradb-mcp` on npm — tools: `remember`, `recall`, `correct`, `forget`, `memory_status`)
+- **MCP Server Package:** [`packages/sutradb-mcp`](./packages/sutradb-mcp) (`sutradb-mcp@0.2.1` on npm, powered by `sutradb-core@^6.3.0` — tools: `remember`, `recall`, `correct`, `forget`, `memory_status`)
 - **Python & Node.js Agent Starters:** [`examples/agent-memory-starter`](./examples/agent-memory-starter) (`agent_memory.py` + `agent_memory.mjs`, plus 10-line LangChain & Vercel AI SDK snippets)
 
 ---
 
 ## Verified Large-Scale & Comparison Benchmarks
 
-### SutraDB v6.0.1 Large-Scale Proof (`250,000 × 768d` — `732.4 MiB` Raw FP32)
+> **Version note:** Tables below preserve exact measured historical baselines (labeled by release). For the latest reproducible cross-engine suite (SutraDB `v6.2.0` vs. ChromaDB `1.5.9` vs. real Qdrant Docker `v1.20.4`), see [`benches/reproducible/RESULTS.md`](benches/reproducible/RESULTS.md). Engine `v6.3.0` subsequently landed the 5%-filtered HNSW speedup (`43c7fe2`) and native TTL/superseding; rerun `benches/reproducible/run_benchmarks.py` when refreshing numbers for `v6.3.0`.
+
+### SutraDB v6.0.1 Large-Scale Proof (`250,000 × 768d` — `732.4 MiB` Raw FP32, Historical v6.0.1 Baseline)
 
 | Configuration | Quantized Vector Heap RAM | Unfiltered P50 | Cold LSM Restart | Recall@10 |
 | :--- | ---: | ---: | ---: | ---: |
 | **SutraDB v6.0.1 BQ-HNSW + 5-Segment LSM** (32× 1-Bit BQ graph + Stage-2 disk mmap FP32 rerank) | **22.89 MiB** | **2.548 ms** | **193.42 ms** | **99.80%** |
 
-### SutraDB vs. ChromaDB 1.5.9 (Same-Host `100,000 × 768d`)
+### SutraDB vs. ChromaDB 1.5.9 (Same-Host `100,000 × 768d`, Historical v5.6.0 Baseline)
 
 Measured in isolated fresh subprocesses on the same 2-vCPU Linux `x86_64` host (`AMD EPYC 7763`, `AVX2 / FMA`, Cosine space, `M=16`, `ef_construction=100`, `ef_search=128`, `100` unfiltered + `100` 1%-filtered queries vs. exact NumPy top-10 ground truth). Full methodology and phase timings live in [`benches/CHROMA_COMPARISON.md`](benches/CHROMA_COMPARISON.md) and [`benches/compare_chroma.py`](benches/compare_chroma.py).
 
@@ -179,7 +182,7 @@ Measured on a 2-vCPU Linux `x86_64` host (`AMD EPYC 7763`, `AVX2 / FMA`, `Python
 
 ## Chaos & Durability Verification
 
-Verified with [`benches/peak_stress_test.py`](benches/peak_stress_test.py) against `target/release/sutradb-server` and `sutradb-core==6.0.1` (v6.0 Multi-Segment LSM engine):
+Verified with [`benches/peak_stress_test.py`](benches/peak_stress_test.py) against `target/release/sutradb-server` and `sutradb-core==6.0.1` *(Historical v6.0.1 Multi-Segment LSM verification)*:
 
 | Torture Scenario | Result | Verified Outcome |
 | :--- | :---: | :--- |
@@ -552,11 +555,11 @@ for r in results:
 
 ## 🛠️ Zero-Build Embedded Developer Workbench (`/ui`)
 
-SutraDB v6.0.1 embeds its **zero-build, zero-external-CDN Developer Workbench** (`src/ui_assets/workbench.html`) directly into the standalone Rust `sutradb-server` binary — serving `GET /ui`, `GET /dashboard`, and RBAC-filtered `GET /ui/stats` natively on `--http-bridge-addr` with **zero Python process required** (while Python `sutradb/ui.py` serves the exact same UI). Supports `sessionStorage`-scoped Bearer API key authentication (`Authorization: Bearer <key>`) for RBAC-protected clusters.
+SutraDB v6.3.0 embeds its **zero-build, zero-external-CDN Developer Workbench** (`src/ui_assets/workbench.html`) directly into the standalone Rust `sutradb-server` binary — serving `GET /ui`, `GET /dashboard`, and RBAC-filtered `GET /ui/stats` natively on `--http-bridge-addr` with **zero Python process required** (while Python `sutradb/ui.py` serves the exact same UI). Supports `sessionStorage`-scoped Bearer API key authentication (`Authorization: Bearer <key>`) for RBAC-protected clusters.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│ ⚡ SutraDB Console | Developer Workbench                       v6.0.1  │
+│ ⚡ SutraDB Console | Developer Workbench                       v6.3.0  │
 ├────────────┬─────────────┬──────────────┬──────────┬──────────┬────────┤
 │ Hybrid Lab │ Batch Ingest│ Doc Explorer │  2D PCA  │ Admin    │ Code   │
 ├────────────┴─────────────┴──────────────┴──────────┴──────────┴────────┤
@@ -698,8 +701,7 @@ SutraDB is packaged as a supply-chain hardened, multi-stage container image conf
 
 | Registry | Image Name | Pull Command |
 | :--- | :--- | :--- |
-| **Docker Hub** | `samcodesai/sutradb` | `docker pull samcodesai/sutradb:6.0.1` |
-| **GitHub Packages (GHCR)** | `ghcr.io/sam-codesai/sutradb` | `docker pull ghcr.io/sam-codesai/sutradb:6.0.1` |
+| **Docker Hub** | `samcodesai/sutradb` | `docker pull samcodesai/sutradb:latest` *(currently `v5.5.0`; build `Dockerfile.cloud` from source for `v6.3.0`)* |
 
 ### 1. Docker Compose (Quickstart)
 

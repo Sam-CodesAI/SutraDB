@@ -1,6 +1,6 @@
 # SutraDB Repository Engineering Guardrails
 
-Always-on repository rules for `Sam-CodesAI/SutraDB` (v6.2.x Rust engine, gRPC/HTTP bridge, Python/Node SDKs, and Next.js Cloud Control Plane).
+Always-on repository rules for `Sam-CodesAI/SutraDB` (v6.3.x Rust engine, gRPC/HTTP bridge, Python/Node SDKs, `sutradb-mcp@0.2.1`, and Next.js Cloud Control Plane).
 
 ## 1. Read Before Editing
 - Inspect exact structs, Cargo feature flags, HTTP routes, and database schemas before changing code; never invent symbols or API fields.
@@ -30,6 +30,7 @@ Always-on repository rules for `Sam-CodesAI/SutraDB` (v6.2.x Rust engine, gRPC/H
   cd cloud-dashboard && pnpm exec tsc --noEmit && pnpm run lint && npm run build
   ```
 - **SDK / Python / Node changes**: verify updated signatures against `sutradb/client.py`, `bindings/node/client.js`, and `src/grpc/http_bridge.rs`.
+- **Node N-API runtime note**: `sutradb-core` Node N-API prebuilds target glibc (`linux-*-gnu`), so use `node:22-slim` — never `node:22-alpine` (`musl`) — for any `sutradb-mcp` container.
 
 ## 4. Lean Testing & Live Smoke Discipline
 - Do **not** add bloated, slow, or duplicate test files. Write focused invariant tests next to the module (`#[cfg(test)] mod tests`) or use `./scripts/check_live_prod.sh` and `./scripts/check_r2_recovery.sh`.

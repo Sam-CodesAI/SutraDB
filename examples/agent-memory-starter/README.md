@@ -12,12 +12,12 @@ Runs **$0 locally** on embedded `sutradb-core` with zero external LLM keys requi
 ## 1. Run Locally ($0, Zero External Keys)
 
 ```bash
-# Python (requires sutradb-core==6.2.0)
-pip install sutradb-core==6.2.0
+# Python (requires sutradb-core==6.3.0)
+pip install sutradb-core==6.3.0
 python3 examples/agent-memory-starter/python/agent_memory.py
 
-# Node.js (requires sutradb-core@^6.2.0)
-npm install sutradb-core@^6.2.0
+# Node.js (requires sutradb-core@^6.3.0)
+npm install sutradb-core@^6.3.0
 node examples/agent-memory-starter/node/agent_memory.mjs
 ```
 
