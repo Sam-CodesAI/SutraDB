@@ -223,8 +223,20 @@ def collect_host_metadata() -> Dict[str, Any]:
     except Exception:
         pass
 
+    git_commit = "unknown"
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        pass
+
     return {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": git_commit,
         "cpu_model": cpu_model,
         "cpu_count": os.cpu_count() or 1,
         "ram_total_gib": round(psutil.virtual_memory().total / (1024.0 ** 3), 2),
@@ -1268,7 +1280,7 @@ def render_markdown_report(meta: Dict[str, Any], runs: List[Dict[str, Any]]) -> 
         "",
         "## Hardware, Versions & Transport Fairness",
         "",
-        f"- **Timestamp (UTC):** `{meta['timestamp_utc']}`",
+        f"- **Timestamp (UTC):** `{meta['timestamp_utc']}` | **Commit:** `{meta.get('git_commit', 'unknown')}`",
         f"- **Host:** `{meta['cpu_model']}` (`{meta['cpu_count']}` vCPUs), `{meta['ram_total_gib']} GiB` RAM, `{meta['os']}`",
         f"- **SIMD (SutraDB):** `{meta['simd']}` | **Python:** `{meta['python']}` | **Seed:** `{meta['seed']}`",
         f"- **Pinned Packages:** `sutradb-core=={v['sutradb-core']}`, `chromadb=={v['chromadb']}`, `qdrant-client=={v['qdrant-client']}`, `numpy=={v['numpy']}`, `psutil=={v['psutil']}`",
