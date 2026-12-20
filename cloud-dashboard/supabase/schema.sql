@@ -364,7 +364,7 @@ create policy "Admin owner can update api keys"
   with check (public.is_sutra_owner());
 
 -- All tenant API key mutations must go through server-side Next.js routes (service_role)
-revoke insert, update, delete on table public.api_keys from anon, authenticated;
+revoke insert, update, delete, truncate, references, trigger on table public.api_keys from anon, authenticated;
 
 drop policy if exists "Users can view own upgrade requests" on public.upgrade_requests;
 create policy "Users can view own upgrade requests"
