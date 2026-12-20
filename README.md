@@ -130,7 +130,7 @@ npx -y sutradb-mcp
 
 ## Verified Large-Scale & Comparison Benchmarks
 
-> **Version note:** Tables below preserve exact measured historical baselines (labeled by release). For the latest reproducible cross-engine suite (SutraDB `v6.2.0` vs. ChromaDB `1.5.9` vs. real Qdrant Docker `v1.20.4`), see [`benches/reproducible/RESULTS.md`](benches/reproducible/RESULTS.md). Engine `v6.3.0` subsequently landed the 5%-filtered HNSW speedup (`43c7fe2`) and native TTL/superseding; rerun `benches/reproducible/run_benchmarks.py` when refreshing numbers for `v6.3.0`.
+> **Latest reproducible suite (`sutradb-core==6.3.0`, `2026-12-20T01:13:22Z`):** Full isolated subprocess benchmarks vs. `chromadb==1.5.9` and real `qdrant/qdrant:v1.20.4` Docker (`localhost` gRPC) live in [`benches/reproducible/RESULTS.md`](benches/reproducible/RESULTS.md). On **`50,000 × 768d`** (`Cosine`, `M=16`, `ef_construction=100`, `ef_search=128`, seed `42`): SutraDB `v6.3.0` FP32 HNSW hits **`0.418 ms`** unfiltered, **`0.197 ms`** 1%-filtered, and **`0.372 ms`** 5%-filtered P50 at **`100.00%`** Recall@10 (down from `23.496 ms` on `v6.2.0`; vs. Qdrant Docker `1.469 ms` / `100.00%` and ChromaDB `29.655 ms` / `99.80%` on 5%-filtered), **1-Bit BQ** hits **`0.367 ms`** 5%-filtered (`4.6 MiB` heap BQ + mmap FP32, `92.90%` Recall@10, `49.4 ms` cold restart), and **Native Hybrid (`alpha=0.25`)** hits **`100.0%` Hit@1 / `100.0%` Recall@5** at **`0.356 ms`** P50 (vs. `20.0%` Hit@1 / `48.0%` Recall@5 for dense-only baselines). Historical release tables below are preserved as measured.
 
 ### SutraDB v6.0.1 Large-Scale Proof (`250,000 × 768d` — `732.4 MiB` Raw FP32, Historical v6.0.1 Baseline)
 

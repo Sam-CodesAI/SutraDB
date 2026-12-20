@@ -3,7 +3,7 @@
 Fair, Process-Isolated Reproducible Benchmark Suite
 ===================================================
 
-Compares SutraDB (sutradb-core==6.2.0), ChromaDB (PersistentClient), and Qdrant
+Compares SutraDB (sutradb-core==6.3.0), ChromaDB (PersistentClient), and Qdrant
 (real qdrant/qdrant Docker server over localhost gRPC) across three workloads:
   - Workload A: Selective Metadata Filtering (Unfiltered, 1%, 5%) with Recall@10
   - Workload B: Agent Memory Hybrid Retrieval (Exact IDs + Semantic, Hit@1 & Recall@5)

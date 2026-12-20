@@ -1,4 +1,4 @@
-sutradb-core==6.2.0
+sutradb-core==6.3.0
 chromadb==1.5.9
 qdrant-client==1.20.1
 numpy==2.5.5

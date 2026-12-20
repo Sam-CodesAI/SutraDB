@@ -2,7 +2,7 @@
 
 Fair, process-isolated benchmark suite comparing:
 
-- **SutraDB (`sutradb-core==6.2.0`)** — Embedded Rust engine (`HNSW` & `1-Bit BQ`) + native BM25/Vector RRF
+- **SutraDB (`sutradb-core==6.3.0`)** — Embedded Rust engine (`HNSW` & `1-Bit BQ`) + native BM25/Vector RRF
 - **ChromaDB (`chromadb==1.5.9`)** — Embedded `PersistentClient` (`HNSW` + SQLite metadata)
 - **Qdrant (`qdrant/qdrant:v1.20.4`)** — Real Rust Docker server over `localhost` gRPC (`prefer_grpc=True`), **not** Python `:memory:` simulation (auto-skipped with an explicit notice only if Docker is unavailable)
 
