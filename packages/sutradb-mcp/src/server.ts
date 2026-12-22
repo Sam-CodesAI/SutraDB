@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import type { ForgetInput, MemoryStore, RecallInput, RememberInput } from "./store";
+import type { CorrectInput, CorrectionSource, ForgetInput, MemoryStore, RecallInput, RememberInput } from "./store";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const FALLBACK_PROTOCOL_VERSION = "2024-11-05";
@@ -46,7 +46,7 @@ function readPackageVersion(): string {
   } catch {
     // Fallback if package.json isn't adjacent in a custom bundle.
   }
-  return "0.2.1";
+  return "0.2.2";
 }
 
 export const MCP_TOOLS: McpToolDefinition[] = [
@@ -139,7 +139,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "correct",
     description:
-      "Atomically supersede an outdated or corrected memory by document ID (supersedes_id) or slot key (logical_key) so stale context is retired immediately.",
+      "Atomically supersede an outdated or corrected memory by document ID (supersedes_id) or slot key (logical_key) so stale context is retired immediately. SAFETY GUARDRAIL: Only call correct when the user explicitly states a fact, rule, or preference has changed — never overwrite an existing memory based on an agent's own assumption or debugging guess.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -175,6 +175,15 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "object",
           description: "Optional JSON metadata object for the replacement memory.",
         },
+        reason: {
+          type: "string",
+          description: "Optional short audit reason explaining why the memory changed.",
+        },
+        source: {
+          type: "string",
+          enum: ["user_explicit", "agent_inferred"],
+          description: "Optional audit provenance indicating whether the correction was explicitly stated by the user or inferred by the agent.",
+        },
         collection: {
           type: "string",
           description: "Target memory collection name (defaults to 'agent_memory').",
@@ -204,7 +213,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "memory_status",
     description:
-      "Report active SutraDB MCP storage mode (local or cloud), resolved collection name, and document count.",
+      "Report active SutraDB MCP storage mode (local or cloud), resolved collection name, document count, and allow_correct guardrail state.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -295,12 +304,25 @@ function parseRememberArgs(raw: unknown): RememberInput {
   };
 }
 
-function parseCorrectArgs(raw: unknown): RememberInput {
-  const parsed = parseRememberArgs(raw);
+function parseCorrectArgs(raw: unknown): CorrectInput {
+  const obj = raw === undefined ? {} : asObject(raw, "arguments");
+  const parsed = parseRememberArgs(obj);
   if (!parsed.supersedes_id && !parsed.logical_key) {
     throw new Error("correct requires either 'supersedes_id' or 'logical_key'");
   }
-  return parsed;
+  const reason = asOptionalNonEmptyString(obj.reason, "reason");
+  let source: CorrectionSource | undefined;
+  if (obj.source !== undefined && obj.source !== null) {
+    if (obj.source !== "user_explicit" && obj.source !== "agent_inferred") {
+      throw new Error("source must be either 'user_explicit' or 'agent_inferred'");
+    }
+    source = obj.source;
+  }
+  return {
+    ...parsed,
+    reason,
+    source,
+  };
 }
 
 function parseRecallArgs(raw: unknown): RecallInput {

@@ -37,6 +37,13 @@ export interface RememberInput {
   logical_key?: string;
 }
 
+export type CorrectionSource = "user_explicit" | "agent_inferred";
+
+export interface CorrectInput extends RememberInput {
+  reason?: string;
+  source?: CorrectionSource;
+}
+
 export interface RememberResult {
   stored: true;
   id: string;
@@ -99,11 +106,12 @@ export interface MemoryStatusResult {
   data_dir?: string;
   sutra_url?: string;
   namespace?: string;
+  allow_correct: boolean;
 }
 
 export interface MemoryStore {
   remember(input: RememberInput): Promise<RememberResult>;
-  correct(input: RememberInput): Promise<RememberResult>;
+  correct(input: CorrectInput): Promise<RememberResult>;
   recall(input: RecallInput): Promise<RecallResult>;
   forget(input: ForgetInput): Promise<ForgetResult>;
   memoryStatus(collection?: string): Promise<MemoryStatusResult>;
@@ -162,18 +170,32 @@ function buildRememberResult(
   return out;
 }
 
-function validateCorrectTarget(input: RememberInput): void {
+function assertCorrectAllowed(allowCorrect: boolean): void {
+  if (!allowCorrect) {
+    throw new Error(
+      "Memory correction is disabled (SUTRA_ALLOW_CORRECT=0). Do not overwrite the existing memory; ask the user to confirm and update it manually instead."
+    );
+  }
+}
+
+function validateCorrectTarget(input: CorrectInput): void {
   if (!input.supersedes_id && !input.logical_key) {
     throw new Error("correct requires either 'supersedes_id' or 'logical_key'");
   }
 }
 
 function buildStoredMetadata(
-  input: RememberInput
+  input: CorrectInput
 ): { metadata: Record<string, unknown>; createdAt: number } {
   const base: Record<string, unknown> = input.metadata ? { ...input.metadata } : {};
   if (input.tags !== undefined) {
     base.tags = input.tags;
+  }
+  if (input.reason !== undefined) {
+    base.reason = input.reason;
+  }
+  if (input.source !== undefined) {
+    base.source = input.source;
   }
   const existingCreated = base.created_at;
   let createdAt: number;
@@ -266,7 +288,8 @@ class LocalMemoryStore implements MemoryStore {
     });
   }
 
-  async correct(input: RememberInput): Promise<RememberResult> {
+  async correct(input: CorrectInput): Promise<RememberResult> {
+    assertCorrectAllowed(this.config.allowCorrect);
     validateCorrectTarget(input);
     return this.remember(input);
   }
@@ -346,6 +369,7 @@ class LocalMemoryStore implements MemoryStore {
         metric: "cosine",
         embedding_provider: this.embedder.provider,
         data_dir: this.config.dataDir,
+        allow_correct: this.config.allowCorrect,
       };
     }
     const st = col.stats() as { count?: number; dimension?: number; metric?: string };
@@ -358,6 +382,7 @@ class LocalMemoryStore implements MemoryStore {
       metric: st.metric ?? "cosine",
       embedding_provider: this.embedder.provider,
       data_dir: this.config.dataDir,
+      allow_correct: this.config.allowCorrect,
     };
   }
 
@@ -457,7 +482,8 @@ class CloudMemoryStore implements MemoryStore {
     });
   }
 
-  async correct(input: RememberInput): Promise<RememberResult> {
+  async correct(input: CorrectInput): Promise<RememberResult> {
+    assertCorrectAllowed(this.config.allowCorrect);
     validateCorrectTarget(input);
     return this.remember(input);
   }
@@ -563,6 +589,7 @@ class CloudMemoryStore implements MemoryStore {
         embedding_provider: this.embedder.provider,
         sutra_url: this.config.sutraUrl,
         namespace: this.config.namespace,
+        allow_correct: this.config.allowCorrect,
       };
     } catch (err) {
       if (isHttp404(err)) {
@@ -576,6 +603,7 @@ class CloudMemoryStore implements MemoryStore {
           embedding_provider: this.embedder.provider,
           sutra_url: this.config.sutraUrl,
           namespace: this.config.namespace,
+          allow_correct: this.config.allowCorrect,
         };
       }
       throw err;

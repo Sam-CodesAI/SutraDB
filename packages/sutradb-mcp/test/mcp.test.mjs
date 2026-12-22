@@ -184,6 +184,7 @@ test("stdio JSON-RPC smoke lifecycle: initialize -> tools/list -> remember -> re
     assert.equal(st1Data.mode, "local");
     assert.equal(st1Data.exists, true);
     assert.equal(st1Data.count, 3);
+    assert.equal(st1Data.allow_correct, true);
 
     const recB2 = await client.request(8, "tools/call", {
       name: "recall",
@@ -501,9 +502,119 @@ test("config validation, SSRF blocks, and deterministic fallback vector invarian
   assert.equal(resolveCollectionName(undefined, "cloud", "t_abc_"), "t_abc_agent_memory");
   assert.equal(resolveCollectionName("t_abc_notes", "cloud", "t_abc"), "t_abc_notes");
 
+  assert.equal(resolveConfig({}).allowCorrect, true);
+  assert.equal(resolveConfig({ SUTRA_ALLOW_CORRECT: "1" }).allowCorrect, true);
+  assert.equal(resolveConfig({ SUTRA_ALLOW_CORRECT: "true" }).allowCorrect, true);
+  assert.equal(resolveConfig({ SUTRA_ALLOW_CORRECT: "0" }).allowCorrect, false);
+  assert.equal(resolveConfig({ SUTRA_ALLOW_CORRECT: "false" }).allowCorrect, false);
+  assert.throws(() => resolveConfig({ SUTRA_ALLOW_CORRECT: "maybe" }), /SUTRA_ALLOW_CORRECT/);
+
   const v = deterministicFallbackEmbed("Hybrid vector search!", 384);
   assert.equal(v.length, 384);
   assert.ok(v.every((x) => Number.isFinite(x)));
   const norm = Math.sqrt(v.reduce((acc, x) => acc + x * x, 0));
   assert.ok(Math.abs(norm - 1.0) < 1e-6);
+});
+
+test("correct safety guardrails: optional reason/source audit metadata and SUTRA_ALLOW_CORRECT=0 kill-switch", async () => {
+  const dataDir = makeTempDir("sutradb-mcp-guardrail-");
+  try {
+    // 1. Default enabled: stores optional reason + source metadata and rejects invalid source
+    const client = createMcpStdioClient({ SUTRA_DATA_DIR: dataDir });
+    await client.request(1, "initialize", { protocolVersion: "2024-11-05" });
+
+    const list = await client.request(2, "tools/list", {});
+    const correctTool = list.result.tools.find((t) => t.name === "correct");
+    assert.match(correctTool.description, /explicitly states/i);
+    assert.match(correctTool.description, /never overwrite/i);
+    assert.deepEqual(correctTool.inputSchema.properties.source.enum, [
+      "user_explicit",
+      "agent_inferred",
+    ]);
+
+    await client.request(3, "tools/call", {
+      name: "remember",
+      arguments: {
+        id: "rule_v1",
+        text: "Default package manager is npm",
+        logical_key: "pkg_mgr",
+      },
+    });
+
+    const badSource = await client.request(4, "tools/call", {
+      name: "correct",
+      arguments: {
+        text: "Default package manager is pnpm",
+        logical_key: "pkg_mgr",
+        source: "hallucinated",
+      },
+    });
+    assert.equal(badSource.result.isError, true);
+
+    const cor = await client.request(5, "tools/call", {
+      name: "correct",
+      arguments: {
+        id: "rule_v2",
+        text: "Default package manager is pnpm",
+        logical_key: "pkg_mgr",
+        reason: "User explicitly switched repo to pnpm",
+        source: "user_explicit",
+      },
+    });
+    assert.equal(cor.result.isError, false);
+
+    const rec = await client.request(6, "tools/call", {
+      name: "recall",
+      arguments: { query: "default package manager", top_k: 5 },
+    });
+    const recData = JSON.parse(rec.result.content[0].text);
+    const v2Hit = recData.results.find((h) => h.id === "rule_v2");
+    assert.ok(v2Hit);
+    assert.equal(v2Hit.metadata.reason, "User explicitly switched repo to pnpm");
+    assert.equal(v2Hit.metadata.source, "user_explicit");
+    assert.ok(recData.results.every((h) => h.id !== "rule_v1"));
+
+    assert.equal((await client.close()).code, 0);
+
+    // 2. Kill-switch enabled (SUTRA_ALLOW_CORRECT=0): refuses correct without mutating store
+    const lockedClient = createMcpStdioClient({
+      SUTRA_DATA_DIR: dataDir,
+      SUTRA_ALLOW_CORRECT: "0",
+    });
+    await lockedClient.request(1, "initialize", { protocolVersion: "2024-11-05" });
+
+    const lockedStatus = await lockedClient.request(2, "tools/call", {
+      name: "memory_status",
+      arguments: {},
+    });
+    const lockedStatusData = JSON.parse(lockedStatus.result.content[0].text);
+    assert.equal(lockedStatusData.allow_correct, false);
+    assert.equal(lockedStatusData.count, 1);
+
+    const blocked = await lockedClient.request(3, "tools/call", {
+      name: "correct",
+      arguments: {
+        id: "rule_v3",
+        text: "Default package manager is yarn",
+        logical_key: "pkg_mgr",
+        reason: "Agent guessed yarn",
+        source: "agent_inferred",
+      },
+    });
+    assert.equal(blocked.result.isError, true);
+    assert.match(blocked.result.content[0].text, /SUTRA_ALLOW_CORRECT=0/);
+    assert.match(blocked.result.content[0].text, /ask the user/i);
+
+    const afterBlocked = await lockedClient.request(4, "tools/call", {
+      name: "recall",
+      arguments: { query: "default package manager", top_k: 5 },
+    });
+    const afterData = JSON.parse(afterBlocked.result.content[0].text);
+    assert.equal(afterData.results[0].id, "rule_v2");
+    assert.ok(afterData.results.every((h) => h.id !== "rule_v3"));
+
+    assert.equal((await lockedClient.close()).code, 0);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 });

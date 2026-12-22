@@ -21,6 +21,7 @@ export interface McpConfig {
   defaultCollection: string;
   embedding: EmbeddingConfig;
   debug: boolean;
+  allowCorrect: boolean;
 }
 
 export const DEFAULT_COLLECTION = "agent_memory";
@@ -152,6 +153,19 @@ export function resolveEmbeddingConfig(env: NodeJS.ProcessEnv = process.env): Em
   };
 }
 
+function parseAllowCorrectEnv(raw: string | undefined): boolean {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized || normalized === "1" || normalized === "true") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false") {
+    return false;
+  }
+  throw new Error(
+    `Invalid SUTRA_ALLOW_CORRECT '${raw}': expected '1', 'true', '0', or 'false'`
+  );
+}
+
 export function resolveConfig(env: NodeJS.ProcessEnv = process.env): McpConfig {
   const rawUrl = env.SUTRA_URL?.trim() || "";
   const rawKey = env.SUTRA_API_KEY?.trim() || "";
@@ -184,6 +198,7 @@ export function resolveConfig(env: NodeJS.ProcessEnv = process.env): McpConfig {
     defaultCollection: defaultColRaw,
     embedding: resolveEmbeddingConfig(env),
     debug: env.SUTRADB_MCP_DEBUG === "1" || env.SUTRADB_MCP_DEBUG === "true",
+    allowCorrect: parseAllowCorrectEnv(env.SUTRA_ALLOW_CORRECT),
   };
 }
 

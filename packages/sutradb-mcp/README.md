@@ -2,7 +2,7 @@
 
 [![Sam-CodesAI/SutraDB MCP server](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB/badges/score.svg)](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB)
 
-Model Context Protocol (`stdio`) memory server (`sutradb-mcp@0.2.1`) for **SutraDB** — persistent **Hybrid Vector + BM25 + Time-Decay RRF** agent memory powered by `sutradb-core@^6.3.0`.
+Model Context Protocol (`stdio`) memory server (`sutradb-mcp@0.2.2`) for **SutraDB** — persistent **Hybrid Vector + BM25 + Time-Decay RRF** agent memory powered by `sutradb-core@^6.3.0`.
 
 - **Zero-Cost Local Mode (default):** Runs in-process via embedded `sutradb-core` (Rust + N-API), persisting memories to `SUTRA_DATA_DIR` (defaults to `~/.sutradb/mcp-memory`). Zero Docker, zero API keys, and zero external DB required.
 - **SutraDB Cloud Mode:** Set `SUTRA_URL` + `SUTRA_API_KEY` (and optional `SUTRA_NAMESPACE`) to switch seamlessly to your multi-tenant SutraDB Cloud workspace with Backblaze B2 / Cloudflare R2 durability.
@@ -16,14 +16,14 @@ Model Context Protocol (`stdio`) memory server (`sutradb-mcp@0.2.1`) for **Sutra
 | :--- | :--- |
 | `remember` | Stores `text`, optional `id`, `tags`, `metadata`, `collection` (`agent_memory`), optional `ttl_secs` (`expires_at`), `supersedes_id`, and `logical_key`, auto-stamping `created_at` epoch seconds. |
 | `recall` | Hybrid Dense + BM25 RRF search (`query`, `top_k`, optional `filter`, `recency_half_life_days` via native `time_decay`). |
-| `correct` | Atomically supersedes an outdated memory by `supersedes_id` or `logical_key` (with optional replacement `ttl_secs`) so stale facts never linger in recall. |
+| `correct` | Atomically supersedes an outdated memory by `supersedes_id` or `logical_key` (with optional `ttl_secs`, `reason`, and `source` audit fields). **Guardrail:** agents should only invoke `correct` when the user explicitly states a fact, rule, or preference changed. |
 | `forget` | Deletes a memory by `id` from the collection. |
-| `memory_status` | Reports active mode (`local` or `cloud`), resolved collection name, dimension, embedding provider, and document count. |
+| `memory_status` | Reports active mode (`local` or `cloud`), resolved collection name, dimension, embedding provider, `allow_correct` flag, and document count. |
 
 ### Native Memory Lifecycle (`ttl_secs`, `supersedes_id`, `logical_key`)
 
 - **Short-term / Ephemeral Memory (`ttl_secs`):** Pass `"ttl_secs": 3600` to `remember` to automatically expire scratchpad notes after 1 hour (`expires_at` enforced on query and reclaimed on compaction).
-- **Atomic Correction (`correct` / `supersedes_id` / `logical_key`):** Pass `"logical_key": "deploy_branch"` or `"supersedes_id": "<old_id>"` to `correct` (or `remember`) so updated preferences replace prior records atomically.
+- **Atomic Correction (`correct` / `supersedes_id` / `logical_key`):** Pass `"logical_key": "deploy_branch"` or `"supersedes_id": "<old_id>"` to `correct` (or `remember`) so updated preferences replace prior records atomically. On `correct`, only overwrite memories when the user explicitly states the fact/rule/preference changed; optionally pass `reason` (short explanation) and `source` (`"user_explicit"` or `"agent_inferred"`) for auditability. Set `SUTRA_ALLOW_CORRECT=0` (or `false`) to disable agent-initiated `correct` writes completely.
 
 ---
 
@@ -157,6 +157,7 @@ Model Context Protocol (`stdio`) memory server (`sutradb-mcp@0.2.1`) for **Sutra
 | `SUTRA_EMBEDDING_PROVIDER` | Auto | Force `gemini`, `openai`, or `fallback`. |
 | `SUTRA_EMBEDDING_DIM` | `384` / `768` / `1536` | Override embedding output dimensionality. |
 | `SUTRA_EMBEDDING_MODEL` | Provider default | Override Gemini or OpenAI embedding model ID. |
+| `SUTRA_ALLOW_CORRECT` | `1` | Set `0` or `false` to disable the `correct` tool and instruct agents to ask the user to update memories manually instead of overwriting them. |
 | `SUTRADB_MCP_DEBUG` | `0` | Set `1` for diagnostic logs on `stderr` (`stdout` remains strict JSON-RPC). |
 
 ---

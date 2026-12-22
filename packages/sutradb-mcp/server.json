@@ -9,14 +9,14 @@
     "id": "1366473951",
     "subfolder": "packages/sutradb-mcp"
   },
-  "version": "0.2.1",
+  "version": "0.2.2",
   "websiteUrl": "https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp#readme",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "sutradb-mcp",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
