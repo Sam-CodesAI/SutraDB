@@ -5,6 +5,7 @@ import { VerifyEmailClient } from "@/components/VerifyEmailClient";
 
 export const metadata = {
   title: "Verify Email",
+  robots: { index: false, follow: false },
 };
 
 export default function VerifyEmailPage() {

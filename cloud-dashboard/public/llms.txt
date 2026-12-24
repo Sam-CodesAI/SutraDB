@@ -1,0 +1,43 @@
+# SutraDB
+
+> SutraDB is an open-source (MIT) embedded Rust hybrid vector + BM25 + time-decay memory engine and MCP server built for AI agents. It is unrelated to enterprise SQL databases.
+
+## Current Versions
+- Engine & SDKs (`sutradb-core`): `6.3.0` (MIT License)
+- MCP Server (`sutradb-mcp`): `0.2.2` (Glama Rated A)
+- Cloud Control Plane: `https://sutradb-cloud.vercel.app`
+
+## Install
+- MCP server (zero Docker, zero API keys over stdio): `npx -y sutradb-mcp`
+- Python SDK (PyPI): `pip install sutradb-core==6.3.0`
+- Node.js / TypeScript SDK (npm): `npm i sutradb-core@6.3.0`
+- Rust crate / server binary (crates.io): `cargo add sutradb-core --no-default-features`
+
+## Core Capabilities
+- Hybrid retrieval fusing Dense HNSW / SQ8 / 1-Bit BQ / PQ vectors with native BM25, WAND sparse, and ColBERT MaxSim via Time-Decay RRF.
+- Agent memory lifecycle: native TTL (`ttl_secs` / `expires_at`), atomic superseding (`correct()` / `supersedes_id` / `logical_key`), and MCP safety guardrails (explicit-user instruction, optional `reason` and `source` audit fields, `SUTRA_ALLOW_CORRECT=0` kill-switch).
+- Durability: binary `SWB2` LSN WAL + immutable mmap LSM segments (`MANIFEST.json` v6) + versioned CRC32 tombstones + optional Cloudflare R2 / Backblaze B2 object-storage sync (`--features cloud-r2`).
+- Local-to-cloud parity: run embedded at $0 locally or switch to multi-tenant SutraDB Cloud with `SUTRA_URL` + `SUTRA_API_KEY`.
+
+## Verified Benchmarks (v6.3.0)
+- Source: `benches/reproducible/results.json` (commit `1c3ce55`, `2026-12-20T15:52:49Z`, `seed=42`, 2-vCPU `AMD EPYC 7763`, AVX2/FMA, `7.76 GiB` RAM, Python `3.14.2`, Cosine, `M=16`, `ef_construction=100`, `ef_search=128`).
+- Transport note: SutraDB and ChromaDB execute in-process (embedded); Qdrant runs in a Docker container on `localhost` gRPC (~0.3–1.0 ms loopback RPC overhead).
+- `50,000 × 768d` FP32 HNSW (SutraDB `6.3.0`, embedded): `0.379 ms` unfiltered P50 (`100.00%` R@10), `0.181 ms` 1%-filtered (`100.00%`), `0.377 ms` 5%-filtered (`100.00%`, 62.3× faster than `v6.2.0` at `23.496 ms`), `21.94 s` ingest+build, `53.3 ms` cold open + 1st query.
+- `50,000 × 768d` 1-Bit BQ (SutraDB `6.3.0`, embedded): `0.353 ms` 5%-filtered (`92.90%` R@10), `0.175 ms` 1%-filtered (`100.00%`), `2.67 s` ingest+build, `4.6 MiB` heap BQ (+ mmap FP32), `42.7 ms` cold restart.
+- `50,000 × 768d` ChromaDB `1.5.9` (embedded): `1.935 ms` unfiltered (`100.00%`), `31.295 ms` 1%-filtered (`99.60%`), `29.040 ms` 5%-filtered (`99.80%`), `40.06 s` ingest+build, `312.6 ms` cold restart.
+- `50,000 × 768d` Qdrant `v1.20.4` (Docker localhost gRPC): `1.195 ms` unfiltered (`100.00%`), `0.968 ms` 1%-filtered (`100.00%`), `1.266 ms` 5%-filtered (`100.00%`), `33.66 s` ingest+build, `881.8 ms` cold restart.
+- `2,500 × 384d` Hybrid Agent Memory: SutraDB Hybrid (`alpha=0.25`) `100.0%` Hit@1 / `100.0%` Recall@5 (`0.339 ms` P50); equal weights `98.0%` Hit@1 / `100.0%` Recall@5 (`0.315 ms` P50); dense-only baselines (SutraDB / ChromaDB / Qdrant) `20.0%` Hit@1 / `48.0%` Recall@5.
+
+## Honest Limitations
+- Designed primarily for single-node embedded or single-VPS + object-storage deployments (not hyperscale 100M+ globally sharded clusters).
+- Node.js N-API prebuilds (`sutradb-core`) target `glibc` (`linux-*-gnu`); containerized `sutradb-mcp` must use `node:22-slim`, not `node:22-alpine` (`musl`).
+- `sutradb-server` serves plain HTTP/gRPC by design; public self-hosted deployments must sit behind a TLS-terminating reverse proxy (Caddy, Nginx, Cloudflare, or Render) and set `SUTRA_BEHIND_TLS_PROXY=1`.
+
+## Official Links
+- GitHub Repository: https://github.com/Sam-CodesAI/SutraDB
+- Documentation: https://sutradb-cloud.vercel.app/docs
+- SutraDB Cloud: https://sutradb-cloud.vercel.app
+- Reproducible Benchmarks: https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/reproducible/RESULTS.md
+- MCP Directory (Glama): https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB
+- MCP Package (npm): https://www.npmjs.com/package/sutradb-mcp
+- Live Playground: https://sutradb-playground.onrender.com

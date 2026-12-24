@@ -5,6 +5,22 @@ export const metadata = {
   title: "Terms of Service",
   description:
     "SutraDB Cloud Terms of Service covering customer data ownership, acceptable use, Hobby tier limits, liability, and governing law.",
+  alternates: {
+    canonical: "https://sutradb-cloud.vercel.app/terms",
+  },
+  openGraph: {
+    title: "Terms of Service · SutraDB Cloud",
+    description:
+      "Customer data ownership, acceptable use, Hobby tier limits, and governing law.",
+    url: "https://sutradb-cloud.vercel.app/terms",
+    siteName: "SutraDB Cloud",
+    type: "website",
+  },
+  twitter: {
+    card: "summary",
+    title: "Terms of Service · SutraDB Cloud",
+    description: "Terms governing SutraDB Cloud and hosted API endpoints.",
+  },
 };
 
 export default function TermsPage() {

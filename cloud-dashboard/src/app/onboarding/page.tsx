@@ -7,6 +7,7 @@ import { getAuthenticatedProfile } from "@/lib/supabase/server";
 
 export const metadata = {
   title: "Workspace Onboarding",
+  robots: { index: false, follow: false },
 };
 
 async function OnboardingGate() {

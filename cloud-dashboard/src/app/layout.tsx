@@ -16,27 +16,30 @@ const jetbrainsMono = JetBrains_Mono({
   display: "swap",
 });
 
+const googleVerification = process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION;
+
 export const metadata: Metadata = {
   metadataBase: new URL("https://sutradb-cloud.vercel.app"),
   title: {
-    default: "SutraDB Cloud — Memory Infrastructure for AI Applications",
-    template: "%s · SutraDB Cloud",
+    default: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
+    template: "%s · SutraDB",
   },
   description:
-    "Hybrid vector and BM25 retrieval, time-aware ranking, and durable agent memory—0.197 ms 1%-filtered and 0.372 ms 5%-filtered on 50K × 768d, local or managed cloud.",
+    "SutraDB is an open-source (MIT) embedded Rust hybrid vector + BM25 + time-decay memory engine and MCP server for AI agents (Python, Node, Rust). 0.181 ms 1%-filtered and 0.377 ms 5%-filtered on 50K × 768d, zero Docker locally or managed cloud.",
   openGraph: {
-    title: "SutraDB Cloud — Memory Infrastructure for AI Applications",
+    title: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "Provision an isolated namespace in seconds. Sub-millisecond filtered hybrid search backed by Rust SIMD, TTL/superseding, and Cloudflare R2 durability.",
+      "Embedded Rust hybrid vector + BM25 + time-decay memory engine for AI agents (unrelated to enterprise SQL DBs). Run npx -y sutradb-mcp locally at $0 or on SutraDB Cloud.",
     siteName: "SutraDB Cloud",
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
-    title: "SutraDB Cloud — Memory Infrastructure for AI Applications",
+    title: "SutraDB — AI Agent Memory, Rust Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "0.372 ms 5%-filtered hybrid retrieval, 100% Hybrid Hit@1, Time-Decay RRF, and Cloudflare R2 durability.",
+      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, Time-Decay RRF, atomic correct() + TTL, and npx -y sutradb-mcp (0.2.2).",
   },
+  verification: googleVerification ? { google: googleVerification } : undefined,
 };
 
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('sutra-theme')||'dark';var r=t==='system'?(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):t;var h=document.documentElement;if(r==='light'){h.classList.remove('dark');h.classList.add('light');}else{h.classList.remove('light');h.classList.add('dark');}}catch(e){}})();`;

@@ -5,6 +5,7 @@ import { SutraLoader } from "@/components/SutraLogo";
 
 export const metadata = {
   title: "Two-Factor Verification",
+  robots: { index: false, follow: false },
 };
 
 export default function MfaVerifyPage() {

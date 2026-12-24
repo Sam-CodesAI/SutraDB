@@ -1,9 +1,14 @@
+import type { Metadata } from "next";
 import { Suspense, type ReactNode } from "react";
 import { redirect } from "next/navigation";
 import { DashboardShell } from "@/components/DashboardShell";
 import { SutraLoader } from "@/components/SutraLogo";
 import { getAuthenticatedProfile } from "@/lib/supabase/server";
 import { getSutraPublicUrl } from "@/lib/sutradb";
+
+export const metadata: Metadata = {
+  robots: { index: false, follow: false },
+};
 
 function DashboardShellSkeleton() {
   return (

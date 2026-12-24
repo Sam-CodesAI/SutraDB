@@ -4,9 +4,28 @@ import { MarketingFooter, MarketingHeader } from "@/components/marketing";
 import { CodeBlock, Eyebrow, StatusPill } from "@/components/ui";
 
 export const metadata = {
-  title: "Documentation",
+  title: "Documentation — Embedded Rust Hybrid Vector DB & MCP Server",
   description:
-    "SutraDB Cloud v6.3 developer documentation: Python, Node.js, sutradb-mcp, 1-line Embedder, Time-Decay RRF, TTL/superseding, self-hosting TLS, and AI Agent SKILL.md template.",
+    "SutraDB v6.3.0 & sutradb-mcp@0.2.2 documentation: Python, Node.js, Rust, MCP Server setup, 1-line Embedder, Time-Decay RRF, TTL/superseding, SUTRA_ALLOW_CORRECT, and self-hosting TLS.",
+  alternates: {
+    canonical: "https://sutradb-cloud.vercel.app/docs",
+  },
+  openGraph: {
+    title: "SutraDB Documentation — Hybrid Vector + BM25 DB & MCP Server",
+    description:
+      "Install guides, API reference, MCP safety guardrails (SUTRA_ALLOW_CORRECT), and self-hosting TLS setup for SutraDB v6.3.0.",
+    url: "https://sutradb-cloud.vercel.app/docs",
+    siteName: "SutraDB Cloud",
+    type: "website",
+    images: ["/opengraph-image"],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "SutraDB Documentation — Hybrid Vector + BM25 DB & MCP Server",
+    description:
+      "Quickstarts for Python, Node.js, Rust, and sutradb-mcp@0.2.2 (Glama Rated A) with zero Docker.",
+    images: ["/opengraph-image"],
+  },
 };
 
 const INSTALL_CMD = `# Python SDK (PyPI)

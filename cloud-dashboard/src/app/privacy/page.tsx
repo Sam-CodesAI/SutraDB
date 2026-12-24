@@ -6,6 +6,22 @@ export const metadata = {
   title: "Privacy Policy",
   description:
     "SutraDB Cloud Privacy Policy covering account metadata, storage locations, sub-processors, and our Zero AI Model Training Pledge.",
+  alternates: {
+    canonical: "https://sutradb-cloud.vercel.app/privacy",
+  },
+  openGraph: {
+    title: "Privacy Policy · SutraDB Cloud",
+    description:
+      "Account metadata, tenant isolation, storage locations, and Zero AI Model Training Pledge.",
+    url: "https://sutradb-cloud.vercel.app/privacy",
+    siteName: "SutraDB Cloud",
+    type: "website",
+  },
+  twitter: {
+    card: "summary",
+    title: "Privacy Policy · SutraDB Cloud",
+    description: "Zero AI Model Training Pledge and tenant isolation details.",
+  },
 };
 
 export default function PrivacyPage() {

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { LandingFaq } from "@/components/LandingFaq";
 import { LandingQuickstart } from "@/components/LandingQuickstart";
+import { FAQ_ITEMS } from "@/data/faq";
 import {
   BenchmarkExplorer,
   HeroSpatialStage,
@@ -41,10 +42,64 @@ import {
 } from "@/components/ui";
 
 export const metadata = {
+  title: {
+    absolute: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
+  },
+  description:
+    "Persistent AI agent memory powered by an embedded Rust hybrid vector + BM25 + time-decay engine (v6.3.0) and MCP server (sutradb-mcp@0.2.2). 0.377 ms 5%-filtered at 100% R@10 on 50K × 768d.",
+  alternates: {
+    canonical: "https://sutradb-cloud.vercel.app",
+  },
   openGraph: {
+    title: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
+    description:
+      "Run npx -y sutradb-mcp locally at $0 or on SutraDB Cloud with isolated tenant namespaces, TTL, atomic correct(), and R2/B2 durability.",
     url: "https://sutradb-cloud.vercel.app",
+    siteName: "SutraDB Cloud",
+    type: "website",
     images: ["/opengraph-image"],
   },
+  twitter: {
+    card: "summary_large_image",
+    title: "SutraDB — AI Agent Memory & Rust Hybrid Vector + BM25 MCP Server",
+    description:
+      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, native TTL/superseding, and sutradb-mcp@0.2.2.",
+    images: ["/opengraph-image"],
+  },
+};
+
+const SOFTWARE_APP_JSON_LD = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "SutraDB",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: "Linux, macOS, Windows",
+  softwareVersion: "6.3.0",
+  license: "https://opensource.org/licenses/MIT",
+  url: "https://sutradb-cloud.vercel.app",
+  downloadUrl: "https://pypi.org/project/sutradb-core/",
+  description:
+    "Open-source embedded Rust hybrid vector + BM25 + time-decay memory engine and MCP server for AI agents (Python, Node.js, Rust).",
+  sameAs: [
+    "https://github.com/Sam-CodesAI/SutraDB",
+    "https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB",
+    "https://www.npmjs.com/package/sutradb-mcp",
+    "https://pypi.org/project/sutradb-core/",
+    "https://crates.io/crates/sutradb-core",
+  ],
+};
+
+const FAQ_JSON_LD = {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  mainEntity: FAQ_ITEMS.map((item) => ({
+    "@type": "Question",
+    name: item.question,
+    acceptedAnswer: {
+      "@type": "Answer",
+      text: item.answer,
+    },
+  })),
 };
 
 const PLAYGROUND_URL = "https://sutradb-playground.onrender.com";
@@ -78,7 +133,7 @@ const WAYS_TO_BUILD = [
     title: "Drop-in memory for coding agents",
     description:
       "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp for remember, recall, correct, and forget tools locally or on Cloud.",
-    meta: "sutradb-mcp@0.2.1 · Glama Rated A",
+    meta: "sutradb-mcp@0.2.2 · Glama Rated A",
   },
 ];
 
@@ -693,6 +748,18 @@ export default function LandingPage() {
       </main>
 
       <MarketingFooter />
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(SOFTWARE_APP_JSON_LD).replace(/</g, "\\u003c"),
+        }}
+      />
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(FAQ_JSON_LD).replace(/</g, "\\u003c"),
+        }}
+      />
     </div>
   );
 }
