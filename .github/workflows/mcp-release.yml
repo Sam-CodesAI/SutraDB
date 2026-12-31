@@ -1,0 +1,75 @@
+name: MCP Server Build & Publish (sutradb-mcp)
+
+on:
+  push:
+    tags:
+      - 'mcp-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and test without publishing to npm'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Test & Publish sutradb-mcp
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install, Typecheck, Build & Test
+        working-directory: packages/sutradb-mcp
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Verify Package Contents
+        working-directory: packages/sutradb-mcp
+        run: npm pack --dry-run
+
+      - name: Publish sutradb-mcp to npm (if NPM_TOKEN configured)
+        if: (startsWith(github.ref, 'refs/tags/mcp-v') || github.event_name == 'workflow_dispatch') && (github.event.inputs.dry_run != 'true')
+        working-directory: packages/sutradb-mcp
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npm publish."
+            exit 0
+          fi
+
+          log=$(mktemp)
+          set +e
+          npm publish --access public 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            rm -f "$log"
+            exit 0
+          fi
+
+          if grep -qE "E_STAGE_REQUIRED|npm stage publish" "$log"; then
+            echo "::notice::Registry requested staged publishing for sutradb-mcp; running npm stage publish."
+            npm stage publish --access public
+            echo "### Staged npm Package (Approve via 2FA)" >> "$GITHUB_STEP_SUMMARY"
+            npm stage list | tee -a "$GITHUB_STEP_SUMMARY" || true
+            rm -f "$log"
+            exit 0
+          fi
+
+          rm -f "$log"
+          exit "$rc"
