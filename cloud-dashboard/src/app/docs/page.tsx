@@ -6,7 +6,7 @@ import { CodeBlock, Eyebrow, StatusPill } from "@/components/ui";
 export const metadata = {
   title: "Documentation — Embedded Rust Hybrid Vector DB & MCP Server",
   description:
-    "SutraDB v6.3.0 & sutradb-mcp@0.2.2 documentation: Python, Node.js, Rust, MCP Server setup, 1-line Embedder, Time-Decay RRF, TTL/superseding, SUTRA_ALLOW_CORRECT, and self-hosting TLS.",
+    "SutraDB v6.3.0 & sutradb-mcp@0.2.3 documentation: Python, Node.js, Rust, MCP Server setup, 1-line Embedder, Time-Decay RRF, TTL/superseding, SUTRA_ALLOW_CORRECT, and self-hosting TLS.",
   alternates: {
     canonical: "https://sutradb-cloud.vercel.app/docs",
   },
@@ -23,7 +23,7 @@ export const metadata = {
     card: "summary_large_image",
     title: "SutraDB Documentation — Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "Quickstarts for Python, Node.js, Rust, and sutradb-mcp@0.2.2 (Glama Rated A) with zero Docker.",
+      "Quickstarts for Python, Node.js, Rust, and sutradb-mcp@0.2.3 (Glama Rated A) with zero Docker.",
     images: ["/opengraph-image"],
   },
 };
@@ -227,23 +227,23 @@ const CADDYFILE_EXAMPLE = `api.example.com {
 const BENCHMARK_ROWS = [
   {
     workload: "5%-Filtered FP32 HNSW (50K × 768d)",
-    sutra: "0.372 ms P50 (0.428 ms P99, 100.00% R@10)",
-    note: "63.2× faster than v6.2.0 (23.496 ms) · vs. ChromaDB 29.655 ms, Qdrant 1.469 ms",
+    sutra: "0.377 ms P50 (0.545 ms P99, 100.00% R@10)",
+    note: "62.3× faster than v6.2.0 (23.496 ms) · vs. ChromaDB 29.040 ms, Qdrant 1.266 ms",
   },
   {
     workload: "1%-Filtered FP32 HNSW (50K × 768d)",
-    sutra: "0.197 ms P50 (100.00% R@10)",
-    note: "vs. ChromaDB 32.204 ms (99.60%) & Qdrant Docker 1.221 ms (100.00%)",
+    sutra: "0.181 ms P50 (100.00% R@10)",
+    note: "vs. ChromaDB 31.295 ms (99.60%) & Qdrant Docker 0.968 ms (100.00%)",
   },
   {
     workload: "Hybrid Agent Memory (2.5K × 384d)",
-    sutra: "100.0% Hit@1 / 100.0% R@5 (0.356 ms)",
+    sutra: "100.0% Hit@1 / 100.0% R@5 (0.339 ms)",
     note: "alpha=0.25 · vs. 20.0% Hit@1 / 48.0% R@5 dense-only baselines",
   },
   {
     workload: "Cold Open + 1st Query (50K × 768d)",
-    sutra: "55.5 ms FP32 / 49.4 ms 1-Bit BQ",
-    note: "194.5 MiB FP32 / 142.4 MiB BQ (4.6 MiB heap) · vs. ChromaDB 321.2 ms, Qdrant 914.2 ms",
+    sutra: "53.3 ms FP32 / 42.7 ms 1-Bit BQ",
+    note: "194.2 MiB FP32 / 142.2 MiB BQ (4.6 MiB heap) · vs. ChromaDB 312.6 ms, Qdrant 881.8 ms",
   },
 ];
 
@@ -354,7 +354,7 @@ export default function DocsPage() {
               </a>
             </div>
             <h2 className="mt-1.5 text-xl font-semibold tracking-tight text-[var(--text)]">
-              Official MCP Server (<code className="font-mono text-[var(--brand)]">sutradb-mcp@0.2.1</code>)
+              Official MCP Server (<code className="font-mono text-[var(--brand)]">sutradb-mcp@0.2.3</code>)
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
               Run <code className="font-mono text-[var(--text)]">npx -y sutradb-mcp</code> in Claude

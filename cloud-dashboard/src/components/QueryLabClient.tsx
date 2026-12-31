@@ -123,8 +123,8 @@ function ResultScoreCards({ results }: { results: QueryLabResultItem[] }) {
       <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center text-xs text-[var(--text-secondary)]">
         <p className="font-mono text-[var(--text)]">0 matching documents</p>
         <p className="mt-1 max-w-sm">
-          Try relaxing your ISO-8601 date filter, adjusting your text query, or seeding the 5
-          sample documents first.
+          Try relaxing your ISO-8601 date filter, adjusting your text query, or seeding the 7
+          sample documents (6 active after 1 supersede) first.
         </p>
       </div>
     );

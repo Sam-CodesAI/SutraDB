@@ -296,7 +296,7 @@ export function CollectionsClient() {
             title="No collections yet"
             description={
               <>
-                Create a collection with WAL persistence enabled or seed 5 sample docs inside{" "}
+                Create a collection with WAL persistence enabled or seed 7 sample docs (6 active) inside{" "}
                 <Link href="/dashboard/playground" className="text-[var(--brand)] underline">
                   Query Lab
                 </Link>

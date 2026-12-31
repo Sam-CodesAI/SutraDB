@@ -605,15 +605,54 @@ test("correct safety guardrails: optional reason/source audit metadata and SUTRA
     assert.match(blocked.result.content[0].text, /SUTRA_ALLOW_CORRECT=0/);
     assert.match(blocked.result.content[0].text, /ask the user/i);
 
-    const afterBlocked = await lockedClient.request(4, "tools/call", {
+    const blockedRememberLogical = await lockedClient.request(4, "tools/call", {
+      name: "remember",
+      arguments: {
+        id: "rule_v4",
+        text: "Bypass via logical_key",
+        logical_key: "pkg_mgr",
+      },
+    });
+    assert.equal(blockedRememberLogical.result.isError, true);
+    assert.match(blockedRememberLogical.result.content[0].text, /SUTRA_ALLOW_CORRECT=0/);
+
+    const blockedRememberSupersedes = await lockedClient.request(5, "tools/call", {
+      name: "remember",
+      arguments: {
+        id: "rule_v5",
+        text: "Bypass via supersedes_id",
+        supersedes_id: "rule_v2",
+      },
+    });
+    assert.equal(blockedRememberSupersedes.result.isError, true);
+    assert.match(blockedRememberSupersedes.result.content[0].text, /SUTRA_ALLOW_CORRECT=0/);
+
+    const afterBlocked = await lockedClient.request(6, "tools/call", {
       name: "recall",
       arguments: { query: "default package manager", top_k: 5 },
     });
     const afterData = JSON.parse(afterBlocked.result.content[0].text);
     assert.equal(afterData.results[0].id, "rule_v2");
-    assert.ok(afterData.results.every((h) => h.id !== "rule_v3"));
+    assert.ok(afterData.results.every((h) => !["rule_v3", "rule_v4", "rule_v5"].includes(h.id)));
 
     assert.equal((await lockedClient.close()).code, 0);
+
+    // 3. Cloud store also rejects remember bypass before issuing any network request
+    const lockedCloudCfg = resolveConfig({
+      SUTRA_URL: "http://127.0.0.1:9",
+      SUTRA_API_KEY: "sk_test_locked",
+      SUTRA_ALLOW_CORRECT: "0",
+    });
+    const lockedCloudStore = createMemoryStore(lockedCloudCfg);
+    await assert.rejects(
+      () => lockedCloudStore.remember({ text: "bypass cloud logical", logical_key: "pkg_mgr" }),
+      /SUTRA_ALLOW_CORRECT=0/
+    );
+    await assert.rejects(
+      () => lockedCloudStore.remember({ text: "bypass cloud supersede", supersedes_id: "rule_v2" }),
+      /SUTRA_ALLOW_CORRECT=0/
+    );
+    await lockedCloudStore.close();
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

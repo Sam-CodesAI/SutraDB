@@ -60,8 +60,8 @@ export default function PrivacyPage() {
             <ul className="list-disc pl-5 space-y-2">
               <li>
                 <strong className="text-[var(--text)]">Account &amp; Authentication Data:</strong>{" "}
-                When you sign in via GitHub OAuth through Supabase Auth, we store your GitHub
-                username, avatar URL, generated{" "}
+                When you sign in via GitHub OAuth, Google OAuth, or Email/Password (+ OTP) through
+                Supabase Auth, we store your account handle or email, avatar URL, generated{" "}
                 <code className="font-mono text-[var(--brand)]">tenant_namespace</code>, plan tier,
                 and quota limits.
               </li>
@@ -98,7 +98,8 @@ export default function PrivacyPage() {
               Security (RLS) scoped strictly to <code className="font-mono">auth.uid()</code>.
               Vector collections run on a dedicated cloud VPS running{" "}
               <code className="font-mono">sutradb-server v6.3</code> with durable LSM segment, SWB2
-              WAL, and CRC32 tombstone snapshots synced to Cloudflare R2 object storage.
+              WAL, and CRC32 tombstone snapshots synced to S3-compatible object storage (Cloudflare
+              R2 or Backblaze B2).
             </p>
           </section>
 
@@ -122,13 +123,17 @@ export default function PrivacyPage() {
                   <tr>
                     <td className="px-4 py-2.5 font-medium text-[var(--text)]">Supabase</td>
                     <td className="px-4 py-2.5">
-                      GitHub OAuth session management and Postgres control-plane storage (ap-south-1)
+                      GitHub OAuth, Google OAuth, and Email/OTP session management plus Postgres
+                      control-plane storage (ap-south-1)
                     </td>
                   </tr>
                   <tr>
-                    <td className="px-4 py-2.5 font-medium text-[var(--text)]">Cloudflare</td>
+                    <td className="px-4 py-2.5 font-medium text-[var(--text)]">
+                      Cloudflare / Backblaze
+                    </td>
                     <td className="px-4 py-2.5">
-                      Cloudflare R2 durable object backups for LSM segments and rotated WAL files
+                      Cloudflare R2 or Backblaze B2 durable object backups for LSM segments and
+                      rotated WAL files
                     </td>
                   </tr>
                 </tbody>
@@ -144,9 +149,9 @@ export default function PrivacyPage() {
               You may revoke API keys or delete any collection immediately from your SutraDB Cloud
               dashboard (<code className="font-mono">/dashboard/collections</code> and{" "}
               <code className="font-mono">/dashboard/keys</code>). Deleting a collection removes
-              local <code className="font-mono">.lsm</code> segments, WALs, and scheduled R2 objects
-              after the manifest garbage-collection window. To request complete account erasure
-              across Supabase and R2 backups, email{" "}
+              local <code className="font-mono">.lsm</code> segments, WALs, and scheduled object
+              storage backups (R2 / B2) after the manifest garbage-collection window. To request
+              complete account erasure across Supabase and R2 / B2 backups, email{" "}
               <a
                 href="mailto:samarthknimangre@gmail.com"
                 className="text-[var(--brand)] hover:underline"

@@ -7,7 +7,7 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     question: "What is SutraDB?",
     answer:
-      "SutraDB is an open-source (MIT) embedded Rust hybrid vector and BM25 database built for AI agent memory and MCP workflows—unrelated to enterprise SQL databases. It ships native Python, Node.js, and Rust SDKs (sutradb-core v6.3.0), an official MCP server (sutradb-mcp@0.2.2, Glama Rated A), and a managed multi-tenant control plane at SutraDB Cloud.",
+      "SutraDB is an open-source (MIT) embedded Rust hybrid vector and BM25 database built for AI agent memory and MCP workflows—unrelated to enterprise SQL databases. It ships native Python, Node.js, and Rust SDKs (sutradb-core v6.3.0), an official MCP server (sutradb-mcp@0.2.3, Glama Rated A), and a managed multi-tenant control plane at SutraDB Cloud.",
   },
   {
     question: "How fast is SutraDB v6.3.0 filtered vector search vs. ChromaDB and Qdrant?",
@@ -27,6 +27,6 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     question: "How does correct() prevent coding agents from overwriting true memories?",
     answer:
-      "In sutradb-mcp@0.2.2, the correct tool instructs agents to overwrite an existing memory only when the user explicitly states a fact, rule, or preference has changed—never on a guess. It also records optional reason and source ('user_explicit' or 'agent_inferred') audit metadata, and setting SUTRA_ALLOW_CORRECT=0 disables agent-initiated overwrites completely while reporting allow_correct: false in memory_status.",
+      "In sutradb-mcp@0.2.3, the correct tool instructs agents to overwrite an existing memory only when the user explicitly states a fact, rule, or preference has changed—never on a guess. It also records optional reason and source ('user_explicit' or 'agent_inferred') audit metadata, and setting SUTRA_ALLOW_CORRECT=0 disables agent-initiated overwrites completely while reporting allow_correct: false in memory_status.",
   },
 ];

@@ -5133,8 +5133,22 @@ impl NativeCollection {
         };
         let replaced_set: HashSet<u64> = replaced_ids.iter().copied().collect();
 
+        // Abort stale compaction commits if another compaction/save already replaced any source segment.
+        if let Some(ref cur_manifest) = self.lsm_manifest {
+            let all_present = replaced_ids
+                .iter()
+                .all(|rid| cur_manifest.segments.iter().any(|m| m.segment_id == *rid));
+            if !all_present {
+                if let Some((ref new_seg, _)) = built {
+                    let _ = std::fs::remove_dir_all(&new_seg.dir);
+                }
+                return Ok(0);
+            }
+        }
+
         // Mark any post-snapshot deletes/overwrites on `new_seg` BEFORE persisting manifest or swapping state
         let mut surviving_locs: Vec<(String, usize)> = Vec::new();
+        let mut built = built;
         if let Some((ref new_seg, _)) = built {
             let mut post_tombstones: Vec<usize> = Vec::new();
             for (local_idx, id) in new_seg.ids.iter().enumerate() {
@@ -5147,7 +5161,12 @@ impl NativeCollection {
                     }
                 }
             }
-            if !post_tombstones.is_empty() {
+            if surviving_locs.is_empty() {
+                // Every doc from the compacted segment was deleted/superseded since snapshot;
+                // drop it instead of committing a 100%-tombstoned zombie segment.
+                let _ = std::fs::remove_dir_all(&new_seg.dir);
+                built = None;
+            } else if !post_tombstones.is_empty() {
                 new_seg.mark_tombstones_batch(&post_tombstones)?;
             }
         }
@@ -5360,8 +5379,12 @@ impl NativeCollection {
                 }
             }
             self.storage_path = Some(p.clone());
-            self.flush_memtable_to_segment()?;
-            let _ = self.compact_segments(None)?;
+            self.flush_memtable_to_segment_internal(false)?;
+            if let Some(_flight_guard) =
+                CompactionFlightGuard::try_acquire(&self.compaction_in_flight)
+            {
+                let _ = self.compact_segments(None)?;
+            }
             self.sync_manifest_disk()?;
             let mpath = manifest_path_for(&new_lsm);
             return Ok(std::fs::metadata(&mpath).map(|m| m.len()).unwrap_or(0));
@@ -6676,5 +6699,71 @@ mod tests {
         assert!(err.is_err());
         assert!(col.get_document_by_id("v3_a").is_some());
         assert!(col.get_document_by_id("v4_bad").is_none());
+    }
+
+    #[test]
+    fn test_commit_segment_compaction_aborts_stale_and_drops_zombie() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sp = tmp.path().join("zombie_race.sutra");
+        let mut col = NativeCollection::with_options(
+            "zombie_race".into(),
+            4,
+            Metric::Cosine,
+            Some(sp),
+            Some(true),
+            crate::bm25::Analyzer::default(),
+        )
+        .unwrap();
+        col.insert(
+            vec![
+                NativeDocument {
+                    id: "d1".into(),
+                    text: "hello world".into(),
+                    metadata: serde_json::json!({}),
+                    namespace: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "d_tmp".into(),
+                    text: "temp tombstone".into(),
+                    metadata: serde_json::json!({}),
+                    namespace: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        )
+        .unwrap();
+        col.flush_memtable_to_segment_internal(false).unwrap();
+        col.delete(&["d_tmp".to_string()]).unwrap();
+        let orig_seg_id = col.lsm_manifest.as_ref().unwrap().segments[0].segment_id;
+
+        // Build a synthetic candidate segment simulating an off-lock background compaction output.
+        let plan = col.prepare_segment_compaction(Some(0.0)).unwrap();
+        let out = NativeCollection::execute_segment_compaction(plan).unwrap();
+        let built_dir = out.built.as_ref().unwrap().0.dir.clone();
+        assert!(built_dir.exists());
+
+        // Case 1: Stale replaced_ids (save/compaction already replaced source segment).
+        let stale_committed = col.commit_segment_compaction(out.built, &[orig_seg_id + 999]).unwrap();
+        assert_eq!(stale_committed, 0);
+        assert!(!built_dir.exists(), "stale candidate dir must be cleaned up");
+        assert_eq!(col.lsm_manifest.as_ref().unwrap().segments.len(), 1);
+        assert_eq!(col.count(), 1);
+
+        // Case 2: All live docs deleted post-snapshot before commit => drop candidate instead of committing zombie segment.
+        let plan2 = col.prepare_segment_compaction(Some(0.0)).unwrap();
+        let out2 = NativeCollection::execute_segment_compaction(plan2).unwrap();
+        let built_dir2 = out2.built.as_ref().unwrap().0.dir.clone();
+        col.delete(&["d1".to_string()]).unwrap();
+        let _ = col.commit_segment_compaction(out2.built, &out2.replaced_ids).unwrap();
+        assert!(!built_dir2.exists(), "100%-tombstoned zombie segment dir must be removed");
+        assert!(
+            col.lsm_manifest.as_ref().unwrap().segments.is_empty(),
+            "no zombie segment should remain in MANIFEST.json"
+        );
+        assert_eq!(col.count(), 0);
     }
 }

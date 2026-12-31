@@ -247,3 +247,21 @@ def test_client_delete_single_str_wraps_as_list():
     client.delete("notes", ["a", "b"])
     assert calls[0] == ("DELETE", "/collections/notes/documents", {"ids": ["doc-123"]})
     assert calls[1] == ("DELETE", "/collections/notes/documents", {"ids": ["a", "b"]})
+
+
+def test_filter_regex_validation_path():
+    from sutradb import filters as f
+
+    assert hasattr(f._re_const, "MAX_REPEAT")
+    assert callable(f._re_parser.parse)
+
+    pat = f._compile_safe_regex(r"^svc-[a-z]+-\d+$")
+    assert pat is not None
+    assert pat.search("svc-auth-42") is not None
+    assert pat.search("bad") is None
+
+    assert f._compile_safe_regex(r"[unclosed") is None
+
+    with pytest.raises(ValueError, match="Unsafe regex"):
+        f._compile_safe_regex(r"(a+)+$")
+

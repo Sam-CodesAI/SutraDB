@@ -87,7 +87,7 @@ const hits = await db.query("${colName}", {
     },
     {
       id: "mcp-agents",
-      title: "AI Agents (MCP Server — sutradb-mcp@0.2.1)",
+      title: "AI Agents (MCP Server — sutradb-mcp@0.2.3)",
       subtitle:
         "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp (local $0 or SutraDB Cloud with TTL & superseding).",
       badge: "Live on npm",

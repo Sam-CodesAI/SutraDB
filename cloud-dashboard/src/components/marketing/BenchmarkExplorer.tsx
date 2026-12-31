@@ -38,29 +38,29 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
       subtitle: "50,000 × 768d Cosine · 2,500 matching docs",
       unitHint: "lower ms is faster",
       higherIsBetter: false,
-      maxValue: 29.655,
+      maxValue: 29.04,
       bars: [
         {
           engine: "SutraDB v6.3.0 (FP32 HNSW)",
           transport: "Embedded",
-          value: 0.372,
-          display: "0.372 ms",
-          detail: "0.428 ms P99 · 100.00% R@10",
+          value: 0.377,
+          display: "0.377 ms",
+          detail: "0.545 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "SutraDB v6.3.0 (1-Bit BQ)",
           transport: "Embedded",
-          value: 0.367,
-          display: "0.367 ms",
-          detail: "0.441 ms P99 · 92.90% R@10 · 4.6 MiB heap",
+          value: 0.353,
+          display: "0.353 ms",
+          detail: "1.679 ms P99 · 92.90% R@10 · 4.6 MiB heap",
           highlight: true,
         },
         {
           engine: "Qdrant v1.20.4",
           transport: "Docker localhost gRPC",
-          value: 1.469,
-          display: "1.469 ms",
+          value: 1.266,
+          display: "1.266 ms",
           detail: "100.00% R@10 (includes localhost RPC)",
         },
         {
@@ -74,8 +74,8 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
         {
           engine: "ChromaDB 1.5.9",
           transport: "Embedded",
-          value: 29.655,
-          display: "29.655 ms",
+          value: 29.04,
+          display: "29.040 ms",
           detail: "99.80% R@10",
         },
       ],
@@ -85,36 +85,36 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
       subtitle: "50,000 × 768d Cosine · 500 matching docs",
       unitHint: "lower ms is faster",
       higherIsBetter: false,
-      maxValue: 32.204,
+      maxValue: 31.295,
       bars: [
         {
           engine: "SutraDB v6.3.0 (1-Bit BQ)",
           transport: "Embedded",
-          value: 0.187,
-          display: "0.187 ms",
-          detail: "0.228 ms P99 · 100.00% R@10",
+          value: 0.175,
+          display: "0.175 ms",
+          detail: "0.198 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "SutraDB v6.3.0 (FP32 HNSW)",
           transport: "Embedded",
-          value: 0.197,
-          display: "0.197 ms",
-          detail: "0.568 ms P99 · 100.00% R@10",
+          value: 0.181,
+          display: "0.181 ms",
+          detail: "0.227 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "Qdrant v1.20.4",
           transport: "Docker localhost gRPC",
-          value: 1.221,
-          display: "1.221 ms",
+          value: 0.968,
+          display: "0.968 ms",
           detail: "100.00% R@10 (includes localhost RPC)",
         },
         {
           engine: "ChromaDB 1.5.9",
           transport: "Embedded",
-          value: 32.204,
-          display: "32.204 ms",
+          value: 31.295,
+          display: "31.295 ms",
           detail: "99.60% R@10",
         },
       ],
@@ -124,37 +124,37 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
       subtitle: "50,000 × 768d · open + first query latency",
       unitHint: "lower ms is faster",
       higherIsBetter: false,
-      maxValue: 914.2,
+      maxValue: 881.8,
       bars: [
         {
           engine: "SutraDB v6.3.0 (1-Bit BQ)",
           transport: "Embedded",
-          value: 49.4,
-          display: "49.4 ms",
-          detail: "142.4 MiB RSS (4.6 MiB heap BQ)",
+          value: 42.7,
+          display: "42.7 ms",
+          detail: "142.2 MiB RSS (4.6 MiB heap BQ)",
           highlight: true,
         },
         {
           engine: "SutraDB v6.3.0 (FP32 HNSW)",
           transport: "Embedded",
-          value: 55.5,
-          display: "55.5 ms",
-          detail: "194.5 MiB RSS · 171.2 MiB disk",
+          value: 53.3,
+          display: "53.3 ms",
+          detail: "194.2 MiB RSS · 171.2 MiB disk",
           highlight: true,
         },
         {
           engine: "ChromaDB 1.5.9",
           transport: "Embedded",
-          value: 321.2,
-          display: "321.2 ms",
-          detail: "279.8 MiB RSS",
+          value: 312.6,
+          display: "312.6 ms",
+          detail: "278.2 MiB RSS",
         },
         {
           engine: "Qdrant v1.20.4",
           transport: "Docker localhost gRPC",
-          value: 914.2,
-          display: "914.2 ms",
-          detail: "255.9 MiB cold server RSS",
+          value: 881.8,
+          display: "881.8 ms",
+          detail: "244.9 MiB cold server RSS",
         },
       ],
     },
@@ -170,7 +170,7 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Embedded",
           value: 100.0,
           display: "100.0%",
-          detail: "100.0% R@5 · 0.356 ms P50",
+          detail: "100.0% R@5 · 0.339 ms P50",
           highlight: true,
         },
         {
@@ -178,7 +178,7 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Embedded",
           value: 98.0,
           display: "98.0%",
-          detail: "100.0% R@5 · 0.327 ms P50",
+          detail: "100.0% R@5 · 0.315 ms P50",
           highlight: true,
         },
         {
@@ -186,7 +186,7 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Embedded",
           value: 20.0,
           display: "20.0%",
-          detail: "48.0% R@5 · 0.226 ms P50",
+          detail: "48.0% R@5 · 0.218 ms P50",
           mutedBaseline: true,
         },
         {
@@ -194,14 +194,14 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Docker localhost gRPC",
           value: 20.0,
           display: "20.0%",
-          detail: "48.0% R@5 · 0.973 ms P50",
+          detail: "48.0% R@5 · 0.947 ms P50",
         },
         {
           engine: "ChromaDB Dense-Only",
           transport: "Embedded",
           value: 20.0,
           display: "20.0%",
-          detail: "48.0% R@5 · 1.650 ms P50",
+          detail: "48.0% R@5 · 1.611 ms P50",
         },
       ],
     },
@@ -212,36 +212,36 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
       subtitle: "10,000 × 384d Cosine · 500 matching docs",
       unitHint: "lower ms is faster",
       higherIsBetter: false,
-      maxValue: 7.591,
+      maxValue: 7.439,
       bars: [
         {
           engine: "SutraDB v6.3.0 (FP32 HNSW)",
           transport: "Embedded",
-          value: 0.08,
-          display: "0.080 ms",
-          detail: "0.134 ms P99 · 100.00% R@10",
+          value: 0.079,
+          display: "0.079 ms",
+          detail: "0.118 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "SutraDB v6.3.0 (1-Bit BQ)",
           transport: "Embedded",
-          value: 0.082,
-          display: "0.082 ms",
-          detail: "0.157 ms P99 · 100.00% R@10",
+          value: 0.081,
+          display: "0.081 ms",
+          detail: "0.106 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "Qdrant v1.20.4",
           transport: "Docker localhost gRPC",
-          value: 0.991,
-          display: "0.991 ms",
+          value: 0.921,
+          display: "0.921 ms",
           detail: "100.00% R@10 (includes localhost RPC)",
         },
         {
           engine: "ChromaDB 1.5.9",
           transport: "Embedded",
-          value: 7.591,
-          display: "7.591 ms",
+          value: 7.439,
+          display: "7.439 ms",
           detail: "100.00% R@10",
         },
       ],
@@ -251,36 +251,36 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
       subtitle: "10,000 × 384d Cosine · 100 matching docs",
       unitHint: "lower ms is faster",
       higherIsBetter: false,
-      maxValue: 8.079,
+      maxValue: 6.761,
       bars: [
         {
           engine: "SutraDB v6.3.0 (FP32 HNSW)",
           transport: "Embedded",
-          value: 0.048,
-          display: "0.048 ms",
-          detail: "0.089 ms P99 · 100.00% R@10",
+          value: 0.046,
+          display: "0.046 ms",
+          detail: "0.067 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "SutraDB v6.3.0 (1-Bit BQ)",
           transport: "Embedded",
-          value: 0.049,
-          display: "0.049 ms",
-          detail: "0.088 ms P99 · 100.00% R@10",
+          value: 0.046,
+          display: "0.046 ms",
+          detail: "0.068 ms P99 · 100.00% R@10",
           highlight: true,
         },
         {
           engine: "Qdrant v1.20.4",
           transport: "Docker localhost gRPC",
-          value: 0.931,
-          display: "0.931 ms",
+          value: 0.86,
+          display: "0.860 ms",
           detail: "100.00% R@10 (includes localhost RPC)",
         },
         {
           engine: "ChromaDB 1.5.9",
           transport: "Embedded",
-          value: 8.079,
-          display: "8.079 ms",
+          value: 6.761,
+          display: "6.761 ms",
           detail: "100.00% R@10",
         },
       ],
@@ -290,37 +290,37 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
       subtitle: "10,000 × 384d · open + first query latency",
       unitHint: "lower ms is faster",
       higherIsBetter: false,
-      maxValue: 740.8,
+      maxValue: 691.4,
       bars: [
         {
           engine: "SutraDB v6.3.0 (1-Bit BQ)",
           transport: "Embedded",
-          value: 11.3,
-          display: "11.3 ms",
-          detail: "77.2 MiB RSS · 18.8 MiB disk",
+          value: 10.1,
+          display: "10.1 ms",
+          detail: "77.1 MiB RSS · 18.8 MiB disk",
           highlight: true,
         },
         {
           engine: "SutraDB v6.3.0 (FP32 HNSW)",
           transport: "Embedded",
-          value: 13.3,
-          display: "13.3 ms",
+          value: 18.2,
+          display: "18.2 ms",
           detail: "78.8 MiB RSS · 19.6 MiB disk",
           highlight: true,
         },
         {
           engine: "ChromaDB 1.5.9",
           transport: "Embedded",
-          value: 145.8,
-          display: "145.8 ms",
-          detail: "129.8 MiB RSS",
+          value: 131.6,
+          display: "131.6 ms",
+          detail: "128.4 MiB RSS",
         },
         {
           engine: "Qdrant v1.20.4",
           transport: "Docker localhost gRPC",
-          value: 740.8,
-          display: "740.8 ms",
-          detail: "144.7 MiB cold server RSS",
+          value: 691.4,
+          display: "691.4 ms",
+          detail: "142.2 MiB cold server RSS",
         },
       ],
     },
@@ -336,7 +336,7 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Embedded",
           value: 100.0,
           display: "100.0%",
-          detail: "100.0% R@5 · 0.212 ms P50",
+          detail: "100.0% R@5 · 0.205 ms P50",
           highlight: true,
         },
         {
@@ -344,7 +344,7 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Embedded",
           value: 88.0,
           display: "88.0%",
-          detail: "100.0% R@5 · 0.210 ms P50",
+          detail: "100.0% R@5 · 0.208 ms P50",
           highlight: true,
         },
         {
@@ -352,7 +352,7 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Embedded",
           value: 4.0,
           display: "4.0%",
-          detail: "58.0% R@5 · 0.133 ms P50",
+          detail: "58.0% R@5 · 0.130 ms P50",
           mutedBaseline: true,
         },
         {
@@ -360,14 +360,14 @@ const DATA: Record<ScaleId, Record<MetricTabId, MetricDataset>> = {
           transport: "Docker localhost gRPC",
           value: 4.0,
           display: "4.0%",
-          detail: "58.0% R@5 · 0.904 ms P50",
+          detail: "58.0% R@5 · 0.844 ms P50",
         },
         {
           engine: "ChromaDB Dense-Only",
           transport: "Embedded",
           value: 4.0,
           display: "4.0%",
-          detail: "58.0% R@5 · 1.605 ms P50",
+          detail: "58.0% R@5 · 1.504 ms P50",
         },
       ],
     },
@@ -381,65 +381,65 @@ const SUMMARY_TABLE: Record<
   full: [
     {
       workload: "Unfiltered P50 (50K×768d)",
-      sutra: "0.418 ms · 100.00% R@10",
-      qdrant: "1.292 ms · 100.00% R@10",
-      chroma: "2.046 ms · 100.00% R@10",
+      sutra: "0.379 ms · 100.00% R@10",
+      qdrant: "1.195 ms · 100.00% R@10",
+      chroma: "1.935 ms · 100.00% R@10",
     },
     {
       workload: "1%-Filtered P50 (50K×768d)",
-      sutra: "0.197 ms · 100.00% R@10",
-      qdrant: "1.221 ms · 100.00% R@10",
-      chroma: "32.204 ms · 99.60% R@10",
+      sutra: "0.181 ms · 100.00% R@10",
+      qdrant: "0.968 ms · 100.00% R@10",
+      chroma: "31.295 ms · 99.60% R@10",
     },
     {
       workload: "5%-Filtered P50 (50K×768d)",
-      sutra: "0.372 ms · 100.00% R@10",
-      qdrant: "1.469 ms · 100.00% R@10",
-      chroma: "29.655 ms · 99.80% R@10",
+      sutra: "0.377 ms · 100.00% R@10",
+      qdrant: "1.266 ms · 100.00% R@10",
+      chroma: "29.040 ms · 99.80% R@10",
     },
     {
       workload: "Hybrid Hit@1 (2.5K×384d)",
-      sutra: "100.0% · 0.356 ms",
-      qdrant: "20.0% · 0.973 ms*",
-      chroma: "20.0% · 1.650 ms*",
+      sutra: "100.0% · 0.339 ms",
+      qdrant: "20.0% · 0.947 ms*",
+      chroma: "20.0% · 1.611 ms*",
     },
     {
       workload: "Cold Open + 1st Query",
-      sutra: "55.5 ms FP32 / 49.4 ms BQ",
-      qdrant: "914.2 ms (255.9 MiB srv)",
-      chroma: "321.2 ms (279.8 MiB)",
+      sutra: "53.3 ms FP32 / 42.7 ms BQ",
+      qdrant: "881.8 ms (244.9 MiB srv)",
+      chroma: "312.6 ms (278.2 MiB)",
     },
   ],
   quick: [
     {
       workload: "Unfiltered P50 (10K×384d)",
-      sutra: "0.282 ms · 100.00% R@10",
-      qdrant: "1.299 ms · 100.00% R@10",
-      chroma: "1.963 ms · 100.00% R@10",
+      sutra: "0.221 ms · 100.00% R@10",
+      qdrant: "1.547 ms · 100.00% R@10",
+      chroma: "1.807 ms · 100.00% R@10",
     },
     {
       workload: "1%-Filtered P50 (10K×384d)",
-      sutra: "0.048 ms · 100.00% R@10",
-      qdrant: "0.931 ms · 100.00% R@10",
-      chroma: "8.079 ms · 100.00% R@10",
+      sutra: "0.046 ms · 100.00% R@10",
+      qdrant: "0.860 ms · 100.00% R@10",
+      chroma: "6.761 ms · 100.00% R@10",
     },
     {
       workload: "5%-Filtered P50 (10K×384d)",
-      sutra: "0.080 ms · 100.00% R@10",
-      qdrant: "0.991 ms · 100.00% R@10",
-      chroma: "7.591 ms · 100.00% R@10",
+      sutra: "0.079 ms · 100.00% R@10",
+      qdrant: "0.921 ms · 100.00% R@10",
+      chroma: "7.439 ms · 100.00% R@10",
     },
     {
       workload: "Hybrid Hit@1 (1K×384d)",
-      sutra: "100.0% · 0.212 ms",
-      qdrant: "4.0% · 0.904 ms*",
-      chroma: "4.0% · 1.605 ms*",
+      sutra: "100.0% · 0.205 ms",
+      qdrant: "4.0% · 0.844 ms*",
+      chroma: "4.0% · 1.504 ms*",
     },
     {
       workload: "Cold Open + 1st Query",
-      sutra: "13.3 ms FP32 / 11.3 ms BQ",
-      qdrant: "740.8 ms (144.7 MiB srv)",
-      chroma: "145.8 ms (129.8 MiB)",
+      sutra: "18.2 ms FP32 / 10.1 ms BQ",
+      qdrant: "691.4 ms (142.2 MiB srv)",
+      chroma: "131.6 ms (128.4 MiB)",
     },
   ],
 };
@@ -460,11 +460,11 @@ export function BenchmarkExplorer() {
 
   return (
     <div className="space-y-6">
-      {/* Living Benchmarks Highlight Strip (verified 2026-12-20 v6.3.0 / 6d6577e) */}
+      {/* Living Benchmarks Highlight Strip (verified 2026-12-20 v6.3.0 / 1c3ce55) */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
           <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--brand)]">
-            <AnimatedMetric value={0.372} decimals={3} suffix=" ms" />
+            <AnimatedMetric value={0.377} decimals={3} suffix=" ms" />
           </div>
           <div className="mt-1 text-xs font-medium text-[var(--text)]">
             5%-Filtered FP32 P50
@@ -476,13 +476,13 @@ export function BenchmarkExplorer() {
 
         <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
           <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--amber)]">
-            <AnimatedMetric value={63.2} decimals={1} suffix="×" />
+            <AnimatedMetric value={62.3} decimals={1} suffix="×" />
           </div>
           <div className="mt-1 text-xs font-medium text-[var(--text)]">
             Faster vs. v6.2.0
           </div>
           <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
-            23.496 ms → 0.372 ms P50
+            23.496 ms → 0.377 ms P50
           </p>
         </div>
 
@@ -494,19 +494,19 @@ export function BenchmarkExplorer() {
             Hybrid Agent Hit@1
           </div>
           <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
-            2.5K × 384d · 0.356 ms P50
+            2.5K × 384d · 0.339 ms P50
           </p>
         </div>
 
         <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface-1)] p-4 sm:p-5">
           <div className="font-mono text-2xl sm:text-3xl font-semibold text-[var(--text)]">
-            <AnimatedMetric value={49.4} decimals={1} suffix=" ms" />
+            <AnimatedMetric value={42.7} decimals={1} suffix=" ms" />
           </div>
           <div className="mt-1 text-xs font-medium text-[var(--text)]">
             Cold BQ Restart
           </div>
           <p className="mt-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
-            FP32: 55.5 ms · 142.4 MiB RSS
+            FP32: 53.3 ms · 142.2 MiB RSS
           </p>
         </div>
       </div>
@@ -727,7 +727,7 @@ export function BenchmarkExplorer() {
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--brand)]" aria-hidden="true" />
             <p>
               Measured <span className="font-mono text-[var(--text-secondary)]">2026-12-20</span>{" "}
-              (commit <span className="font-mono text-[var(--text-secondary)]">6d6577e</span>) on
+              (commit <span className="font-mono text-[var(--text-secondary)]">1c3ce55</span>) on
               2-vCPU AMD EPYC 7763, 7.76 GiB RAM, seed 42, Cosine, M=16, ef_construction=100,
               ef_search=128. SutraDB &amp; ChromaDB run in-process (Embedded); Qdrant runs in Docker
               over localhost gRPC (client-server RPC included). *Dense-only baselines without native

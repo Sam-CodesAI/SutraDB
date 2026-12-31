@@ -1170,12 +1170,12 @@ impl CollectionPool {
         let now = Instant::now();
 
         loop {
-            let victim: Option<(String, Arc<RwLock<NativeCollection>>)> = {
-                let Ok(mut state) = self.resident.lock() else {
+            let candidates: Vec<(String, bool)> = {
+                let Ok(state) = self.resident.lock() else {
                     break;
                 };
 
-                let expired_name = if let Some(ttl) = self.idle_ttl {
+                let mut expired: Vec<(u64, String)> = if let Some(ttl) = self.idle_ttl {
                     state
                         .entries
                         .iter()
@@ -1185,93 +1185,156 @@ impl CollectionPool {
                                 && !e.compaction_in_flight.load(Ordering::Acquire)
                                 && now.duration_since(e.last_accessed) >= ttl
                         })
-                        .min_by_key(|(_, e)| e.access_seq)
-                        .map(|(n, _)| n.clone())
+                        .map(|(n, e)| (e.access_seq, n.clone()))
+                        .collect()
                 } else {
-                    None
+                    Vec::new()
                 };
+                expired.sort_by_key(|(seq, _)| *seq);
 
                 let target_cap = if make_room_for_new {
                     self.max_resident_collections.saturating_sub(1)
                 } else {
                     self.max_resident_collections
                 };
+                let disk_resident = state
+                    .entries
+                    .values()
+                    .filter(|e| !e.pinned_in_memory)
+                    .count();
+                let over_cap = disk_resident > target_cap
+                    || (make_room_for_new && state.entries.len() >= self.max_resident_collections);
 
-                let victim_name = expired_name.or_else(|| {
+                let mut list: Vec<(String, bool)> =
+                    expired.into_iter().map(|(_, n)| (n, true)).collect();
+                if over_cap {
+                    let mut lru: Vec<(u64, String)> = state
+                        .entries
+                        .iter()
+                        .filter(|(n, e)| {
+                            !e.pinned_in_memory
+                                && e.active_pins.load(Ordering::Acquire) == 0
+                                && !e.compaction_in_flight.load(Ordering::Acquire)
+                                && !list.iter().any(|(existing, _)| existing == *n)
+                        })
+                        .map(|(n, e)| (e.access_seq, n.clone()))
+                        .collect();
+                    lru.sort_by_key(|(seq, _)| *seq);
+                    list.extend(lru.into_iter().map(|(_, n)| (n, false)));
+                }
+                list
+            };
+
+            if candidates.is_empty() {
+                break;
+            }
+
+            let mut evicted_this_round = false;
+            for (cand_name, was_expired) in candidates {
+                let load_lock = self.per_collection_lock(&cand_name).await;
+                // Use try_lock so callers holding a per-collection load lock (e.g. acquire_lease)
+                // can never deadlock with eviction.
+                let Ok(_load_guard) = load_lock.try_lock() else {
+                    continue;
+                };
+
+                let victim: Option<(String, Arc<RwLock<NativeCollection>>)> = {
+                    let Ok(mut state) = self.resident.lock() else {
+                        break;
+                    };
+
+                    let target_cap = if make_room_for_new {
+                        self.max_resident_collections.saturating_sub(1)
+                    } else {
+                        self.max_resident_collections
+                    };
                     let disk_resident = state
                         .entries
                         .values()
                         .filter(|e| !e.pinned_in_memory)
                         .count();
-                    if disk_resident > target_cap || (make_room_for_new && state.entries.len() >= self.max_resident_collections) {
+                    let still_over_cap = disk_resident > target_cap
+                        || (make_room_for_new
+                            && state.entries.len() >= self.max_resident_collections);
+
+                    let eligible = state.entries.get(&cand_name).is_some_and(|e| {
+                        !e.pinned_in_memory
+                            && e.active_pins.load(Ordering::Acquire) == 0
+                            && !e.compaction_in_flight.load(Ordering::Acquire)
+                            && ((was_expired
+                                && self
+                                    .idle_ttl
+                                    .is_some_and(|ttl| now.duration_since(e.last_accessed) >= ttl))
+                                || still_over_cap)
+                    });
+
+                    if eligible {
                         state
                             .entries
-                            .iter()
-                            .filter(|(_, e)| {
-                                !e.pinned_in_memory
-                                    && e.active_pins.load(Ordering::Acquire) == 0
-                                    && !e.compaction_in_flight.load(Ordering::Acquire)
-                            })
-                            .min_by_key(|(_, e)| e.access_seq)
-                            .map(|(n, _)| n.clone())
+                            .remove(&cand_name)
+                            .map(|e| (cand_name.clone(), e.handle))
                     } else {
                         None
                     }
-                });
+                };
 
-                victim_name.and_then(|n| state.entries.remove(&n).map(|e| (n, e.handle)))
-            };
+                let Some((vname, vhandle)) = victim else {
+                    continue;
+                };
 
-            let Some((vname, vhandle)) = victim else {
+                let cat_meta = self.catalog.read().await.get(&vname).cloned();
+                let owner_tenant = cat_meta.as_ref().and_then(|c| c.owner_tenant.clone());
+                let owner_key_id = cat_meta.as_ref().and_then(|c| c.owner_key_id.clone());
+
+                let mut col = vhandle.write_owned().await;
+                let update_res = tokio::task::spawn_blocking(move || {
+                    if col.storage_path.is_some() {
+                        if col.lsm_manifest.is_none()
+                            && col.storage_path.as_ref().is_some_and(|p| p.is_file())
+                        {
+                            let _ = col.migrate_legacy_snapshot_to_segment();
+                        }
+                        if !col.documents.is_empty() || col.wal.is_some() || col.lsm_manifest.is_some()
+                        {
+                            let _ = col.flush_memtable_for_shutdown();
+                        }
+                        let _ = col.flush_wal();
+                    }
+                    let doc_cnt = col.count() as u64;
+                    let ns_cnts = col.namespace_doc_counts();
+                    let _ = write_manifest_for_collection_with_meta(
+                        &col,
+                        owner_tenant.as_deref(),
+                        owner_key_id.as_deref(),
+                        true,
+                    );
+                    let disk_bytes = col
+                        .storage_path
+                        .as_ref()
+                        .and_then(|sp| sp.parent())
+                        .map(|dir| compute_collection_disk_bytes(dir, &vname))
+                        .unwrap_or(0);
+                    let _ = col.close();
+                    (vname, doc_cnt, disk_bytes, ns_cnts)
+                })
+                .await;
+
+                if let Ok((vname, doc_cnt, disk_bytes, ns_cnts)) = update_res {
+                    let mut cat = self.catalog.write().await;
+                    if let Some(ce) = cat.get_mut(&vname) {
+                        ce.doc_count_hint = doc_cnt;
+                        ce.disk_bytes_hint = disk_bytes;
+                        ce.namespace_doc_counts = ns_cnts;
+                    }
+                    self.metrics.prune_collection(&vname);
+                    evicted += 1;
+                }
+                evicted_this_round = true;
                 break;
-            };
+            }
 
-            let cat_meta = self.catalog.read().await.get(&vname).cloned();
-            let owner_tenant = cat_meta.as_ref().and_then(|c| c.owner_tenant.clone());
-            let owner_key_id = cat_meta.as_ref().and_then(|c| c.owner_key_id.clone());
-
-            let mut col = vhandle.write_owned().await;
-            let update_res = tokio::task::spawn_blocking(move || {
-                if col.storage_path.is_some() {
-                    if col.lsm_manifest.is_none()
-                        && col.storage_path.as_ref().is_some_and(|p| p.is_file())
-                    {
-                        let _ = col.migrate_legacy_snapshot_to_segment();
-                    }
-                    if !col.documents.is_empty() || col.wal.is_some() || col.lsm_manifest.is_some()
-                    {
-                        let _ = col.flush_memtable_for_shutdown();
-                    }
-                    let _ = col.flush_wal();
-                }
-                let doc_cnt = col.count() as u64;
-                let ns_cnts = col.namespace_doc_counts();
-                let _ = write_manifest_for_collection_with_meta(
-                    &col,
-                    owner_tenant.as_deref(),
-                    owner_key_id.as_deref(),
-                    true,
-                );
-                let disk_bytes = col
-                    .storage_path
-                    .as_ref()
-                    .and_then(|sp| sp.parent())
-                    .map(|dir| compute_collection_disk_bytes(dir, &vname))
-                    .unwrap_or(0);
-                let _ = col.close();
-                (vname, doc_cnt, disk_bytes, ns_cnts)
-            })
-            .await;
-
-            if let Ok((vname, doc_cnt, disk_bytes, ns_cnts)) = update_res {
-                let mut cat = self.catalog.write().await;
-                if let Some(ce) = cat.get_mut(&vname) {
-                    ce.doc_count_hint = doc_cnt;
-                    ce.disk_bytes_hint = disk_bytes;
-                    ce.namespace_doc_counts = ns_cnts;
-                }
-                self.metrics.prune_collection(&vname);
-                evicted += 1;
+            if !evicted_this_round {
+                break;
             }
         }
 
@@ -2044,3 +2107,55 @@ pub(crate) fn collection_artifact_files_to_unlink(dir: &Path, name: &str) -> Vec
         lock_path_for_storage(&sp),
     ]
 }
+
+#[cfg(test)]
+mod batch2_pool_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn evict_skips_collection_with_held_load_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let metrics = Arc::new(MetricsRegistry::new());
+        let pool = CollectionPool::with_limits(Some(tmp.path().to_path_buf()), metrics, 1, 0);
+
+        let sp = sutra_path_for(tmp.path(), "col_a");
+        let col = NativeCollection::with_options(
+            "col_a".into(),
+            4,
+            Metric::Cosine,
+            Some(sp),
+            Some(true),
+            crate::bm25::Analyzer::default(),
+        )
+        .unwrap();
+        let meta = CatalogEntry {
+            name: "col_a".into(),
+            dimension: 4,
+            metric: Metric::Cosine,
+            enable_wal: true,
+            storage_dir: Some(tmp.path().to_path_buf()),
+            owner_tenant: Some("ns_a".into()),
+            owner_key_id: None,
+            doc_count_hint: 0,
+            disk_bytes_hint: 0,
+            namespace_doc_counts: HashMap::new(),
+            remote_r2_pending: false,
+            r2_synced_lsn: 0,
+            r2_last_sync_ts: 0,
+            r2_generation: 0,
+        };
+        let lease = pool.insert_new_collection(meta, col).await;
+        drop(lease);
+
+        let lock = pool.per_collection_lock("col_a").await;
+        let guard = lock.lock().await;
+        // While load_lock is held, eviction must skip col_a without deadlocking.
+        assert_eq!(pool.evict_excess_or_idle(true).await, 0);
+        assert!(pool.resident_names().iter().any(|n| n == "col_a"));
+
+        drop(guard);
+        assert_eq!(pool.evict_excess_or_idle(true).await, 1);
+        assert!(!pool.resident_names().iter().any(|n| n == "col_a"));
+    }
+}
+

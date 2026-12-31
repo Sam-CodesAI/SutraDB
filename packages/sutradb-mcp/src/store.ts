@@ -261,6 +261,9 @@ class LocalMemoryStore implements MemoryStore {
   }
 
   async remember(input: RememberInput): Promise<RememberResult> {
+    if (input.supersedes_id !== undefined || input.logical_key !== undefined) {
+      assertCorrectAllowed(this.config.allowCorrect);
+    }
     const colName = this.colName(input.collection);
     const col = this.db.getOrCreateCollection(colName, this.embedder.dimension, {
       metric: "cosine",
@@ -459,6 +462,9 @@ class CloudMemoryStore implements MemoryStore {
   }
 
   async remember(input: RememberInput): Promise<RememberResult> {
+    if (input.supersedes_id !== undefined || input.logical_key !== undefined) {
+      assertCorrectAllowed(this.config.allowCorrect);
+    }
     const colName = this.colName(input.collection);
     const colDim = await this.ensureCollection(colName);
     const vector = await this.embedder.embed(input.text, colDim);

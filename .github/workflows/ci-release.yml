@@ -6,14 +6,20 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   test:
     name: Test Suite (Rust & Python)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +40,7 @@ jobs:
       - name: Lint & Verify Standalone Server Build
         run: |
           rustup component add clippy
+          cargo check --no-default-features --bin sutradb-server --features cloud-r2
           cargo clippy --no-default-features --bin sutradb-server -- -D warnings
           cargo clippy --all-targets -- -D warnings
           cargo build --release --no-default-features --bin sutradb-server
@@ -49,8 +56,11 @@ jobs:
 
   build-wheels:
     name: Build Wheels (${{ matrix.os }} / ${{ matrix.arch }})
+    # Only build cross-platform release wheels (including capacity-constrained macOS arm64) on release tags or manual dispatch.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

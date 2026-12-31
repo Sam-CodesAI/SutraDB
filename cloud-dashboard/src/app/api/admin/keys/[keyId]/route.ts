@@ -64,13 +64,23 @@ export async function DELETE(
       );
     }
 
-    // Use service_role when configured (owner already verified above); RLS owner-update policy covers fallback
+    // All api_keys mutations require service_role (direct authenticated UPDATE is revoked)
     const db = createServiceRoleClient() ?? auth.supabase;
-    await db
+    const { error: dbError } = await db
       .from("api_keys")
       .update({ revoked_at: new Date().toISOString() })
       .eq("sutra_key_id", decodedKeyId)
       .is("revoked_at", null);
+
+    if (dbError) {
+      return NextResponse.json(
+        {
+          error: `Cluster key revoked on engine, but failed to mark revoked in database: ${dbError.message}`,
+          key_id: decodedKeyId,
+        },
+        { status: 500 },
+      );
+    }
 
     return NextResponse.json(
       { deleted: true, key_id: decodedKeyId },

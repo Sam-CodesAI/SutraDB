@@ -37,7 +37,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "SutraDB — AI Agent Memory, Rust Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, Time-Decay RRF, atomic correct() + TTL, and npx -y sutradb-mcp (0.2.2).",
+      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, Time-Decay RRF, logical-key correct() + TTL, and npx -y sutradb-mcp (0.2.3).",
   },
   verification: googleVerification ? { google: googleVerification } : undefined,
 };

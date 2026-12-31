@@ -173,7 +173,7 @@ fn extract_first_xml_tag(xml: &str, tag: &str) -> Option<String> {
     extract_xml_tag_values(xml, tag).into_iter().next()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct R2Config {
     pub origin: String,
     pub host_header: String,
@@ -186,6 +186,24 @@ pub struct R2Config {
     pub auto_restore: bool,
     pub sync_interval_secs: u64,
     pub conditional_writes: bool,
+}
+
+impl std::fmt::Debug for R2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Config")
+            .field("origin", &self.origin)
+            .field("host_header", &self.host_header)
+            .field("base_path", &self.base_path)
+            .field("bucket", &self.bucket)
+            .field("access_key_id", &"[REDACTED]")
+            .field("secret_access_key", &"[REDACTED]")
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("auto_restore", &self.auto_restore)
+            .field("sync_interval_secs", &self.sync_interval_secs)
+            .field("conditional_writes", &self.conditional_writes)
+            .finish()
+    }
 }
 
 impl R2Config {
@@ -444,6 +462,7 @@ pub struct R2Client {
     config: R2Config,
     http: Client,
     status: StdMutex<HashMap<String, R2CollectionStatus>>,
+    keys_etag: StdMutex<Option<String>>,
 }
 
 impl R2Client {
@@ -465,6 +484,7 @@ impl R2Client {
             config,
             http,
             status: StdMutex::new(HashMap::new()),
+            keys_etag: StdMutex::new(None),
         }))
     }
 
@@ -763,15 +783,42 @@ impl R2Client {
 
     pub async fn sync_keys_bytes(&self, payload: Vec<u8>) -> Result<(), R2Error> {
         let key = self.config.keys_meta_key();
-        let _ = self
-            .put_object(&key, payload, "application/json", PutCondition::None)
+        let cached_etag = self
+            .keys_etag
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.trim().is_empty());
+        let condition = if let Some(etag) = cached_etag {
+            PutCondition::IfMatch(etag)
+        } else {
+            match self.head_object(&key).await? {
+                Some(etag) if !etag.trim().is_empty() => PutCondition::IfMatch(etag),
+                _ => PutCondition::IfNoneMatchStar,
+            }
+        };
+        let new_etag = self
+            .put_object(&key, payload, "application/json", condition)
             .await?;
+        if !new_etag.trim().is_empty() {
+            if let Ok(mut g) = self.keys_etag.lock() {
+                *g = Some(new_etag);
+            }
+        }
         Ok(())
     }
 
     pub async fn fetch_keys_bytes(&self) -> Result<Option<Vec<u8>>, R2Error> {
         let key = self.config.keys_meta_key();
-        Ok(self.get_object(&key).await?.map(|(bytes, _)| bytes))
+        let Some((bytes, etag)) = self.get_object(&key).await? else {
+            return Ok(None);
+        };
+        if let Some(e) = etag.filter(|s| !s.trim().is_empty()) {
+            if let Ok(mut g) = self.keys_etag.lock() {
+                *g = Some(e);
+            }
+        }
+        Ok(Some(bytes))
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<(), R2Error> {
@@ -1012,35 +1059,23 @@ impl R2Client {
             .max(local_manifest.flushed_lsn)
             .max(max_wal_lsn);
 
-        // Execute remote GC of superseded compacted segments whose grace window expired
-        let mut gc_removed_ids: HashSet<u64> = HashSet::new();
-        for gc in &local_manifest.pending_gc_segments {
-            if now_s >= gc.gc_after_epoch_s {
-                let seg_prefix = self
-                    .config
-                    .segment_dir_prefix(collection_name, &gc.dir_name);
-                if let Ok(keys) = self.list_objects_v2(&seg_prefix).await {
-                    let mut all_ok = true;
-                    for k in keys {
-                        if self.delete_object(&k).await.is_err() {
-                            all_ok = false;
-                        }
-                    }
-                    if all_ok {
-                        gc_removed_ids.insert(gc.segment_id);
-                    }
-                }
-            }
-        }
+        // 3. Identify expired pending_gc_segments and commit MANIFEST.json FIRST (before any remote DELETE)
+        let gc_candidates: Vec<_> = local_manifest
+            .pending_gc_segments
+            .iter()
+            .filter(|gc| now_s >= gc.gc_after_epoch_s)
+            .cloned()
+            .collect();
+        let gc_candidate_ids: HashSet<u64> =
+            gc_candidates.iter().map(|g| g.segment_id).collect();
 
-        // 3. Upload MANIFEST.json LAST using S3 conditional CAS (If-Match / If-None-Match: *)
         let mut remote_manifest = local_manifest.clone();
         remote_manifest.remote_synced_lsn = target_synced_lsn;
         remote_manifest.remote_etag = None;
-        if !gc_removed_ids.is_empty() {
+        if !gc_candidate_ids.is_empty() {
             remote_manifest
                 .pending_gc_segments
-                .retain(|g| !gc_removed_ids.contains(&g.segment_id));
+                .retain(|g| !gc_candidate_ids.contains(&g.segment_id));
         }
         let manifest_payload = serde_json::to_vec_pretty(&remote_manifest)
             .map_err(|e| R2Error::Storage(e.to_string()))?;
@@ -1050,7 +1085,7 @@ impl R2Client {
             || uploaded > 0
             || target_synced_lsn > local_manifest.remote_synced_lsn
             || last_tracked.generation != start_gen
-            || !gc_removed_ids.is_empty();
+            || !gc_candidate_ids.is_empty();
 
         let effective_etag = if need_manifest_put {
             let cond = match local_manifest.remote_etag.as_deref() {
@@ -1067,79 +1102,100 @@ impl R2Client {
             local_manifest.remote_etag.clone().unwrap_or_default()
         };
 
-        // 4. Post-ACK local update & safe cleanup (only if disk generation still matches start_gen)
-        let mut post_local = CollectionManifest::load(&manifest_path)?
-            .unwrap_or_else(|| local_manifest.clone());
-        post_local.remote_synced_lsn = post_local.remote_synced_lsn.max(target_synced_lsn);
-        if !effective_etag.is_empty() {
-            post_local.remote_etag = Some(effective_etag.clone());
-        }
-        if !gc_removed_ids.is_empty() {
-            post_local
-                .pending_gc_segments
-                .retain(|g| !gc_removed_ids.contains(&g.segment_id));
-        }
-
-        // Prune local superseded versioned tombstones < synced version
-        let segs_root = segments_dir_for(&lsm_dir);
-        for seg_meta in &local_manifest.segments {
-            let seg_dir = segs_root.join(&seg_meta.dir_name);
-            let _ = prune_local_tombstones_below(&seg_dir, seg_meta.tombstone_version);
-        }
-
-        // Prune local rotated WALs whose wal_max_lsn <= min(flushed_lsn, remote_synced_lsn)
-        let mut removed_wal_names: Vec<String> = Vec::new();
-        if wdir.is_dir() {
-            let mut removed_set: HashSet<String> = HashSet::new();
-            for (_seq, wpath) in list_rotated_wals_sorted(&wdir) {
-                let Some(fname) = wpath.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let w_max = uploaded_wal_meta
-                    .get(fname)
-                    .copied()
-                    .or_else(|| {
-                        post_local
-                            .wal_files
-                            .iter()
-                            .find(|w| w.file_name == fname)
-                            .map(|w| w.max_lsn)
-                    })
-                    .unwrap_or(u64::MAX);
-                if w_max > 0
-                    && w_max <= post_local.flushed_lsn
-                    && w_max <= post_local.remote_synced_lsn
-                    && std::fs::remove_file(&wpath).is_ok()
-                {
-                    removed_set.insert(fname.to_string());
+        // 3b. Execute remote GC ONLY AFTER MANIFEST.json commit succeeded (never leaves dangling pointers)
+        let mut gc_removed_ids: HashSet<u64> = HashSet::new();
+        for gc in &gc_candidates {
+            let seg_prefix = self
+                .config
+                .segment_dir_prefix(collection_name, &gc.dir_name);
+            if let Ok(keys) = self.list_objects_v2(&seg_prefix).await {
+                let mut all_ok = true;
+                for k in keys {
+                    if self.delete_object(&k).await.is_err() {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    gc_removed_ids.insert(gc.segment_id);
                 }
             }
-            if !removed_set.is_empty() {
-                post_local
-                    .wal_files
-                    .retain(|w| !removed_set.contains(&w.file_name));
-                removed_wal_names = removed_set.into_iter().collect();
-            }
         }
 
-        // Persist updated remote_etag / remote_synced_lsn without advancing generation
+        // 4. Post-ACK local update & safe cleanup (strictly gated on post_local.generation == start_gen)
+        let mut post_local = CollectionManifest::load(&manifest_path)?
+            .unwrap_or_else(|| local_manifest.clone());
+        let mut removed_wal_names: Vec<String> = Vec::new();
+        let reported_synced_lsn = post_local.remote_synced_lsn.max(target_synced_lsn);
+
         if post_local.generation == start_gen {
-            post_local.save_atomic(&manifest_path)?;
-        }
+            post_local.remote_synced_lsn = reported_synced_lsn;
+            if !effective_etag.is_empty() {
+                post_local.remote_etag = Some(effective_etag.clone());
+            }
+            if !gc_removed_ids.is_empty() {
+                post_local
+                    .pending_gc_segments
+                    .retain(|g| !gc_removed_ids.contains(&g.segment_id));
+            }
 
-        let ts = now_epoch_s();
-        self.record_success(
-            collection_name,
-            post_local.remote_synced_lsn,
-            start_gen,
-            post_local.remote_etag.clone(),
-            ts,
-        );
+            // Prune local superseded versioned tombstones < synced version
+            let segs_root = segments_dir_for(&lsm_dir);
+            for seg_meta in &local_manifest.segments {
+                let seg_dir = segs_root.join(&seg_meta.dir_name);
+                let _ = prune_local_tombstones_below(&seg_dir, seg_meta.tombstone_version);
+            }
+
+            // Prune local rotated WALs whose wal_max_lsn <= min(flushed_lsn, remote_synced_lsn)
+            if wdir.is_dir() {
+                let mut removed_set: HashSet<String> = HashSet::new();
+                for (_seq, wpath) in list_rotated_wals_sorted(&wdir) {
+                    let Some(fname) = wpath.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let w_max = uploaded_wal_meta
+                        .get(fname)
+                        .copied()
+                        .or_else(|| {
+                            post_local
+                                .wal_files
+                                .iter()
+                                .find(|w| w.file_name == fname)
+                                .map(|w| w.max_lsn)
+                        })
+                        .unwrap_or(u64::MAX);
+                    if w_max > 0
+                        && w_max <= post_local.flushed_lsn
+                        && w_max <= post_local.remote_synced_lsn
+                        && std::fs::remove_file(&wpath).is_ok()
+                    {
+                        removed_set.insert(fname.to_string());
+                    }
+                }
+                if !removed_set.is_empty() {
+                    post_local
+                        .wal_files
+                        .retain(|w| !removed_set.contains(&w.file_name));
+                    removed_wal_names = removed_set.into_iter().collect();
+                }
+            }
+
+            // Persist updated remote_etag / remote_synced_lsn without advancing generation
+            post_local.save_atomic(&manifest_path)?;
+
+            let ts = now_epoch_s();
+            self.record_success(
+                collection_name,
+                post_local.remote_synced_lsn,
+                start_gen,
+                post_local.remote_etag.clone(),
+                ts,
+            );
+        }
 
         Ok(Some(R2BackupResult {
             collection: collection_name.to_string(),
             generation: start_gen,
-            synced_lsn: post_local.remote_synced_lsn,
+            synced_lsn: reported_synced_lsn,
             objects_uploaded: uploaded,
             etag: effective_etag,
             pruned_wal_names: removed_wal_names,
@@ -1847,8 +1903,10 @@ mod tests {
 
         let sample_payload = br#"{"version":1,"keys":[]}"#.to_vec();
         let (origin, server) = spawn_mock_s3(vec![
+            (404, Vec::new(), Vec::new()),
             (200, vec![("ETag".into(), "\"k1\"".into())], Vec::new()),
             (200, vec![("ETag".into(), "\"k1\"".into())], sample_payload.clone()),
+            (412, Vec::new(), b"precondition failed".to_vec()),
         ]);
         let client = client_for(&origin, true);
         assert_eq!(client.config().keys_meta_key(), "prod/__meta/keys.json");
@@ -1856,21 +1914,131 @@ mod tests {
         client
             .sync_keys_bytes(sample_payload.clone())
             .await
-            .expect("sync_keys_bytes should upload to __meta/keys.json");
+            .expect("sync_keys_bytes should upload to __meta/keys.json with If-None-Match: *");
         let fetched = client
             .fetch_keys_bytes()
             .await
             .expect("fetch_keys_bytes should succeed");
         assert_eq!(fetched.as_deref(), Some(sample_payload.as_slice()));
 
+        let conflict = client
+            .sync_keys_bytes(sample_payload.clone())
+            .await
+            .expect_err("stale/conflicting ETag must return PreconditionFailed");
+        assert!(matches!(conflict, R2Error::PreconditionFailed(_)));
+
         let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].method, "HEAD");
         assert_eq!(reqs[0].path, "/test-bucket/prod/__meta/keys.json");
-        assert!(!reqs[0].headers.contains_key("if-none-match"));
-        assert!(!reqs[0].headers.contains_key("if-match"));
-        assert_eq!(reqs[1].method, "GET");
+        assert_eq!(reqs[1].method, "PUT");
         assert_eq!(reqs[1].path, "/test-bucket/prod/__meta/keys.json");
+        assert_eq!(
+            reqs[1].headers.get("if-none-match").map(String::as_str),
+            Some("*")
+        );
+        assert_eq!(reqs[2].method, "GET");
+        assert_eq!(reqs[2].path, "/test-bucket/prod/__meta/keys.json");
+        assert_eq!(reqs[3].method, "PUT");
+        assert_eq!(
+            reqs[3].headers.get("if-match").map(String::as_str),
+            Some("\"k1\"")
+        );
+    }
+
+    #[test]
+    fn r2_config_debug_redacts_credentials() {
+        let cfg = R2Config::from_env_with(base_env(
+            "https://acct123.r2.cloudflarestorage.com",
+            &[
+                ("SUTRA_R2_ACCESS_KEY_ID", "SUPER_SECRET_AK_99"),
+                ("SUTRA_R2_SECRET_ACCESS_KEY", "SUPER_SECRET_SK_99"),
+            ],
+        ))
+        .unwrap()
+        .unwrap();
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("SUPER_SECRET_AK_99"));
+        assert!(!dbg.contains("SUPER_SECRET_SK_99"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn sync_commits_manifest_before_remote_gc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sutra_path = tmp.path().join("demo.sutra");
+        let lsm_dir = lsm_dir_for_storage(&sutra_path);
+        let seg_dir = segments_dir_for(&lsm_dir).join("seg_000001");
+        std::fs::create_dir_all(&seg_dir).unwrap();
+        std::fs::write(seg_dir.join("segment.sutra"), b"segdata").unwrap();
+
+        let mut manifest = CollectionManifest::new(4, "cosine");
+        manifest.generation = 2;
+        manifest.next_segment_id = 2;
+        manifest.remote_etag = Some("\"etag-v1\"".to_string());
+        manifest.segments.push(crate::storage::SegmentMeta {
+            segment_id: 1,
+            dir_name: "seg_000001".to_string(),
+            doc_count: 1,
+            tombstone_count: 0,
+            tombstone_version: 0,
+            min_lsn: 1,
+            max_lsn: 1,
+            sutra_crc32: 0,
+            idx_crc32: 0,
+            ..Default::default()
+        });
+        manifest.pending_gc_segments.push(crate::storage::PendingGcSegment {
+            segment_id: 0,
+            dir_name: "seg_000000".to_string(),
+            gc_after_epoch_s: 1,
+        });
+        manifest.save_atomic(manifest_path_for(&lsm_dir)).unwrap();
+
+        // 1. If MANIFEST.json PUT fails, zero remote DELETE requests may be issued.
+        let (fail_origin, fail_server) = spawn_mock_s3(vec![
+            (200, vec![("ETag".into(), "\"s1\"".into())], Vec::new()),
+            (500, Vec::new(), b"manifest put error".to_vec()),
+        ]);
+        let fail_client = client_for(&fail_origin, true);
+        let err = fail_client
+            .sync_collection_from_dir("demo", tmp.path(), true)
+            .await
+            .expect_err("expected manifest PUT failure");
+        assert!(matches!(err, R2Error::Http { status: 500, .. }));
+        let fail_reqs = fail_server.join().unwrap();
+        assert!(fail_reqs.iter().all(|r| r.method != "DELETE"));
+
+        // 2. When MANIFEST.json PUT succeeds, LIST/DELETE of expired GC runs strictly AFTER it.
+        let list_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prod/demo/segments/seg_000000/segment.sutra</Key></Contents></ListBucketResult>".to_vec();
+        let (ok_origin, ok_server) = spawn_mock_s3(vec![
+            (200, vec![("ETag".into(), "\"s1\"".into())], Vec::new()),
+            (200, vec![("ETag".into(), "\"etag-v2\"".into())], Vec::new()),
+            (200, Vec::new(), list_xml),
+            (200, Vec::new(), Vec::new()),
+        ]);
+        let ok_client = client_for(&ok_origin, true);
+        let res = ok_client
+            .sync_collection_from_dir("demo", tmp.path(), true)
+            .await
+            .expect("expected sync ok")
+            .expect("expected backup result");
+        assert!(res.removed_gc_ids.contains(&0));
+        let ok_reqs = ok_server.join().unwrap();
+        let put_manifest_idx = ok_reqs
+            .iter()
+            .position(|r| r.method == "PUT" && r.path.ends_with("/MANIFEST.json"))
+            .expect("expected MANIFEST.json PUT");
+        let delete_idx = ok_reqs
+            .iter()
+            .position(|r| r.method == "DELETE")
+            .expect("expected remote GC DELETE");
+        assert!(
+            put_manifest_idx < delete_idx,
+            "MANIFEST.json PUT ({}) must precede remote GC DELETE ({})",
+            put_manifest_idx,
+            delete_idx
+        );
     }
 
     #[test]

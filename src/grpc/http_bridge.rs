@@ -75,6 +75,7 @@ struct HttpResponse {
     force_close: bool,
     csp: Option<&'static str>,
     retry_after_secs: Option<u64>,
+    r2_keys_synced: Option<bool>,
 }
 
 impl HttpResponse {
@@ -88,6 +89,7 @@ impl HttpResponse {
             force_close: false,
             csp: None,
             retry_after_secs: None,
+            r2_keys_synced: None,
         }
     }
 
@@ -100,6 +102,7 @@ impl HttpResponse {
             force_close: false,
             csp: None,
             retry_after_secs: None,
+            r2_keys_synced: None,
         }
     }
 
@@ -112,6 +115,7 @@ impl HttpResponse {
             force_close: false,
             csp: None,
             retry_after_secs: None,
+            r2_keys_synced: None,
         }
     }
 
@@ -776,6 +780,9 @@ async fn write_http_response(
     );
     if let Some(secs) = resp.retry_after_secs {
         head.push_str(&format!("Retry-After: {}\r\n", secs.max(1)));
+    }
+    if let Some(synced) = resp.r2_keys_synced {
+        head.push_str(&format!("X-Sutra-R2-Keys-Synced: {}\r\n", synced));
     }
     if let Some(csp) = resp.csp {
         head.push_str("Content-Security-Policy: ");
@@ -1603,29 +1610,39 @@ async fn route_request(
             };
             match service.auth_registry().create_key(spec) {
                 Ok((raw_secret, view)) => {
-                    if let Err(e) = service.sync_keys_to_r2().await {
-                        eprintln!(
-                            "[SutraDB] Warning: failed to sync keys.json to R2 after key create: {}",
-                            e
-                        );
+                    let sync_err = match service.sync_keys_to_r2().await {
+                        Ok(_) => None,
+                        Err(e) => {
+                            eprintln!(
+                                "[SutraDB] Warning: failed to sync keys.json to R2 after key create: {}",
+                                e
+                            );
+                            Some(e)
+                        }
+                    };
+                    let mut body = serde_json::json!({
+                        "api_key": raw_secret,
+                        "key_id": view.key_id,
+                        "key_prefix": view.key_prefix,
+                        "role": view.role,
+                        "collections": view.collections,
+                        "prefixes": view.prefixes,
+                        "tenant_namespace": view.tenant_namespace,
+                        "max_qps": view.max_qps,
+                        "max_docs": view.max_docs,
+                        "max_collections": view.max_collections,
+                        "expires_at": view.expires_at,
+                        "agent_id": view.agent_id,
+                    });
+                    if let Some(err_msg) = sync_err {
+                        body["r2_synced"] = serde_json::json!(false);
+                        body["r2_warning"] = serde_json::json!(err_msg);
+                        let mut r = HttpResponse::json(201, &body);
+                        r.r2_keys_synced = Some(false);
+                        r
+                    } else {
+                        HttpResponse::json(201, &body)
                     }
-                    HttpResponse::json(
-                        201,
-                        &serde_json::json!({
-                            "api_key": raw_secret,
-                            "key_id": view.key_id,
-                            "key_prefix": view.key_prefix,
-                            "role": view.role,
-                            "collections": view.collections,
-                            "prefixes": view.prefixes,
-                            "tenant_namespace": view.tenant_namespace,
-                            "max_qps": view.max_qps,
-                            "max_docs": view.max_docs,
-                            "max_collections": view.max_collections,
-                            "expires_at": view.expires_at,
-                            "agent_id": view.agent_id,
-                        }),
-                    )
                 }
                 Err(e) => status_to_http(sutra_err_to_status(e)),
             }
@@ -1647,19 +1664,29 @@ async fn route_request(
             }
             match service.auth_registry().revoke_key(key_id) {
                 Ok(true) => {
-                    if let Err(e) = service.sync_keys_to_r2().await {
-                        eprintln!(
-                            "[SutraDB] Warning: failed to sync keys.json to R2 after key revoke: {}",
-                            e
-                        );
+                    let sync_err = match service.sync_keys_to_r2().await {
+                        Ok(_) => None,
+                        Err(e) => {
+                            eprintln!(
+                                "[SutraDB] Warning: failed to sync keys.json to R2 after key revoke: {}",
+                                e
+                            );
+                            Some(e)
+                        }
+                    };
+                    let mut body = serde_json::json!({
+                        "deleted": true,
+                        "key_id": key_id,
+                    });
+                    if let Some(err_msg) = sync_err {
+                        body["r2_synced"] = serde_json::json!(false);
+                        body["r2_warning"] = serde_json::json!(err_msg);
+                        let mut r = HttpResponse::json(200, &body);
+                        r.r2_keys_synced = Some(false);
+                        r
+                    } else {
+                        HttpResponse::json(200, &body)
                     }
-                    HttpResponse::json(
-                        200,
-                        &serde_json::json!({
-                            "deleted": true,
-                            "key_id": key_id,
-                        }),
-                    )
                 }
                 Ok(false) => HttpResponse::error(404, format!("Key '{}' not found", key_id)),
                 Err(e) => status_to_http(sutra_err_to_status(e)),
@@ -3149,6 +3176,13 @@ mod tests {
                         let key = path.trim_start_matches('/').to_string();
 
                         let (status, reason, ctype, resp_body) = match method.as_str() {
+                            "HEAD" => {
+                                if store_srv.lock().unwrap().contains_key(&key) {
+                                    (200, "OK", "application/json", Vec::new())
+                                } else {
+                                    (404, "Not Found", "text/plain", Vec::new())
+                                }
+                            }
                             "PUT" => {
                                 store_srv.lock().unwrap().insert(key, body.to_vec());
                                 (200, "OK", "text/plain", Vec::new())

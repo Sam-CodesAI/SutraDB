@@ -19,7 +19,7 @@ Embedded Rust engine (Python · Node.js · Rust · MCP) with exact parity to [Su
 
 <br />
 
-<img src="assets/readme/sutradb-memory-lifecycle.gif" alt="SutraDB v6.3.0 agent memory lifecycle: remember, correct with atomic superseding, and hybrid recall" width="880" />
+<img src="assets/readme/sutradb-memory-lifecycle.gif" alt="SutraDB v6.3.0 agent memory lifecycle: remember, correct with logical-key superseding, and hybrid recall" width="880" />
 
 </div>
 
@@ -30,7 +30,7 @@ Embedded Rust engine (Python · Node.js · Rust · MCP) with exact parity to [Su
 Most vector databases were built for static document chunks, not living AI agents.
 
 1. **Cosine similarity alone misses exact identifiers.** Error codes (`ERR_TIMEOUT_504`), API key prefixes (`sk-stg-0041`), file paths, and symbol names get washed out in dense embeddings. SutraDB fuses **Dense Vector + BM25 + Sparse/ColBERT** with **Time-Decay Reciprocal Rank Fusion (RRF)** natively in Rust — hitting **`100.0%` Hit@1** on exact-ID agent queries where dense-only baselines score **`20.0%`**.
-2. **Append-only memory rots over long sessions.** When a user rotates a key or changes a preference, stale vectors keep surfacing. SutraDB adds **Atomic Superseding** (`supersedes_id` / `logical_key`) to tombstone superseded facts immediately and **Native TTL** (`ttl_secs` / `expires_at`) filtered at query time and reclaimed during LSM compaction.
+2. **Append-only memory rots over long sessions.** When a user rotates a key or changes a preference, stale vectors keep surfacing. SutraDB adds **Logical-Key Superseding** (`supersedes_id` / `logical_key`) to tombstone superseded facts immediately (non-atomic upsert-then-tombstone) and **Native TTL** (`ttl_secs` / `expires_at`) filtered at query time and reclaimed during LSM compaction.
 3. **Operational overhead kills local-first workflows.** SutraDB embeds directly inside Python, Node.js, Rust, or `npx -y sutradb-mcp` at **$0** with durable `SWB2` WAL + mmap LSM segments — and switches cleanly to multi-tenant **SutraDB Cloud** (`SUTRA_URL` + `SUTRA_API_KEY`) with identical API semantics.
 
 ---
@@ -80,7 +80,7 @@ python3 benches/reproducible/run_benchmarks.py --scale both
 
 ## 1-Line Quickstarts
 
-### MCP Server — Claude Desktop, Cursor & Windsurf (`sutradb-mcp@0.2.1`)
+### MCP Server — Claude Desktop, Cursor & Windsurf (`sutradb-mcp@0.2.3`)
 
 Runs locally at **$0** over `stdio` (zero API keys required). Tools: `remember`, `recall`, `correct`, `forget`, `memory_status`.
 
@@ -166,7 +166,7 @@ flowchart LR
     C["Client / SDK / MCP<br/>(Python · Node · Rust · HTTP · gRPC)"]
     A["Auth & Tenant Isolation<br/>(SHA-256 RBAC · Rate/Doc Quotas)"]
     F["Metadata Filter & TTL<br/>(RoaringBitmap · expires_at)"]
-    V["Dense Vector Engine<br/>(FP32 / SQ8 / 1-Bit BQ / PQ HNSW)"]
+    V["Dense Vector Engine<br/>(FP32 / SQ8 / 1-Bit BQ HNSW + PQ ADC)"]
     B["Lexical & Sparse<br/>(BM25 · WAND · ColBERT MaxSim)"]
     R["Time-Decay RRF<br/>(Exact-ID + Semantic + Recency)"]
     S["SWB2 WAL + LSM Segments<br/>(CRC32 Tombstones · Mmap)"]
@@ -184,6 +184,7 @@ flowchart LR
 - **Storage & Durability:** Multi-segment LSM (`MANIFEST.json` v6, immutable mmap segments, rotated `SWB2` LSN WAL, versioned CRC32 tombstones) with non-blocking background compaction and optional R2/B2 sync (`--features cloud-r2`, auto-restoring `__meta/keys.json` on startup when `SUTRA_R2_AUTO_RESTORE=true`).
 - **Multi-Tenancy:** Pin-counted LRU `CollectionPool` with OS `flock` directory guards, fail-closed hashed API keys, per-tenant namespace prefix enforcement, and Prometheus `/metrics`.
 - **Integrations:** Official LangChain (`SutraDBVectorStore`), LlamaIndex (`SutraDBLlamaIndexVectorStore`), zero-build embedded Developer Workbench (`/ui`), and interactive `sutra>` CLI shell.
+- **Clustering Note:** Multi-node Raft consensus (`src/cluster/raft.rs`) is experimental; production deployments should run single-node embedded or single-VPS `sutradb-server` backed by R2/B2 object storage sync.
 
 ---
 

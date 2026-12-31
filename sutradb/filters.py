@@ -8,7 +8,12 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import re
-import re._constants as _re_const
+try:
+    import re._constants as _re_const
+    import re._parser as _re_parser
+except ModuleNotFoundError:
+    import sre_constants as _re_const  # type: ignore[no-redef]
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 import math
 import numpy as np
 
@@ -216,7 +221,7 @@ def _compile_safe_regex(pattern: str) -> Optional[re.Pattern]:
         raise ValueError(f"Unsafe regex pattern: length exceeds {_MAX_REGEX_LENGTH} characters")
 
     try:
-        parsed = re._parser.parse(pattern)
+        parsed = _re_parser.parse(pattern)
     except re.error:
         return None
 

@@ -4,6 +4,12 @@
 console.log = (...args: unknown[]) => {
   console.error(...args);
 };
+console.info = (...args: unknown[]) => {
+  console.error(...args);
+};
+console.debug = (...args: unknown[]) => {
+  console.error(...args);
+};
 
 import { resolveConfig, stderrLog } from "./config";
 import { JsonRpcResponse, SutraMcpServer } from "./server";

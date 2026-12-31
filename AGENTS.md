@@ -1,6 +1,6 @@
 # SutraDB Repository Engineering Guardrails
 
-Always-on repository rules for `Sam-CodesAI/SutraDB` (v6.3.x Rust engine, gRPC/HTTP bridge, Python/Node SDKs, `sutradb-mcp@0.2.1`, and Next.js Cloud Control Plane).
+Always-on repository rules for `Sam-CodesAI/SutraDB` (v6.3.x Rust engine, gRPC/HTTP bridge, Python/Node SDKs, `sutradb-mcp@0.2.3`, and Next.js Cloud Control Plane).
 
 ## 1. Read Before Editing
 - Inspect exact structs, Cargo feature flags, HTTP routes, and database schemas before changing code; never invent symbols or API fields.

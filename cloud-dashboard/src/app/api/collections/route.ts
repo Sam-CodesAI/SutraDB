@@ -160,19 +160,34 @@ export async function POST(request: NextRequest) {
       method: "GET",
       bearerToken: adminKey,
     });
-    if (listUpstream.status === 200 && typeof listUpstream.data === "object" && listUpstream.data) {
-      const existing = normalizeCollections(
-        (listUpstream.data as { collections?: unknown }).collections,
-        prefix,
+    if (
+      listUpstream.status !== 200 ||
+      typeof listUpstream.data !== "object" ||
+      listUpstream.data === null
+    ) {
+      const errObj = listUpstream.data as { error?: string; detail?: string } | null;
+      return NextResponse.json(
+        {
+          error:
+            errObj?.error ||
+            errObj?.detail ||
+            `Unable to verify collection quota (engine returned HTTP ${listUpstream.status}).`,
+        },
+        { status: listUpstream.status === 503 ? 503 : 502 },
       );
-      if (existing.length >= profile.max_collections) {
-        return NextResponse.json(
-          {
-            error: `Collection quota reached (${existing.length}/${profile.max_collections}). Delete an existing collection or upgrade your plan.`,
-          },
-          { status: 403 },
-        );
-      }
+    }
+
+    const existing = normalizeCollections(
+      (listUpstream.data as { collections?: unknown }).collections,
+      prefix,
+    );
+    if (existing.length >= profile.max_collections) {
+      return NextResponse.json(
+        {
+          error: `Collection quota reached (${existing.length}/${profile.max_collections}). Delete an existing collection or upgrade your plan.`,
+        },
+        { status: 403 },
+      );
     }
 
     const createUpstream = await fetchSutraJson("/collections", {

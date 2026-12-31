@@ -92,7 +92,7 @@ export default function OpenGraphImage() {
           }}
         >
           <div style={{ display: "flex", gap: "10px" }}>
-            <span style={{ color: "#64D8E8", fontWeight: 700 }}>0.372 ms</span>
+            <span style={{ color: "#64D8E8", fontWeight: 700 }}>0.377 ms</span>
             <span style={{ color: "#A7B4C5" }}>5%-Filtered</span>
           </div>
           <div style={{ display: "flex", gap: "10px" }}>
@@ -100,7 +100,7 @@ export default function OpenGraphImage() {
             <span style={{ color: "#A7B4C5" }}>Hybrid Hit@1</span>
           </div>
           <div style={{ display: "flex", gap: "10px" }}>
-            <span style={{ color: "#42D69A", fontWeight: 700 }}>49.4 ms</span>
+            <span style={{ color: "#42D69A", fontWeight: 700 }}>42.7 ms</span>
             <span style={{ color: "#A7B4C5" }}>Cold BQ Restart</span>
           </div>
           <div style={{ display: "flex", gap: "10px" }}>

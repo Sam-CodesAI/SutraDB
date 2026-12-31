@@ -46,14 +46,14 @@ export const metadata = {
     absolute: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
   },
   description:
-    "Persistent AI agent memory powered by an embedded Rust hybrid vector + BM25 + time-decay engine (v6.3.0) and MCP server (sutradb-mcp@0.2.2). 0.377 ms 5%-filtered at 100% R@10 on 50K × 768d.",
+    "Persistent AI agent memory powered by an embedded Rust hybrid vector + BM25 + time-decay engine (v6.3.0) and MCP server (sutradb-mcp@0.2.3). 0.377 ms 5%-filtered at 100% R@10 on 50K × 768d.",
   alternates: {
     canonical: "https://sutradb-cloud.vercel.app",
   },
   openGraph: {
     title: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "Run npx -y sutradb-mcp locally at $0 or on SutraDB Cloud with isolated tenant namespaces, TTL, atomic correct(), and R2/B2 durability.",
+      "Run npx -y sutradb-mcp locally at $0 or on SutraDB Cloud with isolated tenant namespaces, TTL, logical-key correct(), and R2/B2 durability.",
     url: "https://sutradb-cloud.vercel.app",
     siteName: "SutraDB Cloud",
     type: "website",
@@ -63,7 +63,7 @@ export const metadata = {
     card: "summary_large_image",
     title: "SutraDB — AI Agent Memory & Rust Hybrid Vector + BM25 MCP Server",
     description:
-      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, native TTL/superseding, and sutradb-mcp@0.2.2.",
+      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, native TTL/superseding, and sutradb-mcp@0.2.3.",
     images: ["/opengraph-image"],
   },
 };
@@ -133,7 +133,7 @@ const WAYS_TO_BUILD = [
     title: "Drop-in memory for coding agents",
     description:
       "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp for remember, recall, correct, and forget tools locally or on Cloud.",
-    meta: "sutradb-mcp@0.2.2 · Glama Rated A",
+    meta: "sutradb-mcp@0.2.3 · Glama Rated A",
   },
 ];
 
@@ -219,7 +219,7 @@ const INTEGRATIONS = [
   },
   {
     name: "MCP Server",
-    pkg: "sutradb-mcp@0.2.1",
+    pkg: "sutradb-mcp@0.2.3",
     detail: "5 stdio tools for Claude Desktop, Cursor, and Windsurf. Glama Rated A.",
     href: MCP_URL,
   },
@@ -323,7 +323,7 @@ export default function LandingPage() {
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] hover:border-[var(--brand)]/40 hover:text-[var(--brand)] transition-colors whitespace-nowrap"
               >
-                <span>Official MCP Registry · v0.2.1</span>
+                <span>Official MCP Registry · v0.2.3</span>
               </a>
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] whitespace-nowrap">
                 <a

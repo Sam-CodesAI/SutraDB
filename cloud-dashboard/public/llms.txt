@@ -4,7 +4,7 @@
 
 ## Current Versions
 - Engine & SDKs (`sutradb-core`): `6.3.0` (MIT License)
-- MCP Server (`sutradb-mcp`): `0.2.2` (Glama Rated A)
+- MCP Server (`sutradb-mcp`): `0.2.3` (Glama Rated A)
 - Cloud Control Plane: `https://sutradb-cloud.vercel.app`
 
 ## Install
@@ -14,8 +14,8 @@
 - Rust crate / server binary (crates.io): `cargo add sutradb-core --no-default-features`
 
 ## Core Capabilities
-- Hybrid retrieval fusing Dense HNSW / SQ8 / 1-Bit BQ / PQ vectors with native BM25, WAND sparse, and ColBERT MaxSim via Time-Decay RRF.
-- Agent memory lifecycle: native TTL (`ttl_secs` / `expires_at`), atomic superseding (`correct()` / `supersedes_id` / `logical_key`), and MCP safety guardrails (explicit-user instruction, optional `reason` and `source` audit fields, `SUTRA_ALLOW_CORRECT=0` kill-switch).
+- Hybrid retrieval fusing Dense HNSW / SQ8 / 1-Bit BQ vectors and PQ ADC with native BM25, WAND sparse, and ColBERT MaxSim via Time-Decay RRF.
+- Agent memory lifecycle: native TTL (`ttl_secs` / `expires_at`), logical-key superseding (`correct()` / `supersedes_id` / `logical_key`), and MCP safety guardrails (explicit-user instruction, optional `reason` and `source` audit fields, `SUTRA_ALLOW_CORRECT=0` kill-switch).
 - Durability: binary `SWB2` LSN WAL + immutable mmap LSM segments (`MANIFEST.json` v6) + versioned CRC32 tombstones + optional Cloudflare R2 / Backblaze B2 object-storage sync (`--features cloud-r2`).
 - Local-to-cloud parity: run embedded at $0 locally or switch to multi-tenant SutraDB Cloud with `SUTRA_URL` + `SUTRA_API_KEY`.
 

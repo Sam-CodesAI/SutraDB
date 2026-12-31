@@ -108,6 +108,43 @@ create table if not exists public.upgrade_requests (
 create index if not exists upgrade_requests_user_created_idx
   on public.upgrade_requests (user_id, created_at desc);
 
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'upgrade_requests_status_check'
+      and conrelid = 'public.upgrade_requests'::regclass
+  ) then
+    alter table public.upgrade_requests
+      add constraint upgrade_requests_status_check
+      check (status in ('pending', 'approved', 'rejected'));
+  end if;
+
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'upgrade_requests_target_tier_check'
+      and conrelid = 'public.upgrade_requests'::regclass
+  ) then
+    alter table public.upgrade_requests
+      add constraint upgrade_requests_target_tier_check
+      check (target_tier in ('pro', 'scale'));
+  end if;
+
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'upgrade_requests_use_case_length_check'
+      and conrelid = 'public.upgrade_requests'::regclass
+  ) then
+    alter table public.upgrade_requests
+      add constraint upgrade_requests_use_case_length_check
+      check (char_length(use_case) <= 2000);
+  end if;
+end
+$$;
+
 -- 4. Slug generator helper for clean slug-xxxx workspace IDs
 create or replace function public.generate_workspace_slug(p_seed text, p_user_id uuid)
 returns text
@@ -310,6 +347,52 @@ create trigger protect_profile_fields
   before update on public.profiles
   for each row execute function public.guard_profile_update();
 
+-- 6b. Guard profile inserts: force Hobby defaults for non-service_role end-user sessions
+create or replace function public.guard_profile_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is not null and coalesce(auth.role(), '') <> 'service_role' then
+    new.tier := 'hobby';
+    new.max_docs := 50000;
+    new.max_collections := 3;
+    new.max_qps := 10;
+    new.onboarding_completed := false;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists protect_profile_insert on public.profiles;
+create trigger protect_profile_insert
+  before insert on public.profiles
+  for each row execute function public.guard_profile_insert();
+
+-- 6c. Guard upgrade_requests inserts: force pending status for non-service_role end-user sessions
+create or replace function public.guard_upgrade_request_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is not null and coalesce(auth.role(), '') <> 'service_role' then
+    new.status := 'pending';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists protect_upgrade_request_insert on public.upgrade_requests;
+create trigger protect_upgrade_request_insert
+  before insert on public.upgrade_requests
+  for each row execute function public.guard_upgrade_request_insert();
+
 -- 7. Strict Row-Level Security (RLS)
 alter table public.profiles enable row level security;
 alter table public.api_keys enable row level security;
@@ -355,13 +438,7 @@ create policy "Admin owner can view all api keys"
 drop policy if exists "Users can insert own api keys" on public.api_keys;
 drop policy if exists "Users can update own api keys" on public.api_keys;
 drop policy if exists "Users can delete own api keys" on public.api_keys;
-
 drop policy if exists "Admin owner can update api keys" on public.api_keys;
-create policy "Admin owner can update api keys"
-  on public.api_keys
-  for update
-  using (public.is_sutra_owner())
-  with check (public.is_sutra_owner());
 
 -- All tenant API key mutations must go through server-side Next.js routes (service_role)
 revoke insert, update, delete, truncate, references, trigger on table public.api_keys from anon, authenticated;

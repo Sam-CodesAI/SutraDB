@@ -253,8 +253,8 @@ impl SutraGrpcService {
         if !p.allows_collection(&ce.name) {
             return false;
         }
-        if let (Some(req_ns), Some(owner_ns)) = (&p.tenant_namespace, &ce.owner_tenant) {
-            if req_ns != owner_ns {
+        if let Some(ref req_ns) = p.tenant_namespace {
+            if ce.owner_tenant.as_deref() != Some(req_ns.as_str()) {
                 return false;
             }
         }
@@ -271,10 +271,17 @@ impl SutraGrpcService {
         };
         if let Some(ref req_ns) = p.tenant_namespace {
             if let Some(ce) = self.pool.get_catalog_entry(name).await {
-                if let Some(ref owner) = ce.owner_tenant {
-                    if owner != req_ns {
+                match ce.owner_tenant.as_deref() {
+                    Some(owner) if owner == req_ns.as_str() => {}
+                    Some(_) => {
                         return Err(Box::new(Status::permission_denied(format!(
                             "Collection '{}' belongs to a different tenant",
+                            name
+                        ))));
+                    }
+                    None => {
+                        return Err(Box::new(Status::permission_denied(format!(
+                            "Collection '{}' has no tenant owner and is restricted to cluster-admin",
                             name
                         ))));
                     }
@@ -1133,8 +1140,16 @@ impl SutraService for SutraGrpcService {
         let req = request.into_inner();
         let policy = self
             .auth
-            .authorize_grpc_metadata(&meta, Role::Read, Some(&req.collection_name))
+            .authorize_grpc_metadata(&meta, Role::Admin, Some(&req.collection_name))
             .inspect_err(|_| self.metrics.record_error())?;
+        if let Some(ref p) = policy {
+            if p.role != Role::Admin || p.tenant_namespace.is_some() {
+                self.metrics.record_error();
+                return Err(Status::permission_denied(
+                    "TermStats requires cluster-admin privileges (role='admin' with no tenant_namespace)",
+                ));
+            }
+        }
         self.ensure_tenant_collection_access(policy.as_ref(), &req.collection_name)
             .await
             .map_err(|e| *e)
@@ -1704,3 +1719,203 @@ impl SutraGrpcService {
         }))
     }
 }
+
+#[cfg(test)]
+mod batch2_isolation_tests {
+    use super::*;
+    use crate::grpc::auth::{AuthConfig, CreateKeySpec};
+    use crate::grpc::proto::sutra_service_server::SutraService;
+    use std::collections::HashMap;
+    use tonic::metadata::MetadataValue;
+
+    fn make_entry(name: &str, owner: Option<&str>) -> CatalogEntry {
+        CatalogEntry {
+            name: name.to_string(),
+            dimension: 4,
+            metric: Metric::Cosine,
+            enable_wal: false,
+            storage_dir: None,
+            owner_tenant: owner.map(str::to_string),
+            owner_key_id: None,
+            doc_count_hint: 0,
+            disk_bytes_hint: 0,
+            namespace_doc_counts: HashMap::new(),
+            remote_r2_pending: false,
+            r2_synced_lsn: 0,
+            r2_last_sync_ts: 0,
+            r2_generation: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn unowned_collection_fails_closed_for_tenant_keys() {
+        let service = SutraGrpcService::with_auth(None, AuthConfig::default());
+        let auth = service.auth_registry();
+        let (_t_secret, _) = auth
+            .create_key(CreateKeySpec {
+                role: Role::Admin,
+                collections: Some(vec!["*".into()]),
+                prefixes: Some(vec![]),
+                tenant_namespace: Some("ns_a".into()),
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+        let mut t_meta = tonic::metadata::MetadataMap::new();
+        t_meta.insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {}", _t_secret)).unwrap(),
+        );
+        let tenant_policy = auth
+            .authorize_grpc_metadata(&t_meta, Role::Admin, None)
+            .unwrap()
+            .unwrap();
+
+        let (_a_secret, _) = auth
+            .create_key(CreateKeySpec {
+                role: Role::Admin,
+                collections: Some(vec!["*".into()]),
+                prefixes: Some(vec![]),
+                tenant_namespace: None,
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+        let mut a_meta = tonic::metadata::MetadataMap::new();
+        a_meta.insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {}", _a_secret)).unwrap(),
+        );
+        let admin_policy = auth
+            .authorize_grpc_metadata(&a_meta, Role::Admin, None)
+            .unwrap()
+            .unwrap();
+
+        let unowned = make_entry("legacy_shared", None);
+        let owned_a = make_entry("ns_a_notes", Some("ns_a"));
+        let owned_b = make_entry("ns_b_notes", Some("ns_b"));
+
+        assert!(!SutraGrpcService::policy_allows_catalog_entry(
+            Some(&tenant_policy),
+            &unowned
+        ));
+        assert!(SutraGrpcService::policy_allows_catalog_entry(
+            Some(&tenant_policy),
+            &owned_a
+        ));
+        assert!(!SutraGrpcService::policy_allows_catalog_entry(
+            Some(&tenant_policy),
+            &owned_b
+        ));
+        assert!(SutraGrpcService::policy_allows_catalog_entry(
+            Some(&admin_policy),
+            &unowned
+        ));
+
+        let col = NativeCollection::new("legacy_shared".into(), 4, Metric::Cosine, None, false)
+            .unwrap();
+        service
+            .pool
+            .insert_new_collection(unowned, col)
+            .await;
+
+        let denied = service
+            .ensure_tenant_collection_access(Some(&tenant_policy), "legacy_shared")
+            .await;
+        assert!(denied.is_err());
+        assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+
+        let allowed = service
+            .ensure_tenant_collection_access(Some(&admin_policy), "legacy_shared")
+            .await;
+        assert!(allowed.is_ok());
+    }
+
+    #[tokio::test]
+    async fn term_stats_restricted_to_cluster_admin() {
+        let service = SutraGrpcService::with_auth(None, AuthConfig::default());
+        let auth = service.auth_registry();
+        let (tenant_admin_key, _) = auth
+            .create_key(CreateKeySpec {
+                role: Role::Admin,
+                collections: Some(vec!["*".into()]),
+                prefixes: Some(vec![]),
+                tenant_namespace: Some("ns_a".into()),
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+        let (read_key, _) = auth
+            .create_key(CreateKeySpec {
+                role: Role::Read,
+                collections: Some(vec!["*".into()]),
+                prefixes: Some(vec![]),
+                tenant_namespace: None,
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+        let (cluster_admin_key, _) = auth
+            .create_key(CreateKeySpec {
+                role: Role::Admin,
+                collections: Some(vec!["*".into()]),
+                prefixes: Some(vec![]),
+                tenant_namespace: None,
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+
+        let col = NativeCollection::new("shared".into(), 4, Metric::Cosine, None, false).unwrap();
+        service
+            .pool
+            .insert_new_collection(make_entry("shared", Some("ns_a")), col)
+            .await;
+
+        for bad_key in [&tenant_admin_key, &read_key] {
+            let mut req = Request::new(TermStatsRequest {
+                collection_name: "shared".into(),
+                query_text: "secret".into(),
+            });
+            req.metadata_mut().insert(
+                "authorization",
+                MetadataValue::try_from(format!("Bearer {}", bad_key)).unwrap(),
+            );
+            let err = service
+                .term_stats(req)
+                .await
+                .expect_err("non-cluster-admin must be denied TermStats");
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        }
+
+        let mut ok_req = Request::new(TermStatsRequest {
+            collection_name: "shared".into(),
+            query_text: "secret".into(),
+        });
+        ok_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {}", cluster_admin_key)).unwrap(),
+        );
+        let ok = service
+            .term_stats(ok_req)
+            .await
+            .expect("cluster-admin should be allowed TermStats");
+        assert_eq!(ok.into_inner().doc_count, 0);
+    }
+}
+
