@@ -310,7 +310,7 @@ set search_path = public
 as $$
 begin
   -- Allow privileged SQL editor / service_role migrations while protecting end-user sessions
-  if auth.uid() is not null then
+  if auth.uid() is not null and coalesce(auth.role(), '') <> 'service_role' then
     if new.tier is distinct from old.tier
       or new.max_docs is distinct from old.max_docs
       or new.max_collections is distinct from old.max_collections
@@ -404,16 +404,31 @@ create trigger protect_profile_insert
   before insert on public.profiles
   for each row execute function public.guard_profile_insert();
 
--- 6c. Guard upgrade_requests inserts: force pending status for non-service_role end-user sessions
+-- 6c. Guard upgrade_requests inserts: force pending status for non-service_role sessions & atomically cap pending requests at 3
 create or replace function public.guard_upgrade_request_insert()
 returns trigger
 language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_pending_count int;
 begin
   if auth.uid() is not null and coalesce(auth.role(), '') <> 'service_role' then
     new.status := 'pending';
+  end if;
+
+  if new.status = 'pending' then
+    perform pg_advisory_xact_lock(hashtext('upgrade_requests:' || new.user_id::text));
+    select count(*)
+      into v_pending_count
+      from public.upgrade_requests
+      where user_id = new.user_id
+        and status = 'pending';
+    if v_pending_count >= 3 then
+      raise exception 'Pending upgrade request limit reached (max 3 pending requests).'
+        using errcode = '22023';
+    end if;
   end if;
 
   return new;
@@ -426,6 +441,49 @@ drop trigger if exists protect_upgrade_request_insert on public.upgrade_requests
 create trigger protect_upgrade_request_insert
   before insert on public.upgrade_requests
   for each row execute function public.guard_upgrade_request_insert();
+
+-- 6d. Atomic API key cap trigger: serialize concurrent inserts per user and enforce Hobby max 2 active keys
+create or replace function public.guard_api_key_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_tier text;
+  v_active_count int;
+begin
+  if new.revoked_at is null then
+    perform pg_advisory_xact_lock(hashtext('api_keys:' || new.user_id::text));
+
+    select lower(coalesce(tier, 'hobby'))
+      into v_tier
+      from public.profiles
+      where id = new.user_id;
+
+    if coalesce(v_tier, 'hobby') = 'hobby' then
+      select count(*)
+        into v_active_count
+        from public.api_keys
+        where user_id = new.user_id
+          and revoked_at is null;
+      if v_active_count >= 2 then
+        raise exception 'Hobby tier supports at most 2 active API keys. Revoke an unused key before creating another.'
+          using errcode = '22023';
+      end if;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke all on function public.guard_api_key_insert() from public, anon, authenticated;
+
+drop trigger if exists protect_api_key_insert on public.api_keys;
+create trigger protect_api_key_insert
+  before insert on public.api_keys
+  for each row execute function public.guard_api_key_insert();
 
 -- 7. Strict Row-Level Security (RLS)
 alter table public.profiles enable row level security;

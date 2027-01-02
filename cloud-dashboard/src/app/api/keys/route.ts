@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { assertSameOrigin } from "@/lib/csrf";
 import { createServiceRoleClient, requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
@@ -88,6 +89,10 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;

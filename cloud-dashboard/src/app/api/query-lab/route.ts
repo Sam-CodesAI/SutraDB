@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { assertSameOrigin } from "@/lib/csrf";
 import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, resolveTenantCollection } from "@/lib/sutradb";
 import type { QueryLabTimeDecay } from "@/lib/types";
@@ -15,8 +16,14 @@ interface QueryLabInput {
 }
 
 const VALID_CURVES = new Set(["exponential", "linear", "gaussian", "exp", "lin", "gauss"]);
+const MAX_TEXT_LENGTH = 32_768;
+const MAX_VECTOR_LENGTH = 4_096;
 
 export async function POST(request: NextRequest) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;
@@ -48,12 +55,24 @@ export async function POST(request: NextRequest) {
   }
 
   const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (text.length > MAX_TEXT_LENGTH) {
+    return NextResponse.json(
+      { error: `'text' must be at most ${MAX_TEXT_LENGTH} characters.` },
+      { status: 400 },
+    );
+  }
 
   let vector: number[] | undefined;
   if (body.vector !== undefined && body.vector !== null) {
     if (!Array.isArray(body.vector) || body.vector.length === 0) {
       return NextResponse.json(
         { error: "'vector' must be a non-empty array of finite numbers." },
+        { status: 400 },
+      );
+    }
+    if (body.vector.length > MAX_VECTOR_LENGTH) {
+      return NextResponse.json(
+        { error: `'vector' supports at most ${MAX_VECTOR_LENGTH} dimensions.` },
         { status: 400 },
       );
     }

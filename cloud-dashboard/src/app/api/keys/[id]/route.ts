@@ -1,12 +1,17 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { assertSameOrigin } from "@/lib/csrf";
 import { createServiceRoleClient, requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 import type { ApiKeyRow } from "@/lib/types";
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ id: string }> },
 ) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;
@@ -16,6 +21,14 @@ export async function DELETE(
   const { id } = await context.params;
   if (!id || id.length > 128) {
     return NextResponse.json({ error: "Invalid key ID" }, { status: 400 });
+  }
+
+  const writeDb = createServiceRoleClient();
+  if (!writeDb) {
+    return NextResponse.json(
+      { error: "Server requires SUPABASE_SERVICE_ROLE_KEY to revoke API keys safely." },
+      { status: 503 },
+    );
   }
 
   const { supabase, user } = auth;
@@ -82,7 +95,6 @@ export async function DELETE(
   }
 
   const revokedAt = keyRow.revoked_at ?? new Date().toISOString();
-  const writeDb = createServiceRoleClient() ?? supabase;
   const { data: updatedRow, error: updateError } = await writeDb
     .from("api_keys")
     .update({ revoked_at: revokedAt })

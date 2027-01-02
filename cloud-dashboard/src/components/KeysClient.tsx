@@ -9,7 +9,6 @@ import {
   Braces,
   Check,
   KeyRound,
-  Loader2,
   Plus,
   ShieldAlert,
   Trash2,
@@ -19,7 +18,13 @@ import { CopyButton } from "@/components/CopyButton";
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
-import { ConfirmDialog, EmptyState, PageHeader, StatusPill } from "@/components/ui";
+import {
+  EmptyState,
+  HoldToConfirmButton,
+  PageHeader,
+  ProgressActionButton,
+  StatusPill,
+} from "@/components/ui";
 import { buildAgentSkillMarkdown, buildMcpConfigJson } from "@/lib/agentSkill";
 import type { ApiKeyRole, ApiKeyRow } from "@/lib/types";
 
@@ -55,9 +60,6 @@ export function KeysClient() {
   const [skillCopied, setSkillCopied] = useState(false);
   const [mcpCopied, setMcpCopied] = useState(false);
   const [savedChecked, setSavedChecked] = useState(false);
-
-  // Revoke ConfirmDialog + 5s Undo State
-  const [revokeTarget, setRevokeTarget] = useState<ApiKeyRow | null>(null);
   const [pendingRevokeIds, setPendingRevokeIds] = useState<string[]>([]);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -247,7 +249,6 @@ export function KeysClient() {
   };
 
   const scheduleRevoke = (row: ApiKeyRow) => {
-    setRevokeTarget(null);
     setError(null);
     setPendingRevokeIds((prev) => (prev.includes(row.id) ? prev : [...prev, row.id]));
 
@@ -468,14 +469,14 @@ export function KeysClient() {
                             Revoking in 5s...
                           </span>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => setRevokeTarget(key)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="h-3 w-3" aria-hidden="true" />
-                            <span>Revoke</span>
-                          </button>
+                          <HoldToConfirmButton
+                            onConfirm={() => scheduleRevoke(key)}
+                            label="Revoke"
+                            holdingLabel="Hold..."
+                            ariaLabel={`Hold to revoke API key ${key.name}`}
+                            icon={<Trash2 className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                            className="rounded-lg px-2.5 py-1 text-[11px] font-medium"
+                          />
                         )}
                       </td>
                     </tr>
@@ -636,14 +637,13 @@ export function KeysClient() {
                   >
                     Cancel
                   </button>
-                  <button
+                  <ProgressActionButton
                     type="submit"
-                    disabled={creating}
-                    className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
-                  >
-                    {creating && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                    <span>{creating ? "Minting..." : "Mint Secret Key"}</span>
-                  </button>
+                    loading={creating}
+                    idleLabel="Mint Secret Key"
+                    loadingLabel="Minting..."
+                    size="sm"
+                  />
                 </div>
               </form>
             ) : (
@@ -723,22 +723,6 @@ export function KeysClient() {
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={revokeTarget !== null}
-        title={revokeTarget ? `Revoke '${revokeTarget.name}'?` : "Revoke API key?"}
-        description={
-          revokeTarget
-            ? `Prefix ${revokeTarget.key_prefix}... will stop authenticating requests after a 5-second Undo countdown window.`
-            : ""
-        }
-        confirmLabel="Revoke Key"
-        tone="danger"
-        onConfirm={() => {
-          if (revokeTarget) scheduleRevoke(revokeTarget);
-        }}
-        onCancel={() => setRevokeTarget(null)}
-      />
     </div>
   );
 }

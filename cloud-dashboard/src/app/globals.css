@@ -38,8 +38,6 @@ html.dark {
   --border-hairline: #27272A;
   --text-primary: #FAFAFA;
   --text-muted: #A1A1AA;
-  --accent-amber: #F59E0B;
-  --accent-amber-hover: #D97706;
   --status-healthy: #22C55E;
   --status-danger: #EF4444;
 
@@ -87,8 +85,6 @@ html.light {
   --border-hairline: #E4E4E7;
   --text-primary: #09090B;
   --text-muted: #52525B;
-  --accent-amber: #D97706;
-  --accent-amber-hover: #B45309;
   --status-healthy: #16A34A;
   --status-danger: #DC2626;
 
@@ -132,8 +128,6 @@ html.light {
   --color-border: var(--border-hairline);
   --color-foreground: var(--text-primary);
   --color-muted: var(--text-muted);
-  --color-amber-accent: var(--accent-amber);
-  --color-amber-accent-hover: var(--accent-amber-hover);
   --color-healthy: var(--status-healthy);
 
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -462,14 +456,6 @@ html.light .hover\:text-\[\#FAFAFA\]:hover {
 
 html.light .text-\[\#A1A1AA\] {
   color: #52525B;
-}
-
-html.light .text-\[\#F59E0B\] {
-  color: #B45309;
-}
-
-html.light .text-\[\#FDE68A\] {
-  color: #92400E;
 }
 
 html.light .btn-primary-brand {

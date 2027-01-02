@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { assertSameOrigin } from "@/lib/csrf";
 import { safeDecodeURIComponent } from "@/lib/safeRedirect";
 import { requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
@@ -6,9 +7,13 @@ import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 const SAFE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export async function POST(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ name: string }> },
 ) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;

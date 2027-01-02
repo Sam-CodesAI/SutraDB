@@ -10,14 +10,17 @@ import {
   CloudUpload,
   FlaskConical,
   HardDrive,
-  Loader2,
   RefreshCw,
   Trash2,
 } from "lucide-react";
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
-import { ConfirmDialog, SurfaceCard } from "@/components/ui";
+import {
+  HoldToConfirmButton,
+  ProgressActionButton,
+  SurfaceCard,
+} from "@/components/ui";
 import { safeDecodeURIComponent } from "@/lib/safeRedirect";
 import type { CollectionDetailResponse } from "@/lib/types";
 
@@ -37,7 +40,6 @@ export function CollectionDetailClient({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [backingUp, setBackingUp] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [pendingDelete, setPendingDelete] = useState(false);
 
   const loadDetail = useCallback(async () => {
@@ -127,7 +129,6 @@ export function CollectionDetailClient({
   };
 
   const scheduleDelete = () => {
-    setConfirmDelete(false);
     setPendingDelete(true);
 
     countdownToast({
@@ -315,19 +316,16 @@ export function CollectionDetailClient({
               </p>
             </div>
 
-            <button
-              type="button"
-              disabled={backingUp || standby}
+            <ProgressActionButton
+              loading={backingUp}
+              disabled={standby}
               onClick={() => void handleBackupNow()}
-              className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2.5 text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {backingUp ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <CloudUpload className="h-4 w-4" aria-hidden="true" />
-              )}
-              <span>{backingUp ? "Backing up to R2..." : "Backup to R2 Now"}</span>
-            </button>
+              idleIcon={<CloudUpload className="h-4 w-4 shrink-0" aria-hidden="true" />}
+              idleLabel="Backup to R2 Now"
+              loadingLabel="Backing up to R2..."
+              size="md"
+              className="whitespace-nowrap shrink-0"
+            />
           </section>
 
           {/* Danger Zone */}
@@ -336,7 +334,7 @@ export function CollectionDetailClient({
               <h2 className="text-sm font-semibold text-[var(--danger)]">Danger Zone</h2>
               <p className="text-xs text-[var(--text-secondary)]">
                 Drop <code className="font-mono text-[var(--text)]">{collectionName}</code>{" "}
-                permanently from SutraDB Server (with a 5-second Undo countdown window).
+                permanently from SutraDB Server (hold to confirm, then 5-second Undo window).
               </p>
             </div>
 
@@ -345,29 +343,19 @@ export function CollectionDetailClient({
                 Scheduled for deletion...
               </span>
             ) : (
-              <button
-                type="button"
+              <HoldToConfirmButton
                 disabled={standby}
-                onClick={() => setConfirmDelete(true)}
-                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--danger)]/50 bg-[var(--danger)]/10 px-4 py-2 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] disabled:opacity-50 cursor-pointer shrink-0"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Delete Collection</span>
-              </button>
+                onConfirm={scheduleDelete}
+                label="Hold to Delete"
+                holdingLabel="Keep holding..."
+                ariaLabel={`Hold to delete collection ${collectionName}`}
+                icon={<Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                className="rounded-[10px] px-4 py-2 text-xs shrink-0"
+              />
             )}
           </section>
         </>
       )}
-
-      <ConfirmDialog
-        open={confirmDelete}
-        title={`Delete '${collectionName}'?`}
-        description="This drops the collection and its local WAL/segment files after a 5-second Undo countdown window."
-        confirmLabel="Delete Collection"
-        tone="danger"
-        onConfirm={scheduleDelete}
-        onCancel={() => setConfirmDelete(false)}
-      />
     </div>
   );
 }

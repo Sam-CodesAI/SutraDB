@@ -1,13 +1,18 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isAdminUser } from "@/lib/admin";
+import { assertSameOrigin } from "@/lib/csrf";
 import { safeDecodeURIComponent } from "@/lib/safeRedirect";
 import { createServiceRoleClient, requireApiAuth } from "@/lib/supabase/server";
 import { fetchSutraJson, getSutraServerConfig } from "@/lib/sutradb";
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ keyId: string }> },
 ) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;
@@ -25,6 +30,14 @@ export async function DELETE(
   const decodedKeyId = decodedRaw.trim();
   if (!decodedKeyId || decodedKeyId.length > 128 || /[\r\n/\\]/.test(decodedKeyId)) {
     return NextResponse.json({ error: "Invalid key_id parameter." }, { status: 400 });
+  }
+
+  const db = createServiceRoleClient();
+  if (!db) {
+    return NextResponse.json(
+      { error: "Server requires SUPABASE_SERVICE_ROLE_KEY to revoke cluster keys safely." },
+      { status: 503 },
+    );
   }
 
   let adminKey = "";
@@ -65,7 +78,6 @@ export async function DELETE(
     }
 
     // All api_keys mutations require service_role (direct authenticated UPDATE is revoked)
-    const db = createServiceRoleClient() ?? auth.supabase;
     const { error: dbError } = await db
       .from("api_keys")
       .update({ revoked_at: new Date().toISOString() })

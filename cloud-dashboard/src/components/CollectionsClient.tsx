@@ -8,7 +8,6 @@ import {
   Clock,
   FlaskConical,
   Layers,
-  Loader2,
   Plus,
   RefreshCw,
   Settings2,
@@ -18,7 +17,13 @@ import {
 import { useDashboard } from "@/components/DashboardContext";
 import { SutraLoader } from "@/components/SutraLogo";
 import { useToast } from "@/components/ToastProvider";
-import { EmptyState, PageHeader, StatusPill } from "@/components/ui";
+import {
+  EmptyState,
+  HoldToConfirmButton,
+  PageHeader,
+  ProgressActionButton,
+  StatusPill,
+} from "@/components/ui";
 import type { CollectionsListResponse, CollectionSummary } from "@/lib/types";
 
 const DIMENSION_PRESETS = [128, 384, 768, 1536] as const;
@@ -51,8 +56,7 @@ export function CollectionsClient() {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // 2-step delete + 5s undo state
-  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  // 5s undo delete state
   const [pendingDeleteNames, setPendingDeleteNames] = useState<string[]>([]);
 
   const suffixInputRef = useRef<HTMLInputElement | null>(null);
@@ -155,7 +159,6 @@ export function CollectionsClient() {
   };
 
   const scheduleDelete = (fullName: string) => {
-    setConfirmDeleteName(null);
     setError(null);
     setPendingDeleteNames((prev) => (prev.includes(fullName) ? prev : [...prev, fullName]));
 
@@ -331,7 +334,6 @@ export function CollectionsClient() {
               </thead>
               <tbody className="divide-y divide-[var(--line)]">
                 {collections.map((col) => {
-                  const confirming = confirmDeleteName === col.name;
                   const pendingDelete = pendingDeleteNames.includes(col.name);
                   const suffixName = col.name.startsWith(`${profile.tenant_namespace}_`)
                     ? col.name.slice(`${profile.tenant_namespace}_`.length)
@@ -388,32 +390,15 @@ export function CollectionsClient() {
                             <span className="font-mono text-[11px] text-[var(--warning)]">
                               Deleting in 5s...
                             </span>
-                          ) : confirming ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => scheduleDelete(col.name)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--danger)] px-2.5 py-1 text-[11px] font-semibold text-[var(--on-danger)] hover:opacity-90 cursor-pointer"
-                              >
-                                <span>Confirm Delete</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteName(null)}
-                                className="rounded-lg border border-[var(--line)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                            </>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteName(col.name)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)] hover:text-[var(--on-danger)] transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="h-3 w-3" aria-hidden="true" />
-                              <span>Delete</span>
-                            </button>
+                            <HoldToConfirmButton
+                              onConfirm={() => scheduleDelete(col.name)}
+                              label="Delete"
+                              holdingLabel="Hold..."
+                              ariaLabel={`Hold to delete collection ${col.name}`}
+                              icon={<Trash2 className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                              className="rounded-lg px-2.5 py-1 text-[11px] font-medium"
+                            />
                           )}
                         </div>
                       </td>
@@ -542,16 +527,13 @@ export function CollectionsClient() {
                 >
                   Cancel
                 </button>
-                <button
+                <ProgressActionButton
                   type="submit"
-                  disabled={creating}
-                  className="btn-primary-brand inline-flex items-center gap-2 rounded-[10px] px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
-                >
-                  {creating && (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  )}
-                  <span>{creating ? "Creating..." : "Create with WAL"}</span>
-                </button>
+                  loading={creating}
+                  idleLabel="Create with WAL"
+                  loadingLabel="Creating..."
+                  size="sm"
+                />
               </div>
             </form>
           </div>

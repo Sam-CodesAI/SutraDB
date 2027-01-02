@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { assertSameOrigin } from "@/lib/csrf";
 import { requireApiAuth } from "@/lib/supabase/server";
 import {
   deterministicSeedVector,
@@ -16,7 +17,15 @@ interface QuickUpsertInput {
   supersedes_id?: unknown;
 }
 
+const MAX_TEXT_LENGTH = 32_768;
+const MAX_ID_LENGTH = 128;
+const MAX_TTL_SECS = 315_360_000; // 10 years
+
 export async function POST(request: NextRequest) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;
@@ -51,19 +60,31 @@ export async function POST(request: NextRequest) {
   if (!text) {
     return NextResponse.json({ error: "Document 'text' is required." }, { status: 400 });
   }
+  if (text.length > MAX_TEXT_LENGTH) {
+    return NextResponse.json(
+      { error: `'text' must be at most ${MAX_TEXT_LENGTH} characters.` },
+      { status: 400 },
+    );
+  }
 
   const docId =
     typeof body.id === "string" && body.id.trim()
       ? body.id.trim()
       : `mem_${Date.now()}`;
+  if (docId.length > MAX_ID_LENGTH) {
+    return NextResponse.json(
+      { error: `'id' must be at most ${MAX_ID_LENGTH} characters.` },
+      { status: 400 },
+    );
+  }
 
   let ttlSecs: number | undefined;
   if (body.ttl_secs !== undefined && body.ttl_secs !== null && body.ttl_secs !== "") {
     const parsed =
       typeof body.ttl_secs === "number" ? body.ttl_secs : Number(body.ttl_secs);
-    if (!Number.isInteger(parsed) || parsed < 0) {
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_TTL_SECS) {
       return NextResponse.json(
-        { error: "'ttl_secs' must be a non-negative integer." },
+        { error: `'ttl_secs' must be an integer between 0 and ${MAX_TTL_SECS}.` },
         { status: 400 },
       );
     }
@@ -74,10 +95,22 @@ export async function POST(request: NextRequest) {
     typeof body.logical_key === "string" && body.logical_key.trim()
       ? body.logical_key.trim()
       : undefined;
+  if (logicalKey && logicalKey.length > MAX_ID_LENGTH) {
+    return NextResponse.json(
+      { error: `'logical_key' must be at most ${MAX_ID_LENGTH} characters.` },
+      { status: 400 },
+    );
+  }
   const supersedesId =
     typeof body.supersedes_id === "string" && body.supersedes_id.trim()
       ? body.supersedes_id.trim()
       : undefined;
+  if (supersedesId && supersedesId.length > MAX_ID_LENGTH) {
+    return NextResponse.json(
+      { error: `'supersedes_id' must be at most ${MAX_ID_LENGTH} characters.` },
+      { status: 400 },
+    );
+  }
 
   try {
     const statsRes = await fetchSutraJson(

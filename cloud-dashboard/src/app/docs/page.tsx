@@ -361,12 +361,21 @@ export default function DocsPage() {
               Desktop, Cursor, or Windsurf for persistent{" "}
               <code className="font-mono text-[var(--text)]">remember</code>,{" "}
               <code className="font-mono text-[var(--text)]">recall</code>,{" "}
+              <code className="font-mono text-[var(--text)]">list_memories</code>,{" "}
+              <code className="font-mono text-[var(--text)]">get_memory</code>,{" "}
               <code className="font-mono text-[var(--text)]">correct</code>, and{" "}
               <code className="font-mono text-[var(--text)]">forget</code> tools with{" "}
               <code className="font-mono text-[var(--text)]">ttl_secs</code>,{" "}
               <code className="font-mono text-[var(--text)]">supersedes_id</code>, and{" "}
-              <code className="font-mono text-[var(--text)]">logical_key</code>. Omit env vars for
-              $0 local embedded storage, or set{" "}
+              <code className="font-mono text-[var(--text)]">logical_key</code> (
+              <code className="font-mono text-[var(--text)]">list_memories</code> &amp;{" "}
+              <code className="font-mono text-[var(--text)]">get_memory</code> ship in{" "}
+              <code className="font-mono text-[var(--text)]">0.3.0</code>). Set{" "}
+              <code className="font-mono text-[var(--text)]">SUTRA_ALLOW_CORRECT=0</code> to make
+              memories append-only by disabling{" "}
+              <code className="font-mono text-[var(--text)]">correct</code> and overwrite/supersede
+              paths in <code className="font-mono text-[var(--text)]">remember</code>. Omit cloud
+              env vars for $0 local embedded storage, or set{" "}
               <code className="font-mono text-[var(--text)]">SUTRA_URL</code> +{" "}
               <code className="font-mono text-[var(--text)]">SUTRA_API_KEY</code> +{" "}
               <code className="font-mono text-[var(--text)]">SUTRA_NAMESPACE</code> for SutraDB

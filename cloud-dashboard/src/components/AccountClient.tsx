@@ -48,6 +48,7 @@ export function AccountClient() {
   const [firstName, setFirstName] = useState(profile.first_name || "");
   const [lastName, setLastName] = useState(profile.last_name || "");
   const [username, setUsername] = useState(profile.github_username || "");
+  const [canEditUsername, setCanEditUsername] = useState(false);
   const [secondaryEmail, setSecondaryEmail] = useState(profile.secondary_email || "");
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -76,15 +77,22 @@ export function AccountClient() {
 
   const fetchAccountSecurity = useCallback(async () => {
     const supabase = createClient();
-    const [userRes, identitiesRes, factorsRes] = await Promise.all([
+    const [userRes, identitiesRes, factorsRes, profileMetaRes] = await Promise.all([
       supabase.auth.getUser(),
       supabase.auth.getUserIdentities(),
       supabase.auth.mfa.listFactors(),
+      fetch("/api/profile", { method: "GET", cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
     ]);
     const verified = (factorsRes.data?.totp ?? []).find((f) => f.status === "verified");
     return {
       email: userRes.data.user?.email || "",
       identities: identitiesRes.data?.identities ?? [],
+      canEditGithubUsername: Boolean(
+        (profileMetaRes as { can_edit_github_username?: unknown } | null)
+          ?.can_edit_github_username,
+      ),
       factor: verified
         ? {
             id: verified.id,
@@ -103,6 +111,7 @@ export function AccountClient() {
         setNewEmail(data.email);
       }
       setIdentities(data.identities);
+      setCanEditUsername(data.canEditGithubUsername);
       setVerifiedFactor(data.factor);
     } catch {
       // Leave current UI state
@@ -121,6 +130,7 @@ export function AccountClient() {
           setNewEmail(data.email);
         }
         setIdentities(data.identities);
+        setCanEditUsername(data.canEditGithubUsername);
         setVerifiedFactor(data.factor);
       })
       .catch(() => {
@@ -138,15 +148,18 @@ export function AccountClient() {
     e.preventDefault();
     setSavingProfile(true);
     try {
+      const payload: Record<string, unknown> = {
+        first_name: firstName.trim() || null,
+        last_name: lastName.trim() || null,
+        secondary_email: secondaryEmail.trim() || null,
+      };
+      if (canEditUsername) {
+        payload.github_username = username.trim() || null;
+      }
       const res = await fetch("/api/profile", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          first_name: firstName.trim() || null,
-          last_name: lastName.trim() || null,
-          github_username: username.trim() || null,
-          secondary_email: secondaryEmail.trim() || null,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json()) as { profile?: Profile; error?: string };
       if (!res.ok || !data.profile) {
@@ -511,20 +524,38 @@ export function AccountClient() {
           </div>
 
           <div>
-            <label
-              htmlFor="acc-username"
-              className="block text-xs font-medium text-[var(--text-secondary)]"
-            >
-              Display Username
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="acc-username"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
+              >
+                GitHub / Identity Handle
+              </label>
+              {!canEditUsername && (
+                <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  Read-only
+                </span>
+              )}
+            </div>
             <input
               id="acc-username"
               type="text"
               maxLength={64}
               value={username}
+              readOnly={!canEditUsername}
+              disabled={!canEditUsername}
               onChange={(e) => setUsername(e.target.value)}
-              className="mt-1.5 w-full rounded-[10px] border border-[var(--line)] bg-[var(--canvas)] px-3 py-2 text-xs text-[var(--text)]"
+              className={`mt-1.5 w-full rounded-[10px] border border-[var(--line)] px-3 py-2 text-xs ${
+                canEditUsername
+                  ? "bg-[var(--canvas)] text-[var(--text)]"
+                  : "bg-[var(--surface-2)]/60 text-[var(--text-secondary)] cursor-not-allowed"
+              }`}
             />
+            {!canEditUsername && (
+              <p className="mt-1 text-[11px] text-[var(--text-tertiary)]">
+                Synced from your linked sign-in provider and locked to prevent handle spoofing.
+              </p>
+            )}
           </div>
 
           <div>

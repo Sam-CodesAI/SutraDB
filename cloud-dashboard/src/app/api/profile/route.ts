@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getAdminGithubUsername, isAdminUser } from "@/lib/admin";
+import { isAdminUser } from "@/lib/admin";
+import { assertSameOrigin } from "@/lib/csrf";
 import { requireApiAuth, WORKSPACE_ID_RE } from "@/lib/supabase/server";
 import type { Profile, ThemePreference } from "@/lib/types";
 
@@ -24,12 +25,17 @@ export async function GET() {
     {
       profile,
       has_api_keys: (count ?? 0) > 0,
+      can_edit_github_username: isAdminUser(user),
     },
     { status: 200 },
   );
 }
 
 export async function PATCH(request: NextRequest) {
+  const csrfErr = assertSameOrigin(request);
+  if (csrfErr) {
+    return csrfErr;
+  }
   const gate = await requireApiAuth();
   if (!gate.ok) {
     return gate.response;
@@ -73,19 +79,19 @@ export async function PATCH(request: NextRequest) {
 
   if ("github_username" in rawBody) {
     const val = typeof rawBody.github_username === "string" ? rawBody.github_username.trim() : "";
+    const normalized = val || null;
     if (val.length > 64) {
       return NextResponse.json({ error: "Username must be at most 64 characters." }, { status: 400 });
     }
-    if (
-      val.toLowerCase() === getAdminGithubUsername().toLowerCase() &&
-      !isAdminUser(user)
-    ) {
-      return NextResponse.json(
-        { error: "Forbidden: reserved handle cannot be claimed." },
-        { status: 403 },
-      );
+    if (normalized !== (profile.github_username ?? null)) {
+      if (!isAdminUser(user)) {
+        return NextResponse.json(
+          { error: "Forbidden: github_username is managed by your identity provider." },
+          { status: 403 },
+        );
+      }
+      updates.github_username = normalized;
     }
-    updates.github_username = val || null;
   }
 
   if ("workspace_name" in rawBody) {
