@@ -44,6 +44,8 @@ async function main(): Promise<void> {
   );
 
   let buffer = "";
+  let bufferBytes = 0;
+  let discardingOversizedLine = false;
   let queue: Promise<void> = Promise.resolve();
   let shuttingDown = false;
 
@@ -117,29 +119,62 @@ async function main(): Promise<void> {
 
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk: string) => {
-    if (buffer.length + chunk.length > MAX_STDIN_BUFFER_BYTES) {
+    let remaining = chunk;
+    while (remaining.length > 0) {
+      if (discardingOversizedLine) {
+        const nl = remaining.indexOf("\n");
+        if (nl === -1) {
+          return;
+        }
+        discardingOversizedLine = false;
+        remaining = remaining.slice(nl + 1);
+        continue;
+      }
+
+      const nl = remaining.indexOf("\n");
+      if (nl === -1) {
+        const chunkBytes = Buffer.byteLength(remaining, "utf8");
+        if (bufferBytes + chunkBytes > MAX_STDIN_BUFFER_BYTES) {
+          buffer = "";
+          bufferBytes = 0;
+          discardingOversizedLine = true;
+          writeJsonRpc({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Request exceeds maximum frame size (16 MiB)" },
+          });
+          return;
+        }
+        buffer += remaining;
+        bufferBytes += chunkBytes;
+        return;
+      }
+
+      const segment = remaining.slice(0, nl);
+      remaining = remaining.slice(nl + 1);
+      const segBytes = Buffer.byteLength(segment, "utf8");
+      if (bufferBytes + segBytes > MAX_STDIN_BUFFER_BYTES) {
+        buffer = "";
+        bufferBytes = 0;
+        writeJsonRpc({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Request exceeds maximum frame size (16 MiB)" },
+        });
+        continue;
+      }
+      const line = buffer + segment;
       buffer = "";
-      writeJsonRpc({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32600, message: "Request exceeds maximum frame size (16 MiB)" },
-      });
-      return;
-    }
-    buffer += chunk;
-    let newlineIdx = buffer.indexOf("\n");
-    while (newlineIdx !== -1) {
-      const line = buffer.slice(0, newlineIdx);
-      buffer = buffer.slice(newlineIdx + 1);
+      bufferBytes = 0;
       enqueueLine(line);
-      newlineIdx = buffer.indexOf("\n");
     }
   });
 
   process.stdin.on("end", () => {
-    if (buffer.trim().length > 0) {
+    if (!discardingOversizedLine && buffer.trim().length > 0) {
       enqueueLine(buffer);
       buffer = "";
+      bufferBytes = 0;
     }
     void shutdown("stdin-end");
   });

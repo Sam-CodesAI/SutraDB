@@ -368,9 +368,7 @@ class _LocalBackend:
         return f"Saved '{name}' ({nbytes:,} bytes)."
 
     def close(self) -> None:
-        for col in self.db.collections.values():
-            if col.wal is not None:
-                col.wal.close()
+        self.db.close()
 
 
 class _RemoteBackend:

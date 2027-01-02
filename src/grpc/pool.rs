@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "cloud-r2")]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -511,7 +513,9 @@ pub struct CollectionPool {
     #[cfg(feature = "cloud-r2")]
     r2_keys_sync_lock: AsyncMutex<()>,
     #[cfg(feature = "cloud-r2")]
-    r2_keys_dirty: AtomicBool,
+    r2_keys_dirty_gen: AtomicU64,
+    #[cfg(feature = "cloud-r2")]
+    r2_keys_synced_gen: AtomicU64,
 }
 
 impl CollectionPool {
@@ -636,8 +640,27 @@ impl CollectionPool {
             #[cfg(feature = "cloud-r2")]
             r2_keys_sync_lock: AsyncMutex::new(()),
             #[cfg(feature = "cloud-r2")]
-            r2_keys_dirty: AtomicBool::new(false),
+            r2_keys_dirty_gen: AtomicU64::new(0),
+            #[cfg(feature = "cloud-r2")]
+            r2_keys_synced_gen: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub(crate) fn mark_r2_keys_dirty(&self) -> u64 {
+        self.r2_keys_dirty_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub(crate) fn mark_r2_keys_synced(&self, synced_up_to: u64) {
+        self.r2_keys_synced_gen
+            .fetch_max(synced_up_to, Ordering::Release);
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    pub(crate) fn r2_keys_are_dirty(&self) -> bool {
+        self.r2_keys_synced_gen.load(Ordering::Acquire)
+            < self.r2_keys_dirty_gen.load(Ordering::Acquire)
     }
 
     pub fn r2_is_enabled(&self) -> bool {
@@ -667,14 +690,15 @@ impl CollectionPool {
             if auth.keys_file_path().is_none() {
                 return Ok(false);
             }
-            self.r2_keys_dirty.store(true, Ordering::Release);
+            let my_gen = self.mark_r2_keys_dirty();
             let _guard = self.r2_keys_sync_lock.lock().await;
+            let target_gen = self.r2_keys_dirty_gen.load(Ordering::Acquire).max(my_gen);
             let payload = auth
                 .export_persisted_keys_bytes()
                 .map_err(|e| e.to_string())?;
             match r2.sync_keys_bytes(payload).await {
                 Ok(()) => {
-                    self.r2_keys_dirty.store(false, Ordering::Release);
+                    self.mark_r2_keys_synced(target_gen);
                     Ok(true)
                 }
                 Err(e) => {
@@ -1340,6 +1364,8 @@ impl CollectionPool {
     }
 
     pub async fn remove_collection(&self, name: &str) -> (Option<PathBuf>, bool) {
+        let col_lock = self.per_collection_lock(name).await;
+        let _col_guard = col_lock.lock().await;
         let mut removed_from_catalog = false;
         let mut storage_dir = None;
         if let Some(ce) = self.catalog.write().await.remove(name) {
@@ -1693,7 +1719,7 @@ impl CollectionPool {
                 }
 
                 let mut any_error = false;
-                if pool.r2_keys_dirty.load(Ordering::Acquire) {
+                if pool.r2_keys_are_dirty() {
                     if let Some(ref auth_reg) = auth {
                         if let Err(e) = pool.sync_keys_to_r2(auth_reg).await {
                             eprintln!("[SutraDB] Warning: R2 __meta/keys.json retry failed: {}", e);
@@ -1714,6 +1740,11 @@ impl CollectionPool {
                     if *shutdown.borrow() {
                         break;
                     }
+                    let lock = pool.per_collection_lock(&col_name).await;
+                    let Ok(_guard) = lock.try_lock() else {
+                        continue;
+                    };
+
                     let resident_handle = pool
                         .resident
                         .lock()
@@ -1734,11 +1765,6 @@ impl CollectionPool {
                             .await;
                         }
                     }
-
-                    let lock = pool.per_collection_lock(&col_name).await;
-                    let Ok(_guard) = lock.try_lock() else {
-                        continue;
-                    };
 
                     match r2
                         .sync_collection_from_dir_for_handle(
@@ -2164,6 +2190,31 @@ mod batch2_pool_tests {
         drop(guard);
         assert_eq!(pool.evict_excess_or_idle(true).await, 1);
         assert!(!pool.resident_names().iter().any(|n| n == "col_a"));
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    #[test]
+    fn r2_keys_dirty_generation_counter_preserves_concurrent_mutation() {
+        let metrics = Arc::new(MetricsRegistry::new());
+        let pool = CollectionPool::with_limits(None, metrics, 2, 0);
+        assert!(!pool.r2_keys_are_dirty());
+
+        let gen1 = pool.mark_r2_keys_dirty();
+        assert!(pool.r2_keys_are_dirty());
+
+        // Concurrent mutation bumps dirty generation while gen1 upload is in flight.
+        let gen2 = pool.mark_r2_keys_dirty();
+        assert!(gen2 > gen1);
+
+        // Finishing gen1 upload MUST leave keys dirty so gen2 still gets synced.
+        pool.mark_r2_keys_synced(gen1);
+        assert!(pool.r2_keys_are_dirty());
+
+        // Out-of-order completion for older gen must not regress synced_gen.
+        pool.mark_r2_keys_synced(gen2);
+        assert!(!pool.r2_keys_are_dirty());
+        pool.mark_r2_keys_synced(gen1);
+        assert!(!pool.r2_keys_are_dirty());
     }
 }
 

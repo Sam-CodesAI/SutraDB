@@ -95,6 +95,44 @@ export interface ForgetResult {
   mode: StorageMode;
 }
 
+export interface MemoryRecord {
+  id: string;
+  text: string;
+  metadata: Record<string, unknown>;
+  namespace: string | null;
+}
+
+export interface ListMemoriesInput {
+  namespace?: string;
+  limit?: number;
+  offset?: number;
+  collection?: string;
+}
+
+export interface ListMemoriesResult {
+  count: number;
+  total: number;
+  limit: number;
+  offset: number;
+  collection: string;
+  mode: StorageMode;
+  memories: MemoryRecord[];
+}
+
+export interface GetMemoryInput {
+  id?: string;
+  logical_key?: string;
+  namespace?: string;
+  collection?: string;
+}
+
+export interface GetMemoryResult {
+  found: boolean;
+  collection: string;
+  mode: StorageMode;
+  memory: MemoryRecord | null;
+}
+
 export interface MemoryStatusResult {
   mode: StorageMode;
   collection: string;
@@ -113,9 +151,65 @@ export interface MemoryStore {
   remember(input: RememberInput): Promise<RememberResult>;
   correct(input: CorrectInput): Promise<RememberResult>;
   recall(input: RecallInput): Promise<RecallResult>;
+  listMemories(input?: ListMemoriesInput): Promise<ListMemoriesResult>;
+  getMemory(input: GetMemoryInput): Promise<GetMemoryResult>;
   forget(input: ForgetInput): Promise<ForgetResult>;
   memoryStatus(collection?: string): Promise<MemoryStatusResult>;
   close(): Promise<void>;
+}
+
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 100;
+const MAX_LOGICAL_KEY_SCAN = 2000;
+
+function normalizeListPagination(input?: ListMemoriesInput): { limit: number; offset: number } {
+  const limit = input?.limit ?? DEFAULT_LIST_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+    throw new Error(`limit must be an integer between 1 and ${MAX_LIST_LIMIT}`);
+  }
+  const offset = input?.offset ?? 0;
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error("offset must be a non-negative integer");
+  }
+  return { limit, offset };
+}
+
+function resolveExplicitId(rawId?: string): string {
+  if (rawId === undefined) {
+    return crypto.randomUUID();
+  }
+  const trimmed = rawId.trim();
+  if (!trimmed) {
+    throw new Error("id must be a non-empty string");
+  }
+  return trimmed;
+}
+
+function isRecordExpired(metadata: Record<string, unknown>, nowSec: number): boolean {
+  const exp = metadata.expires_at;
+  return typeof exp === "number" && Number.isFinite(exp) && exp <= nowSec;
+}
+
+function recordCreatedAt(metadata: Record<string, unknown>): number {
+  const ts = metadata.created_at;
+  return typeof ts === "number" && Number.isFinite(ts) ? ts : 0;
+}
+
+function toMemoryRecord(raw: {
+  id: string;
+  text?: string;
+  metadata?: unknown;
+  namespace?: string | null;
+}): MemoryRecord {
+  return {
+    id: raw.id,
+    text: raw.text ?? "",
+    metadata:
+      raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata)
+        ? (raw.metadata as Record<string, unknown>)
+        : {},
+    namespace: typeof raw.namespace === "string" && raw.namespace.length > 0 ? raw.namespace : null,
+  };
 }
 
 function buildUpsertPayload(
@@ -264,7 +358,14 @@ class LocalMemoryStore implements MemoryStore {
     if (input.supersedes_id !== undefined || input.logical_key !== undefined) {
       assertCorrectAllowed(this.config.allowCorrect);
     }
+    const id = resolveExplicitId(input.id);
     const colName = this.colName(input.collection);
+    if (!this.config.allowCorrect && input.id !== undefined) {
+      const existingCol = this.getExistingCollection(colName);
+      if (existingCol && existingCol.get(id) !== null) {
+        assertCorrectAllowed(false);
+      }
+    }
     const col = this.db.getOrCreateCollection(colName, this.embedder.dimension, {
       metric: "cosine",
       enableWal: true,
@@ -272,7 +373,6 @@ class LocalMemoryStore implements MemoryStore {
     const stats = col.stats() as { dimension?: number };
     const colDim = typeof stats?.dimension === "number" ? stats.dimension : this.embedder.dimension;
     const vector = await this.embedder.embed(input.text, colDim);
-    const id = input.id?.trim() || crypto.randomUUID();
     const nowSec = Math.floor(Date.now() / 1000);
     const { metadata, createdAt } = buildStoredMetadata(input);
 
@@ -295,6 +395,98 @@ class LocalMemoryStore implements MemoryStore {
     assertCorrectAllowed(this.config.allowCorrect);
     validateCorrectTarget(input);
     return this.remember(input);
+  }
+
+  async listMemories(input?: ListMemoriesInput): Promise<ListMemoriesResult> {
+    const { limit, offset } = normalizeListPagination(input);
+    const colName = this.colName(input?.collection);
+    const col = this.getExistingCollection(colName);
+    if (!col) {
+      return {
+        count: 0,
+        total: 0,
+        limit,
+        offset,
+        collection: colName,
+        mode: "local",
+        memories: [],
+      };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const filterNs = input?.namespace?.trim() || undefined;
+    const active: MemoryRecord[] = [];
+    for (const raw of col.getAll(false)) {
+      const rec = toMemoryRecord(raw);
+      if (isRecordExpired(rec.metadata, nowSec)) {
+        continue;
+      }
+      if (filterNs !== undefined && rec.namespace !== filterNs) {
+        continue;
+      }
+      active.push(rec);
+    }
+    const page = active.slice(offset, offset + limit);
+    return {
+      count: page.length,
+      total: active.length,
+      limit,
+      offset,
+      collection: colName,
+      mode: "local",
+      memories: page,
+    };
+  }
+
+  async getMemory(input: GetMemoryInput): Promise<GetMemoryResult> {
+    const targetId = input.id !== undefined ? resolveExplicitId(input.id) : undefined;
+    const targetLogicalKey = input.logical_key?.trim() || undefined;
+    if (!targetId && !targetLogicalKey) {
+      throw new Error("get_memory requires either 'id' or 'logical_key'");
+    }
+    const colName = this.colName(input.collection);
+    const col = this.getExistingCollection(colName);
+    if (!col) {
+      return { found: false, collection: colName, mode: "local", memory: null };
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const filterNs = input.namespace?.trim() || undefined;
+
+    if (targetId) {
+      const raw = col.get(targetId);
+      if (!raw) {
+        return { found: false, collection: colName, mode: "local", memory: null };
+      }
+      const rec = toMemoryRecord(raw);
+      if (isRecordExpired(rec.metadata, nowSec)) {
+        return { found: false, collection: colName, mode: "local", memory: null };
+      }
+      if (filterNs !== undefined && rec.namespace !== filterNs) {
+        return { found: false, collection: colName, mode: "local", memory: null };
+      }
+      return { found: true, collection: colName, mode: "local", memory: rec };
+    }
+
+    let best: MemoryRecord | null = null;
+    let bestTs = -Infinity;
+    for (const raw of col.getAll(false)) {
+      const rec = toMemoryRecord(raw);
+      if (isRecordExpired(rec.metadata, nowSec)) {
+        continue;
+      }
+      if (filterNs !== undefined && rec.namespace !== filterNs) {
+        continue;
+      }
+      if (rec.metadata.logical_key !== targetLogicalKey) {
+        continue;
+      }
+      const ts = recordCreatedAt(rec.metadata);
+      if (best === null || ts >= bestTs) {
+        best = rec;
+        bestTs = ts;
+      }
+    }
+    return { found: best !== null, collection: colName, mode: "local", memory: best };
   }
 
   async recall(input: RecallInput): Promise<RecallResult> {
@@ -465,10 +657,22 @@ class CloudMemoryStore implements MemoryStore {
     if (input.supersedes_id !== undefined || input.logical_key !== undefined) {
       assertCorrectAllowed(this.config.allowCorrect);
     }
+    const id = resolveExplicitId(input.id);
     const colName = this.colName(input.collection);
-    const colDim = await this.ensureCollection(colName);
+    const existingDim =
+      !this.config.allowCorrect && input.id !== undefined
+        ? await this.getExistingDimension(colName)
+        : undefined;
+    if (!this.config.allowCorrect && input.id !== undefined && existingDim !== null) {
+      const existingDoc = await this.client.get(colName, id);
+      if (existingDoc !== null) {
+        assertCorrectAllowed(false);
+      }
+    }
+    const colDim = existingDim !== undefined && existingDim !== null
+      ? existingDim
+      : await this.ensureCollection(colName);
     const vector = await this.embedder.embed(input.text, colDim);
-    const id = input.id?.trim() || crypto.randomUUID();
     const nowSec = Math.floor(Date.now() / 1000);
     const { metadata, createdAt } = buildStoredMetadata(input);
 
@@ -492,6 +696,127 @@ class CloudMemoryStore implements MemoryStore {
     assertCorrectAllowed(this.config.allowCorrect);
     validateCorrectTarget(input);
     return this.remember(input);
+  }
+
+  async listMemories(input?: ListMemoriesInput): Promise<ListMemoriesResult> {
+    const { limit, offset } = normalizeListPagination(input);
+    const colName = this.colName(input?.collection);
+    const filterNs = input?.namespace?.trim() || undefined;
+    try {
+      const res = await this.client.listDocuments(colName, {
+        limit,
+        offset,
+        ...(filterNs !== undefined ? { namespace: filterNs } : {}),
+      });
+      const nowSec = Math.floor(Date.now() / 1000);
+      const memories: MemoryRecord[] = [];
+      for (const doc of res.documents ?? []) {
+        const rec = toMemoryRecord(
+          doc as { id: string; text?: string; metadata?: unknown; namespace?: string | null }
+        );
+        if (isRecordExpired(rec.metadata, nowSec)) {
+          continue;
+        }
+        if (filterNs !== undefined && rec.namespace !== filterNs) {
+          continue;
+        }
+        memories.push(rec);
+      }
+      return {
+        count: memories.length,
+        total: typeof res.total === "number" ? res.total : memories.length,
+        limit: typeof res.limit === "number" ? res.limit : limit,
+        offset: typeof res.offset === "number" ? res.offset : offset,
+        collection: colName,
+        mode: "cloud",
+        memories,
+      };
+    } catch (err) {
+      if (isHttp404(err)) {
+        return {
+          count: 0,
+          total: 0,
+          limit,
+          offset,
+          collection: colName,
+          mode: "cloud",
+          memories: [],
+        };
+      }
+      throw err;
+    }
+  }
+
+  async getMemory(input: GetMemoryInput): Promise<GetMemoryResult> {
+    const targetId = input.id !== undefined ? resolveExplicitId(input.id) : undefined;
+    const targetLogicalKey = input.logical_key?.trim() || undefined;
+    if (!targetId && !targetLogicalKey) {
+      throw new Error("get_memory requires either 'id' or 'logical_key'");
+    }
+    const colName = this.colName(input.collection);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const filterNs = input.namespace?.trim() || undefined;
+
+    if (targetId) {
+      try {
+        const raw = await this.client.get(colName, targetId);
+        if (!raw) {
+          return { found: false, collection: colName, mode: "cloud", memory: null };
+        }
+        const rec = toMemoryRecord(raw);
+        if (isRecordExpired(rec.metadata, nowSec)) {
+          return { found: false, collection: colName, mode: "cloud", memory: null };
+        }
+        if (filterNs !== undefined && rec.namespace !== filterNs) {
+          return { found: false, collection: colName, mode: "cloud", memory: null };
+        }
+        return { found: true, collection: colName, mode: "cloud", memory: rec };
+      } catch (err) {
+        if (isHttp404(err)) {
+          return { found: false, collection: colName, mode: "cloud", memory: null };
+        }
+        throw err;
+      }
+    }
+
+    let best: MemoryRecord | null = null;
+    let bestTs = -Infinity;
+    let scanOffset = 0;
+    const pageSize = MAX_LIST_LIMIT;
+    try {
+      while (scanOffset < MAX_LOGICAL_KEY_SCAN) {
+        const res = await this.client.listDocuments(colName, {
+          limit: pageSize,
+          offset: scanOffset,
+          ...(filterNs !== undefined ? { namespace: filterNs } : {}),
+        });
+        const docs = res.documents ?? [];
+        if (docs.length === 0) break;
+        for (const d of docs) {
+          const rec = toMemoryRecord(
+            d as { id: string; text?: string; metadata?: unknown; namespace?: string | null }
+          );
+          if (isRecordExpired(rec.metadata, nowSec)) continue;
+          if (filterNs !== undefined && rec.namespace !== filterNs) continue;
+          if (rec.metadata.logical_key !== targetLogicalKey) continue;
+          const ts = recordCreatedAt(rec.metadata);
+          if (best === null || ts >= bestTs) {
+            best = rec;
+            bestTs = ts;
+          }
+        }
+        scanOffset += docs.length;
+        if (docs.length < pageSize || (typeof res.total === "number" && scanOffset >= res.total)) {
+          break;
+        }
+      }
+      return { found: best !== null, collection: colName, mode: "cloud", memory: best };
+    } catch (err) {
+      if (isHttp404(err)) {
+        return { found: false, collection: colName, mode: "cloud", memory: null };
+      }
+      throw err;
+    }
   }
 
   async recall(input: RecallInput): Promise<RecallResult> {

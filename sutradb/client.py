@@ -65,8 +65,13 @@ class SutraClient:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(float(timeout)) or float(timeout) <= 0:
             raise SutraClientError(f"timeout must be a positive finite number, got {timeout!r}")
         headers = {}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        if api_key is not None:
+            if not isinstance(api_key, str):
+                raise SutraClientError("api_key must be a string")
+            if any(ch in api_key for ch in ("\r", "\n", "\x00")):
+                raise SutraClientError("api_key contains control or newline characters")
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
         self._client = httpx.Client(
             base_url=self.base_url,
             timeout=float(timeout),
@@ -158,11 +163,20 @@ class SutraClient:
             json_body=payload,
         )
 
-    def get(self, collection_name: str, doc_id: str) -> Optional[Dict[str, Any]]:
+    def get(
+        self,
+        collection_name: str,
+        doc_id: str,
+        *,
+        namespace: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        from urllib.parse import urlencode
+
+        suffix = f"?{urlencode({'namespace': namespace})}" if namespace is not None else ""
         try:
             return self._request(
                 "GET",
-                f"/collections/{_seg(collection_name, 'collection')}/documents/{_seg(doc_id, 'doc_id')}",
+                f"/collections/{_seg(collection_name, 'collection')}/documents/{_seg(doc_id, 'doc_id')}{suffix}",
             )
         except SutraClientError as exc:
             if exc.status == 404:
@@ -174,14 +188,21 @@ class SutraClient:
         collection_name: str,
         limit: int = 50,
         offset: int = 0,
+        *,
+        namespace: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from urllib.parse import urlencode
+
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise SutraClientError(f"limit must be an integer between 1 and 10000, got {limit!r}")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise SutraClientError(f"offset must be a non-negative integer, got {offset!r}")
+        params: Dict[str, Any] = {"limit": limit, "offset": offset}
+        if namespace is not None:
+            params["namespace"] = namespace
         return self._request(
             "GET",
-            f"/collections/{_seg(collection_name, 'collection')}/documents?limit={limit}&offset={offset}",
+            f"/collections/{_seg(collection_name, 'collection')}/documents?{urlencode(params)}",
         )
 
     def update_metadata(self, collection_name: str, doc_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
@@ -191,12 +212,21 @@ class SutraClient:
             json_body={"metadata": metadata},
         )
 
-    def delete(self, collection_name: str, ids: Union[str, Sequence[str]]) -> Dict[str, Any]:
+    def delete(
+        self,
+        collection_name: str,
+        ids: Union[str, Sequence[str]],
+        *,
+        namespace: Optional[str] = None,
+    ) -> Dict[str, Any]:
         id_list = [ids] if isinstance(ids, str) else list(ids)
+        payload: Dict[str, Any] = {"ids": id_list}
+        if namespace is not None:
+            payload["namespace"] = namespace
         return self._request(
             "DELETE",
             f"/collections/{_seg(collection_name, 'collection')}/documents",
-            json_body={"ids": id_list},
+            json_body=payload,
         )
 
     def query(
@@ -260,11 +290,42 @@ class SutraClient:
             json_body=payload,
         ).get("results", [])
 
+    def batch_query(
+        self,
+        collection_name: str,
+        queries: Sequence[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        return self._request(
+            "POST",
+            f"/collections/{_seg(collection_name, 'collection')}/batch_query",
+            json_body={"queries": list(queries)},
+        ).get("responses", [])
+
     def enable_bq(self, collection_name: str) -> Dict[str, Any]:
         return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/bq", json_body={})
 
     def enable_sq8(self, collection_name: str) -> Dict[str, Any]:
         return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/sq8")
+
+    def train_pq(
+        self,
+        collection_name: str,
+        m: Optional[int] = None,
+        max_samples: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if m is not None:
+            payload["m"] = m
+        if max_samples is not None:
+            payload["max_samples"] = max_samples
+        return self._request(
+            "POST",
+            f"/collections/{_seg(collection_name, 'collection')}/pq/train",
+            json_body=payload,
+        )
+
+    def enable_pq(self, collection_name: str) -> Dict[str, Any]:
+        return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/pq", json_body={})
 
     def compact(self, collection_name: str) -> Dict[str, Any]:
         return self._request("POST", f"/collections/{_seg(collection_name, 'collection')}/compact", json_body={})

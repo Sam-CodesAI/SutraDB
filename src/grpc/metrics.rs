@@ -9,6 +9,8 @@ use crate::distance::Metric;
 pub const QUERY_DURATION_BUCKETS: [f64; 10] = [
     0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5,
 ];
+pub const MAX_TENANT_QUERY_KEYS: usize = 1024;
+pub const OVERFLOW_TENANT_KEY: &str = "_other";
 
 #[derive(Debug, Clone)]
 struct QueryHistogram {
@@ -83,11 +85,16 @@ impl MetricsRegistry {
             entry.observe(duration_secs.max(0.0));
         }
         if let Ok(mut tguard) = self.tenant_queries.lock() {
-            let key = tenant
-                .filter(|s| !s.is_empty())
-                .unwrap_or("_default")
-                .to_string();
-            *tguard.entry(key).or_insert(0) += 1;
+            let raw_key = tenant.filter(|s| !s.is_empty()).unwrap_or("_default");
+            if let Some(cnt) = tguard.get_mut(raw_key) {
+                *cnt += 1;
+            } else if tguard.len() < MAX_TENANT_QUERY_KEYS {
+                tguard.insert(raw_key.to_string(), 1);
+            } else {
+                *tguard
+                    .entry(OVERFLOW_TENANT_KEY.to_string())
+                    .or_insert(0) += 1;
+            }
         }
     }
 
@@ -358,4 +365,29 @@ pub(crate) fn classify_query_mode(
         return "flat";
     }
     "hybrid"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_queries_cardinality_is_bounded_with_overflow_bucket() {
+        let metrics = MetricsRegistry::new();
+        for i in 0..MAX_TENANT_QUERY_KEYS {
+            metrics.record_query_for_tenant("col", "bm25", 0.001, Some(&format!("t_{}", i)));
+        }
+        // Repeat an existing key — must increment in place, not spill into _other.
+        metrics.record_query_for_tenant("col", "bm25", 0.001, Some("t_0"));
+        // New keys past cap must spill into OVERFLOW_TENANT_KEY.
+        metrics.record_query_for_tenant("col", "bm25", 0.001, Some("overflow_1"));
+        metrics.record_query_for_tenant("col", "bm25", 0.001, Some("overflow_2"));
+
+        let totals = metrics.tenant_query_totals();
+        assert_eq!(totals.len(), MAX_TENANT_QUERY_KEYS + 1);
+        assert_eq!(totals.get("t_0").copied(), Some(2));
+        assert_eq!(totals.get(OVERFLOW_TENANT_KEY).copied(), Some(2));
+        assert!(!totals.contains_key("overflow_1"));
+        assert!(!totals.contains_key("overflow_2"));
+    }
 }

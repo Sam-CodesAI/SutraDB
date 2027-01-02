@@ -7,13 +7,13 @@
  * OPENAI_API_KEY enables neural dense embeddings with zero code changes.
  */
 
-let SutraDB, SutraClient;
+let SutraDB, SutraClient, createEmbedder;
 try {
-  ({ SutraDB, SutraClient } = await import("sutradb-core"));
+  ({ SutraDB, SutraClient, createEmbedder } = await import("sutradb-core"));
 } catch (err) {
   if (err?.code === "ERR_MODULE_NOT_FOUND") {
     const localSdk = new URL("../../../bindings/node/index.mjs", import.meta.url).href;
-    ({ SutraDB, SutraClient } = await import(localSdk));
+    ({ SutraDB, SutraClient, createEmbedder } = await import(localSdk));
   } else {
     throw err;
   }
@@ -23,94 +23,15 @@ const EMBEDDING_DIM = 384;
 const COLLECTION_BASE = "agent_memory";
 const RECENCY_HALF_LIFE_DAYS = 7;
 
-function l2Normalize(vec) {
-  let sumSq = 0;
-  for (const v of vec) sumSq += v * v;
-  const norm = Math.sqrt(sumSq);
-  if (norm <= 1e-12) {
-    const out = new Array(vec.length).fill(0);
-    out[0] = 1;
-    return out;
-  }
-  return vec.map((v) => v / norm);
-}
-
-function fnv1a32(text) {
-  let h = 0x811c9dc5;
-  for (const byte of Buffer.from(text, "utf8")) {
-    h ^= byte;
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h;
-}
-
-function localFallbackEmbed(text, dim = EMBEDDING_DIM) {
-  const vec = new Array(dim).fill(0);
-  const tokens = text.toLowerCase().match(/[a-z0-9_-]+/g) ?? [];
-  for (const tok of tokens) {
-    const subparts = tok.split(/[-_]+/).filter((p) => p && p !== tok);
-    for (const [term, weight] of [[tok, 2.0], ...subparts.map((p) => [p, 1.0])]) {
-      const h = fnv1a32(term);
-      vec[(h >>> 1) % dim] += (h & 1) === 0 ? weight : -weight;
-    }
-    for (let i = 0; i <= tok.length - 3; i += 1) {
-      const h = fnv1a32(tok.slice(i, i + 3));
-      vec[(h >>> 1) % dim] += (h & 1) === 0 ? 0.4 : -0.4;
-    }
-  }
-  return l2Normalize(vec);
-}
-
-async function postJson(url, payload, headers) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    throw new Error(`Embedding request failed: HTTP ${res.status}`);
-  }
-  return res.json();
-}
-
 function getEmbedder() {
-  const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
-  if (geminiKey) {
-    return {
-      providerName: "gemini-embedding-001",
-      embed: async (text) => {
-        const data = await postJson(
-          "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
-          {
-            model: "models/gemini-embedding-001",
-            outputDimensionality: EMBEDDING_DIM,
-            content: { parts: [{ text }] },
-          },
-          { "x-goog-api-key": geminiKey },
-        );
-        return l2Normalize(data.embedding.values.map(Number));
-      },
-    };
-  }
-
-  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
-  if (openaiKey) {
-    return {
-      providerName: "openai/text-embedding-3-small",
-      embed: async (text) => {
-        const data = await postJson(
-          "https://api.openai.com/v1/embeddings",
-          { model: "text-embedding-3-small", input: text, dimensions: EMBEDDING_DIM },
-          { Authorization: `Bearer ${openaiKey}` },
-        );
-        return l2Normalize(data.data[0].embedding.map(Number));
-      },
-    };
-  }
-
+  const embedder = createEmbedder({ provider: "auto", dimension: EMBEDDING_DIM });
+  const providerName =
+    embedder.provider === "local"
+      ? "local-fallback ($0, zero external API keys)"
+      : embedder.model;
   return {
-    providerName: "local-fallback ($0, zero external API keys)",
-    embed: async (text) => localFallbackEmbed(text, EMBEDDING_DIM),
+    providerName,
+    embed: (text) => embedder.embed(text),
   };
 }
 

@@ -134,7 +134,15 @@ test("stdio JSON-RPC smoke lifecycle: initialize -> tools/list -> remember -> re
 
     const list = await client.request(3, "tools/list", {});
     const toolNames = list.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["remember", "recall", "correct", "forget", "memory_status"]);
+    assert.deepEqual(toolNames, [
+      "remember",
+      "recall",
+      "correct",
+      "forget",
+      "list_memories",
+      "get_memory",
+      "memory_status",
+    ]);
 
     const r1 = await client.request(4, "tools/call", {
       name: "remember",
@@ -653,6 +661,177 @@ test("correct safety guardrails: optional reason/source audit metadata and SUTRA
       /SUTRA_ALLOW_CORRECT=0/
     );
     await lockedCloudStore.close();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("list_memories, get_memory, whitespace id rejection, remember({id}) kill-switch, and -32602 invalid params", async () => {
+  const dataDir = makeTempDir("sutradb-mcp-v030-");
+  try {
+    const cfg = resolveConfig({ SUTRA_DATA_DIR: dataDir });
+    const store = createMemoryStore(cfg);
+    const mcp = new SutraMcpServer(store);
+
+    // 1. Invalid tools/call params object returns JSON-RPC -32602 instead of -32603.
+    const badParams = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 100,
+      method: "tools/call",
+      params: ["not", "an", "object"],
+    });
+    assert.equal(badParams.error.code, -32602);
+
+    // 2. Whitespace-only id is rejected instead of silently generating a UUID.
+    const wsId = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/call",
+      params: { name: "remember", arguments: { id: "   ", text: "bad id memory" } },
+    });
+    assert.equal(wsId.result.isError, true);
+    assert.match(wsId.result.content[0].text, /id must be a non-empty string/i);
+    await assert.rejects(
+      () => store.remember({ id: "\t  ", text: "bad id direct" }),
+      /id must be a non-empty string/
+    );
+
+    // 3. Store active + expired + logical_key memories.
+    await store.remember({
+      id: "m1",
+      text: "First active memory",
+      metadata: { category: "note" },
+    });
+    await store.remember({
+      id: "m2",
+      text: "Second active memory",
+      metadata: { logical_key: "slot_alpha" },
+    });
+    await store.remember({
+      id: "m3",
+      text: "Third active memory",
+      metadata: { category: "note" },
+    });
+    await store.remember({
+      id: "m_exp",
+      text: "Expired memory should stay hidden",
+      ttl_secs: 0,
+    });
+
+    // 4. list_memories excludes expired docs and respects limit/offset.
+    const list1 = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 102,
+      method: "tools/call",
+      params: { name: "list_memories", arguments: { limit: 2, offset: 0 } },
+    });
+    const list1Data = JSON.parse(list1.result.content[0].text);
+    assert.equal(list1Data.total, 3);
+    assert.equal(list1Data.count, 2);
+    assert.ok(list1Data.memories.every((m) => m.id !== "m_exp"));
+
+    const list2 = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 103,
+      method: "tools/call",
+      params: { name: "list_memories", arguments: { limit: 2, offset: 2 } },
+    });
+    const list2Data = JSON.parse(list2.result.content[0].text);
+    assert.equal(list2Data.total, 3);
+    assert.equal(list2Data.count, 1);
+
+    // 5. get_memory works by id, by logical_key, and reports found=false for missing/expired.
+    const byId = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 104,
+      method: "tools/call",
+      params: { name: "get_memory", arguments: { id: "m1" } },
+    });
+    const byIdData = JSON.parse(byId.result.content[0].text);
+    assert.equal(byIdData.found, true);
+    assert.equal(byIdData.memory.text, "First active memory");
+
+    const byLk = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 105,
+      method: "tools/call",
+      params: { name: "get_memory", arguments: { logical_key: "slot_alpha" } },
+    });
+    const byLkData = JSON.parse(byLk.result.content[0].text);
+    assert.equal(byLkData.found, true);
+    assert.equal(byLkData.memory.id, "m2");
+
+    const missing = await mcp.handleRawMessage({
+      jsonrpc: "2.0",
+      id: 106,
+      method: "tools/call",
+      params: { name: "get_memory", arguments: { id: "m_exp" } },
+    });
+    assert.equal(JSON.parse(missing.result.content[0].text).found, false);
+
+    await store.close();
+
+    // 6. SUTRA_ALLOW_CORRECT=0 blocks remember({ id: "<existing_id>" }) while allowing new IDs.
+    const lockedStore = createMemoryStore(
+      resolveConfig({ SUTRA_DATA_DIR: dataDir, SUTRA_ALLOW_CORRECT: "0" })
+    );
+    await assert.rejects(
+      () => lockedStore.remember({ id: "m1", text: "Overwrite attempt via id" }),
+      /SUTRA_ALLOW_CORRECT=0/
+    );
+    const createdNew = await lockedStore.remember({ id: "m_brand_new", text: "New ID allowed" });
+    assert.equal(createdNew.stored, true);
+    assert.equal((await lockedStore.getMemory({ id: "m1" })).memory.text, "First active memory");
+    await lockedStore.close();
+
+    // 7. Cloud store also blocks remember({ id: "<existing_id>" }) when SUTRA_ALLOW_CORRECT=0.
+    const cloudDocs = new Map([
+      ["c_existing", { id: "c_existing", text: "Original cloud doc", metadata: {}, namespace: null }],
+    ]);
+    const cloudServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/collections/agent_memory/stats") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ name: "agent_memory", dimension: 384, metric: "cosine", count: cloudDocs.size }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/collections/agent_memory/documents/c_existing") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(cloudDocs.get("c_existing")));
+        return;
+      }
+      if (req.method === "GET" && req.url.startsWith("/collections/agent_memory/documents?")) {
+        const docsArr = Array.from(cloudDocs.values());
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ total: docsArr.length, limit: 20, offset: 0, documents: docsArr }));
+        return;
+      }
+      res.writeHead(500);
+      res.end(JSON.stringify({ error: "unexpected request" }));
+    });
+    await new Promise((resolve) => cloudServer.listen(0, "127.0.0.1", resolve));
+    const port = cloudServer.address().port;
+    try {
+      const cloudStore = createMemoryStore(
+        resolveConfig({
+          SUTRA_URL: `http://127.0.0.1:${port}`,
+          SUTRA_API_KEY: "sk_test_cloud_v030",
+          SUTRA_ALLOW_CORRECT: "0",
+        })
+      );
+      await assert.rejects(
+        () => cloudStore.remember({ id: "c_existing", text: "Overwrite cloud doc" }),
+        /SUTRA_ALLOW_CORRECT=0/
+      );
+      const clist = await cloudStore.listMemories({ limit: 10, offset: 0 });
+      assert.equal(clist.count, 1);
+      assert.equal(clist.memories[0].id, "c_existing");
+      const cget = await cloudStore.getMemory({ id: "c_existing" });
+      assert.equal(cget.found, true);
+      assert.equal(cget.memory.text, "Original cloud doc");
+      await cloudStore.close();
+    } finally {
+      await new Promise((resolve) => cloudServer.close(resolve));
+    }
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

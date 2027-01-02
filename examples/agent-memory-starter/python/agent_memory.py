@@ -8,96 +8,23 @@ enables neural dense embeddings without changing any retrieval logic.
 
 from __future__ import annotations
 
-import json
-import math
 import os
-import re
 import time
-import urllib.request
 from typing import Any, Dict, List, Tuple
 
-from sutradb import Document, SutraClient, SutraDB
+from sutradb import Document, Embedder, SutraClient, SutraDB
 
 EMBEDDING_DIM = 384
 COLLECTION_BASE = "agent_memory"
 RECENCY_HALF_LIFE_DAYS = 7.0
 
 
-def l2_normalize(vec: List[float]) -> List[float]:
-    """Normalize a vector to unit L2 length with a safe non-zero fallback."""
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm <= 1e-12:
-        out = [0.0] * len(vec)
-        out[0] = 1.0
-        return out
-    return [v / norm for v in vec]
-
-
-def _fnv1a_32(text: str) -> int:
-    h = 0x811C9DC5
-    for b in text.encode("utf-8"):
-        h ^= b
-        h = (h * 0x01000193) & 0xFFFFFFFF
-    return h
-
-
-def local_fallback_embed(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
-    """Zero-cost deterministic feature-hash embedding for $0 local execution."""
-    vec = [0.0] * dim
-    tokens = re.findall(r"[a-z0-9_-]+", text.lower())
-    for tok in tokens:
-        for term, weight in [(tok, 2.0), *( (part, 1.0) for part in re.split(r"[-_]+", tok) if part and part != tok )]:
-            h = _fnv1a_32(term)
-            vec[(h >> 1) % dim] += weight if (h & 1) == 0 else -weight
-        if len(tok) >= 3:
-            for i in range(len(tok) - 2):
-                h = _fnv1a_32(tok[i : i + 3])
-                vec[(h >> 1) % dim] += 0.4 if (h & 1) == 0 else -0.4
-    return l2_normalize(vec)
-
-
-def _post_json(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Dict[str, Any]:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
 def get_embedder() -> Tuple[str, Any]:
-    """Select Gemini, OpenAI, or $0 local fallback embedding provider."""
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if gemini_key:
-        def embed_gemini(text: str) -> List[float]:
-            data = _post_json(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
-                {
-                    "model": "models/gemini-embedding-001",
-                    "outputDimensionality": EMBEDDING_DIM,
-                    "content": {"parts": [{"text": text}]},
-                },
-                {"x-goog-api-key": gemini_key},
-            )
-            return l2_normalize([float(x) for x in data["embedding"]["values"]])
-
-        return "gemini-embedding-001", embed_gemini
-
-    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if openai_key:
-        def embed_openai(text: str) -> List[float]:
-            data = _post_json(
-                "https://api.openai.com/v1/embeddings",
-                {"model": "text-embedding-3-small", "input": text, "dimensions": EMBEDDING_DIM},
-                {"Authorization": f"Bearer {openai_key}"},
-            )
-            return l2_normalize([float(x) for x in data["data"][0]["embedding"]])
-
-        return "openai/text-embedding-3-small", embed_openai
-
-    return "local-fallback ($0, zero external API keys)", local_fallback_embed
+    """Select Gemini, OpenAI, or $0 local fallback via canonical sutradb.Embedder."""
+    embedder = Embedder(provider="auto", dimension=EMBEDDING_DIM)
+    if embedder.provider == "local":
+        return "local-fallback ($0, zero external API keys)", embedder.embed
+    return embedder.model, embedder.embed
 
 
 def build_sample_memories(now_s: int) -> List[Dict[str, Any]]:

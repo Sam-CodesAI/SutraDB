@@ -182,10 +182,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut grpc_shutdown_rx = shutdown_rx.clone();
+    let signal_shutdown_tx = shutdown_tx.clone();
 
     tokio::spawn(async move {
         shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
+        let _ = signal_shutdown_tx.send(true);
     });
 
     service.spawn_r2_sync_worker(shutdown_rx.clone());
@@ -204,7 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
 
-    Server::builder()
+    let grpc_res = Server::builder()
         .add_service(server)
         .serve_with_shutdown(addr, async move {
             while !*grpc_shutdown_rx.borrow() {
@@ -213,14 +214,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         })
-        .await?;
+        .await;
 
+    let _ = shutdown_tx.send(true);
     if let Some(handle) = bridge_handle {
         let _ = handle.await;
     }
 
     service.flush_all_persistent_collections().await;
 
+    grpc_res?;
     println!("[SutraDB] Server shutdown complete.");
     Ok(())
 }

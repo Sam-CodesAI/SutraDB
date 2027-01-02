@@ -155,6 +155,14 @@ class SutraClient {
         ? { baseUrl: optionsOrUrl }
         : optionsOrUrl || {};
     this.baseUrl = validateBaseUrl(opts.baseUrl ?? "http://localhost:8765");
+    if (opts.apiKey !== undefined) {
+      if (typeof opts.apiKey !== "string") {
+        throw new SutraClientError("apiKey must be a string");
+      }
+      if (/[\r\n\x00]/.test(opts.apiKey)) {
+        throw new SutraClientError("apiKey contains control or newline characters");
+      }
+    }
     this.apiKey = opts.apiKey;
     if (
       opts.timeoutMs !== undefined &&
@@ -286,14 +294,21 @@ class SutraClient {
     );
   }
 
-  async get(collection, docId) {
+  async get(collection, docId, options = {}) {
+    const opts = options || {};
+    const params = new URLSearchParams();
+    if (opts.namespace !== undefined && opts.namespace !== null) {
+      params.set("namespace", String(opts.namespace));
+    }
+    const qs = params.toString();
+    const suffix = qs ? `?${qs}` : "";
     try {
       const doc = await this._request(
         "GET",
         `/collections/${requirePathSegment(collection, "collection")}/documents/${requirePathSegment(
           docId,
           "docId"
-        )}`
+        )}${suffix}`
       );
       if (!doc) return null;
       return {
@@ -320,6 +335,9 @@ class SutraClient {
     if (opts.offset !== undefined) {
       params.set("offset", String(opts.offset));
     }
+    if (opts.namespace !== undefined && opts.namespace !== null) {
+      params.set("namespace", String(opts.namespace));
+    }
     const qs = params.toString();
     const suffix = qs ? `?${qs}` : "";
     return this._request(
@@ -339,12 +357,16 @@ class SutraClient {
     );
   }
 
-  async delete(collection, ids) {
+  async delete(collection, ids, options = {}) {
     const idList = Array.isArray(ids) ? ids : [ids];
+    const payload = { ids: idList };
+    if (options && options.namespace !== undefined && options.namespace !== null) {
+      payload.namespace = String(options.namespace);
+    }
     return this._request(
       "DELETE",
       `/collections/${requirePathSegment(collection, "collection")}/documents`,
-      { ids: idList }
+      payload
     );
   }
 

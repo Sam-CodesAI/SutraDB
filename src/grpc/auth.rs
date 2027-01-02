@@ -11,7 +11,6 @@ use tonic::metadata::MetadataMap;
 use tonic::Status;
 
 use crate::error::SutraError;
-use crate::storage::atomic_write_with;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -730,6 +729,22 @@ impl TokenBucket {
     }
 
     fn try_consume(&mut self, configured_qps: u32) -> Result<(), u64> {
+        self.try_consume_cost(configured_qps, 1, false)
+    }
+
+    fn try_consume_extra(&mut self, configured_qps: u32, extra_cost: u64) -> Result<(), u64> {
+        self.try_consume_cost(configured_qps, extra_cost, true)
+    }
+
+    fn try_consume_cost(
+        &mut self,
+        configured_qps: u32,
+        cost: u64,
+        allow_single_oversized_burst: bool,
+    ) -> Result<(), u64> {
+        if cost == 0 {
+            return Ok(());
+        }
         let rate = configured_qps.max(1) as f64;
         if self.max_qps != configured_qps.max(1) {
             self.max_qps = configured_qps.max(1);
@@ -741,11 +756,18 @@ impl TokenBucket {
             self.tokens = (self.tokens + elapsed * rate).min(rate);
             self.last_refill = now;
         }
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        let cost_f = cost as f64;
+        let required = if allow_single_oversized_burst {
+            cost_f.min((rate - 1.0).max(0.0))
+        } else {
+            cost_f.min(rate)
+        };
+        if self.tokens >= required {
+            let max_debt = rate * 10.0;
+            self.tokens = (self.tokens - cost_f).max(-max_debt);
             Ok(())
         } else {
-            let deficit = 1.0 - self.tokens;
+            let deficit = (required - self.tokens).max(0.0);
             let wait_secs = (deficit / rate).ceil().max(1.0) as u64;
             Err(wait_secs)
         }
@@ -775,40 +797,38 @@ pub struct AuthRegistry {
 }
 
 impl AuthRegistry {
-    pub fn new(mut initial: AuthConfig, data_dir: Option<&Path>) -> Self {
+    pub fn new(initial: AuthConfig, data_dir: Option<&Path>) -> Self {
+        Self::try_new(initial, data_dir).unwrap_or_else(|e| {
+            panic!("[SutraDB] Fatal auth keys persistence error: {}", e);
+        })
+    }
+
+    pub fn try_new(mut initial: AuthConfig, data_dir: Option<&Path>) -> Result<Self, SutraError> {
         let keys_file = data_dir.map(|d| d.join("keys.json"));
         if let Some(ref kf) = keys_file {
             if kf.is_file() {
-                match std::fs::read(kf) {
-                    Ok(bytes) => match serde_json::from_slice::<PersistedKeysFile>(&bytes) {
-                        Ok(parsed) => {
-                            initial.policies =
-                                Self::merge_policies(initial.policies, parsed.keys);
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[SutraDB] Warning: failed to parse '{}': {}",
-                                kf.display(),
-                                e
-                            );
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!(
-                            "[SutraDB] Warning: failed to read '{}': {}",
-                            kf.display(),
-                            e
-                        );
-                    }
-                }
+                let bytes = std::fs::read(kf).map_err(|e| {
+                    SutraError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("Failed to read '{}': {}", kf.display(), e),
+                    ))
+                })?;
+                let parsed = serde_json::from_slice::<PersistedKeysFile>(&bytes).map_err(|e| {
+                    SutraError::Serialization(format!(
+                        "Failed to parse '{}': {}",
+                        kf.display(),
+                        e
+                    ))
+                })?;
+                initial.policies = Self::merge_policies(initial.policies, parsed.keys);
             }
         }
-        Self {
+        Ok(Self {
             config: RwLock::new(initial),
             rate_limiters: Mutex::new(HashMap::new()),
             fail_closed: AtomicBool::new(false),
             keys_file,
-        }
+        })
     }
 
     pub fn keys_file_path(&self) -> Option<&Path> {
@@ -844,15 +864,36 @@ impl AuthRegistry {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        atomic_write_with(kf, 4096, |writer| {
-            writer.write_all(payload)?;
+        let temp_path = crate::storage::temp_path_for(kf);
+        let write_res = (|| -> Result<(), SutraError> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&temp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Ensure exact 0o600 regardless of process umask before exposing data or renaming.
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(payload)?;
+            file.flush()?;
+            file.sync_data()?;
             Ok(())
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(kf, std::fs::Permissions::from_mode(0o600));
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
         }
+        if let Err(e) = std::fs::rename(&temp_path, kf) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(SutraError::Io(e));
+        }
+        crate::storage::sync_parent_dir(kf)?;
         Ok(())
     }
 
@@ -876,6 +917,29 @@ impl AuthRegistry {
     }
 
     pub fn check_rate_limit(&self, policy: &ApiKeyPolicy) -> Result<(), HttpAuthError> {
+        self.check_rate_limit_extra(policy, 1, false)
+    }
+
+    /// Charges the caller's token bucket for the additional items in a batch request
+    /// after `authorize_http` has already consumed 1 token for the request itself.
+    pub fn check_rate_limit_batch(
+        &self,
+        policy: &ApiKeyPolicy,
+        batch_size: usize,
+    ) -> Result<(), HttpAuthError> {
+        let extra = (batch_size as u64).saturating_sub(1);
+        if extra == 0 {
+            return Ok(());
+        }
+        self.check_rate_limit_extra(policy, extra, true)
+    }
+
+    fn check_rate_limit_extra(
+        &self,
+        policy: &ApiKeyPolicy,
+        cost: u64,
+        is_batch_extra: bool,
+    ) -> Result<(), HttpAuthError> {
         let Some(max_qps) = policy.max_qps else {
             return Ok(());
         };
@@ -887,7 +951,12 @@ impl AuthRegistry {
         let bucket = guard
             .entry(policy.key_id.clone())
             .or_insert_with(|| TokenBucket::new(max_qps));
-        bucket.try_consume(max_qps).map_err(|retry| HttpAuthError {
+        let res = if is_batch_extra {
+            bucket.try_consume_extra(max_qps, cost)
+        } else {
+            bucket.try_consume(max_qps)
+        };
+        res.map_err(|retry| HttpAuthError {
             status: 429,
             message: format!(
                 "Rate limit exceeded for key '{}' (max_qps={})",
@@ -1317,5 +1386,35 @@ mod tests {
         let mut tenant_scoped = base;
         tenant_scoped.tenant_namespace = Some("ns_a".into());
         assert!(!tenant_scoped.is_cluster_admin());
+    }
+
+    #[test]
+    fn corrupt_keys_json_fails_loudly_and_persisted_keys_are_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let kf = dir.path().join("keys.json");
+        std::fs::write(&kf, b"{not valid json").unwrap();
+        assert!(AuthRegistry::try_new(AuthConfig::default(), Some(dir.path())).is_err());
+
+        std::fs::remove_file(&kf).unwrap();
+        let reg = AuthRegistry::try_new(AuthConfig::default(), Some(dir.path())).unwrap();
+        let _ = reg
+            .create_key(CreateKeySpec {
+                role: Role::Read,
+                collections: None,
+                prefixes: None,
+                tenant_namespace: None,
+                max_qps: None,
+                max_docs: None,
+                max_collections: None,
+                expires_at: None,
+                agent_id: None,
+            })
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kf).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

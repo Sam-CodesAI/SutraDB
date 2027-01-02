@@ -2189,6 +2189,14 @@ async fn route_request(
                     format!("Batch supports at most {} documents per request", MAX_BATCH_DOCS),
                 );
             }
+            if let Some(ref p) = policy {
+                if let Err(e) = service
+                    .auth_registry()
+                    .check_rate_limit_batch(p, raw_docs.len())
+                {
+                    return HttpResponse::from_auth_err(e);
+                }
+            }
 
             let mut native_docs = Vec::with_capacity(raw_docs.len());
             let mut vectors = Vec::with_capacity(raw_docs.len());
@@ -2577,6 +2585,20 @@ async fn route_request(
             if ids.is_empty() {
                 return HttpResponse::error(400, "Missing 'ids' list for batch deletion");
             }
+            if ids.len() > MAX_BATCH_DOCS {
+                return HttpResponse::error(
+                    400,
+                    format!(
+                        "Batch delete supports at most {} documents per request",
+                        MAX_BATCH_DOCS
+                    ),
+                );
+            }
+            if let Some(ref p) = policy {
+                if let Err(e) = service.auth_registry().check_rate_limit_batch(p, ids.len()) {
+                    return HttpResponse::from_auth_err(e);
+                }
+            }
 
             let lease = match service.acquire_lease(name).await {
                 Ok(l) => l,
@@ -2726,6 +2748,14 @@ async fn route_request(
                     400,
                     format!("batch_query supports at most {} queries per request", MAX_BATCH_QUERIES),
                 );
+            }
+            if let Some(ref p) = policy {
+                if let Err(e) = service
+                    .auth_registry()
+                    .check_rate_limit_batch(p, queries.len())
+                {
+                    return HttpResponse::from_auth_err(e);
+                }
             }
 
             let total = queries.len();
@@ -3710,5 +3740,100 @@ mod tests {
         assert_eq!(resp.status_code, 400);
         let txt = String::from_utf8_lossy(&resp.body);
         assert!(txt.contains("at most"), "unexpected error: {}", txt);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_batch_delete_above_cap() {
+        use super::{
+            route_request, HashMap, HttpRequest, NativeCollection, RequestAudit,
+            SutraGrpcService, MAX_BATCH_DOCS,
+        };
+        let ids: Vec<String> = (0..=MAX_BATCH_DOCS).map(|i| format!("d{}", i)).collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "ids": ids })).unwrap();
+        let svc = SutraGrpcService::with_collection_and_auth(
+            "del_cap_test".into(),
+            NativeCollection::new(
+                "del_cap_test".into(),
+                1,
+                crate::distance::Metric::Cosine,
+                None,
+                false,
+            )
+            .unwrap(),
+            crate::grpc::auth::AuthConfig::default(),
+        );
+        let req = HttpRequest {
+            method: "DELETE".into(),
+            target: "/collections/del_cap_test/documents".into(),
+            version: "HTTP/1.1".into(),
+            headers: HashMap::new(),
+            body,
+        };
+        let mut audit = RequestAudit::new("req-del-cap".into());
+        let resp = route_request(&svc, req, &mut audit).await;
+        assert_eq!(resp.status_code, 400);
+        let txt = String::from_utf8_lossy(&resp.body);
+        assert!(txt.contains("at most"), "unexpected error: {}", txt);
+    }
+
+    #[tokio::test]
+    async fn batch_query_charges_proportional_rate_limit_tokens() {
+        use super::{
+            route_request, HashMap, HttpRequest, NativeCollection, RequestAudit, SutraGrpcService,
+        };
+        let auth = crate::grpc::auth::AuthConfig::from_parts(
+            None,
+            Some(
+                r#"{"keys":{"sk_sutra_batch_rl":{"role":"read","max_qps":5,"collections":["rl_col"]}}}"#,
+            ),
+        )
+        .unwrap();
+        let svc = SutraGrpcService::with_collection_and_auth(
+            "rl_col".into(),
+            NativeCollection::new(
+                "rl_col".into(),
+                1,
+                crate::distance::Metric::Cosine,
+                None,
+                false,
+            )
+            .unwrap(),
+            auth,
+        );
+        let mut hdrs = HashMap::new();
+        hdrs.insert("authorization".into(), "Bearer sk_sutra_batch_rl".into());
+        let queries: Vec<serde_json::Value> = (0..5)
+            .map(|_| serde_json::json!({ "vector": [1.0], "top_k": 1 }))
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "queries": queries })).unwrap();
+
+        let resp1 = route_request(
+            &svc,
+            HttpRequest {
+                method: "POST".into(),
+                target: "/collections/rl_col/batch_query".into(),
+                version: "HTTP/1.1".into(),
+                headers: hdrs.clone(),
+                body: body.clone(),
+            },
+            &mut RequestAudit::new("req-rl-1".into()),
+        )
+        .await;
+        assert_eq!(resp1.status_code, 200);
+
+        // Bucket is now drained after 5-query batch; immediate follow-up must return 429.
+        let resp2 = route_request(
+            &svc,
+            HttpRequest {
+                method: "POST".into(),
+                target: "/collections/rl_col/query".into(),
+                version: "HTTP/1.1".into(),
+                headers: hdrs,
+                body: br#"{"vector":[1.0],"top_k":1}"#.to_vec(),
+            },
+            &mut RequestAudit::new("req-rl-2".into()),
+        )
+        .await;
+        assert_eq!(resp2.status_code, 429);
     }
 }

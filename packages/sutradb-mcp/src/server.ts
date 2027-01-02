@@ -1,6 +1,15 @@
 import * as fs from "fs";
 import * as path from "path";
-import type { CorrectInput, CorrectionSource, ForgetInput, MemoryStore, RecallInput, RememberInput } from "./store";
+import type {
+  CorrectInput,
+  CorrectionSource,
+  ForgetInput,
+  GetMemoryInput,
+  ListMemoriesInput,
+  MemoryStore,
+  RecallInput,
+  RememberInput,
+} from "./store";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const FALLBACK_PROTOCOL_VERSION = "2024-11-05";
@@ -46,7 +55,7 @@ function readPackageVersion(): string {
   } catch {
     // Fallback if package.json isn't adjacent in a custom bundle.
   }
-  return "0.2.3";
+  return "0.3.0";
 }
 
 export const MCP_TOOLS: McpToolDefinition[] = [
@@ -211,6 +220,63 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: "list_memories",
+    description:
+      "List active (non-expired) memories in a SutraDB collection without requiring a semantic query, with optional namespace filter and pagination.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        namespace: {
+          type: "string",
+          description: "Optional tenant/document namespace filter.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of memories to return (default 20, max 100).",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Number of active memories to skip for pagination (default 0).",
+        },
+        collection: {
+          type: "string",
+          description: "Collection name to list memories from (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+  {
+    name: "get_memory",
+    description:
+      "Fetch a single active (non-expired) memory by exact document ID ('id') or slot key ('logical_key').",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          description: "Exact document ID of the memory to retrieve.",
+        },
+        logical_key: {
+          type: "string",
+          description: "Logical memory slot key whose latest active record should be retrieved.",
+        },
+        namespace: {
+          type: "string",
+          description: "Optional document namespace filter.",
+        },
+        collection: {
+          type: "string",
+          description: "Collection name containing the memory (defaults to 'agent_memory').",
+        },
+      },
+    },
+  },
+  {
     name: "memory_status",
     description:
       "Report active SutraDB MCP storage mode (local or cloud), resolved collection name, document count, and allow_correct guardrail state.",
@@ -260,7 +326,7 @@ function asOptionalNonEmptyString(value: unknown, label: string): string | undef
 function parseRememberArgs(raw: unknown): RememberInput {
   const obj = raw === undefined ? {} : asObject(raw, "arguments");
   const text = asNonEmptyString(obj.text, "text");
-  const id = asOptionalString(obj.id, "id");
+  const id = asOptionalNonEmptyString(obj.id, "id");
   const collection = asOptionalString(obj.collection, "collection");
 
   let tags: string[] | undefined;
@@ -374,6 +440,48 @@ function parseForgetArgs(raw: unknown): ForgetInput {
   const id = asNonEmptyString(obj.id, "id").trim();
   const collection = asOptionalString(obj.collection, "collection");
   return { id, collection };
+}
+
+function parseListMemoriesArgs(raw: unknown): ListMemoriesInput {
+  if (raw === undefined || raw === null) return {};
+  const obj = asObject(raw, "arguments");
+  const namespace = asOptionalNonEmptyString(obj.namespace, "namespace");
+  const collection = asOptionalString(obj.collection, "collection");
+
+  let limit: number | undefined;
+  if (obj.limit !== undefined && obj.limit !== null) {
+    if (
+      typeof obj.limit !== "number" ||
+      !Number.isInteger(obj.limit) ||
+      obj.limit < 1 ||
+      obj.limit > 100
+    ) {
+      throw new Error("limit must be an integer between 1 and 100");
+    }
+    limit = obj.limit;
+  }
+
+  let offset: number | undefined;
+  if (obj.offset !== undefined && obj.offset !== null) {
+    if (typeof obj.offset !== "number" || !Number.isInteger(obj.offset) || obj.offset < 0) {
+      throw new Error("offset must be a non-negative integer");
+    }
+    offset = obj.offset;
+  }
+
+  return { namespace, limit, offset, collection };
+}
+
+function parseGetMemoryArgs(raw: unknown): GetMemoryInput {
+  const obj = raw === undefined ? {} : asObject(raw, "arguments");
+  const id = asOptionalNonEmptyString(obj.id, "id");
+  const logicalKey = asOptionalNonEmptyString(obj.logical_key, "logical_key");
+  if (!id && !logicalKey) {
+    throw new Error("get_memory requires either 'id' or 'logical_key'");
+  }
+  const namespace = asOptionalNonEmptyString(obj.namespace, "namespace");
+  const collection = asOptionalString(obj.collection, "collection");
+  return { id, logical_key: logicalKey, namespace, collection };
 }
 
 function parseStatusArgs(raw: unknown): string | undefined {
@@ -495,7 +603,15 @@ export class SutraMcpServer {
         return { tools: MCP_TOOLS };
 
       case "tools/call": {
-        const callParams = asObject(params, "params");
+        let callParams: Record<string, unknown>;
+        try {
+          callParams = asObject(params, "params");
+        } catch (err) {
+          throw new RpcMethodError(
+            -32602,
+            `Invalid params: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
         if (typeof callParams.name !== "string" || !callParams.name.trim()) {
           throw new RpcMethodError(-32602, "Invalid params: 'name' must be a non-empty string");
         }
@@ -543,6 +659,26 @@ export class SutraMcpServer {
         try {
           const parsed = parseForgetArgs(args);
           const out = await this.store.forget(parsed);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "list_memories": {
+        try {
+          const parsed = parseListMemoriesArgs(args);
+          const out = await this.store.listMemories(parsed);
+          return toolSuccess(out);
+        } catch (err) {
+          return toolFailure(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "get_memory": {
+        try {
+          const parsed = parseGetMemoryArgs(args);
+          const out = await this.store.getMemory(parsed);
           return toolSuccess(out);
         } catch (err) {
           return toolFailure(err instanceof Error ? err.message : String(err));

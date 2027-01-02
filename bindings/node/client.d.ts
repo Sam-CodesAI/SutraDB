@@ -56,9 +56,6 @@ export declare class SutraClient {
   constructor(optionsOrUrl?: string | SutraClientOptions);
   health(): Promise<{
     status: string;
-    version: string;
-    collections: Array<string>;
-    uptime_seconds: number;
   }>;
   listCollections(): Promise<Array<Record<string, any>>>;
   createCollection(
@@ -77,10 +74,14 @@ export declare class SutraClient {
     documents: Array<RemoteDocumentInput>,
     options?: { ttlSecs?: number }
   ): Promise<{ upserted: number; total_count: number }>;
-  get(collection: string, docId: string): Promise<RemoteDocumentRecord | null>;
+  get(
+    collection: string,
+    docId: string,
+    options?: { namespace?: string }
+  ): Promise<RemoteDocumentRecord | null>;
   listDocuments(
     collection: string,
-    options?: { limit?: number; offset?: number }
+    options?: { limit?: number; offset?: number; namespace?: string }
   ): Promise<{
     total: number;
     limit: number;
@@ -94,7 +95,8 @@ export declare class SutraClient {
   ): Promise<{ updated: boolean; message: string }>;
   delete(
     collection: string,
-    ids: string | Array<string>
+    ids: string | Array<string>,
+    options?: { namespace?: string }
   ): Promise<{ deleted: number; message: string }>;
   query(collection: string, options: RemoteQueryOptions): Promise<Array<SearchResult>>;
   buildHnsw(
