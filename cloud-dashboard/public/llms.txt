@@ -3,14 +3,14 @@
 > SutraDB is an open-source (MIT) embedded Rust hybrid vector + BM25 + time-decay memory engine and MCP server built for AI agents. It is unrelated to enterprise SQL databases.
 
 ## Current Versions
-- Engine & SDKs (`sutradb-core`): `6.3.0` (MIT License)
-- MCP Server (`sutradb-mcp`): `0.2.3` (Glama Rated A)
+- Engine & SDKs (`sutradb-core`): `6.4.0` (MIT License)
+- MCP Server (`sutradb-mcp`): `0.3.0` (Glama Rated A)
 - Cloud Control Plane: `https://sutradb-cloud.vercel.app`
 
 ## Install
 - MCP server (zero Docker, zero API keys over stdio): `npx -y sutradb-mcp`
-- Python SDK (PyPI): `pip install sutradb-core==6.3.0`
-- Node.js / TypeScript SDK (npm): `npm i sutradb-core@6.3.0`
+- Python SDK (PyPI): `pip install sutradb-core==6.4.0`
+- Node.js / TypeScript SDK (npm): `npm i sutradb-core@6.4.0`
 - Rust crate / server binary (crates.io): `cargo add sutradb-core --no-default-features`
 
 ## Core Capabilities

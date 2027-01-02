@@ -3,7 +3,7 @@ import type { MetadataRoute } from "next";
 const SITE_URL = "https://sutradb-cloud.vercel.app";
 
 export default function sitemap(): MetadataRoute.Sitemap {
-  const lastModified = new Date("2026-12-24T00:00:00Z");
+  const lastModified = new Date("2027-01-02T00:00:00Z");
 
   return [
     {

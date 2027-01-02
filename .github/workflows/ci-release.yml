@@ -46,7 +46,9 @@ jobs:
           cargo build --release --no-default-features --bin sutradb-server
 
       - name: Run Rust Tests
-        run: cargo test --release --verbose
+        run: |
+          CARGO_INCREMENTAL=0 cargo test --lib --no-default-features --features cloud-r2
+          cargo test --release --verbose
 
       - name: Build Local Wheel & Run Pytest
         run: |

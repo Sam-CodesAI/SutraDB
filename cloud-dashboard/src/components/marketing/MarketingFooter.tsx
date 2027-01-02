@@ -106,7 +106,7 @@ export function MarketingFooter() {
               SIMD, 32× BQ-HNSW, TTL/superseding, and object-storage durability.
             </p>
             <p className="font-mono text-[11px] text-[var(--text-tertiary)]">
-              © 2026 SutraDB · Engine v6.3.0 (MIT)
+              © 2027 SutraDB · Engine v6.4.0 (MIT)
             </p>
           </div>
 

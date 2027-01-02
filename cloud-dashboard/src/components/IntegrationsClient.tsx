@@ -38,13 +38,13 @@ export function IntegrationsClient() {
     },
     {
       id: "python-sdk",
-      title: "Python SDK (sutradb-core==6.3.0)",
+      title: "Python SDK (sutradb-core==6.4.0)",
       subtitle:
         "Hybrid dense + BM25 search with Time-Decay RRF, 1-line Embedder, & ISO-8601 date filtering.",
       badge: "Recommended",
       badgeTone: "success",
       icon: Terminal,
-      code: `# pip install sutradb-core==6.3.0
+      code: `# pip install sutradb-core==6.4.0
 from sutradb import Embedder, SutraClient
 
 vec = Embedder().embed("distributed vector compaction")  # Gemini -> OpenAI -> $0 local
@@ -65,11 +65,11 @@ hits = db.query(
     },
     {
       id: "node-sdk",
-      title: "Node.js / TypeScript (sutradb-core@6.3.0)",
+      title: "Node.js / TypeScript (sutradb-core@6.4.0)",
       subtitle:
         "Typed zero-dependency HTTP client + createEmbedder for Next.js Route Handlers and Edge APIs.",
       icon: Code2,
-      code: `// npm install sutradb-core@6.3.0
+      code: `// npm install sutradb-core@6.4.0
 import { SutraClient, createEmbedder } from "sutradb-core";
 
 const vec = await createEmbedder().embed("distributed vector compaction");
@@ -87,7 +87,7 @@ const hits = await db.query("${colName}", {
     },
     {
       id: "mcp-agents",
-      title: "AI Agents (MCP Server — sutradb-mcp@0.2.3)",
+      title: "AI Agents (MCP Server — sutradb-mcp@0.3.0)",
       subtitle:
         "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp (local $0 or SutraDB Cloud with TTL & superseding).",
       badge: "Live on npm",

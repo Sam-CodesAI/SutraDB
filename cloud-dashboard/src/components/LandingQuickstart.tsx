@@ -42,7 +42,7 @@ const TABS: QuickstartTab[] = [
     id: "python",
     label: "Python",
     filename: "quickstart.py",
-    installCmd: "pip install sutradb-core==6.3.0",
+    installCmd: "pip install sutradb-core==6.4.0",
     code: `from sutradb import Embedder, SutraClient
 
 vec = Embedder().embed("preferred deployment region")
@@ -62,7 +62,7 @@ hits = db.query("t_9f1a_memory", vector=vec, text="eu-west-1", hybrid=True)`,
     id: "node",
     label: "Node",
     filename: "quickstart.ts",
-    installCmd: "npm install sutradb-core@6.3.0",
+    installCmd: "npm install sutradb-core@6.4.0",
     code: `import { SutraClient, createEmbedder } from "sutradb-core";
 
 const vec = await createEmbedder().embed("preferred deployment region");
@@ -83,8 +83,8 @@ const hits = await db.query("t_9f1a_memory", {
     id: "rust",
     label: "Rust",
     filename: "Cargo.toml / main.rs",
-    installCmd: 'sutradb-core = "6.3.0"',
-    code: `// Cargo.toml: sutradb-core = { version = "6.3.0", default-features = false }
+    installCmd: 'sutradb-core = "6.4.0"',
+    code: `// Cargo.toml: sutradb-core = { version = "6.4.0", default-features = false }
 // Standalone binary: cargo install sutradb-core --no-default-features
 
 use _sutradb::{CollectionConfig, DistanceMetric, NativeCollection};

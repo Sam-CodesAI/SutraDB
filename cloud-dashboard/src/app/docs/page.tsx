@@ -6,14 +6,14 @@ import { CodeBlock, Eyebrow, StatusPill } from "@/components/ui";
 export const metadata = {
   title: "Documentation — Embedded Rust Hybrid Vector DB & MCP Server",
   description:
-    "SutraDB v6.3.0 & sutradb-mcp@0.2.3 documentation: Python, Node.js, Rust, MCP Server setup, 1-line Embedder, Time-Decay RRF, TTL/superseding, SUTRA_ALLOW_CORRECT, and self-hosting TLS.",
+    "SutraDB v6.4.0 & sutradb-mcp@0.3.0 documentation: Python, Node.js, Rust, MCP Server setup, 1-line Embedder, Time-Decay RRF, TTL/superseding, SUTRA_ALLOW_CORRECT, and self-hosting TLS.",
   alternates: {
     canonical: "https://sutradb-cloud.vercel.app/docs",
   },
   openGraph: {
     title: "SutraDB Documentation — Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "Install guides, API reference, MCP safety guardrails (SUTRA_ALLOW_CORRECT), and self-hosting TLS setup for SutraDB v6.3.0.",
+      "Install guides, API reference, MCP safety guardrails (SUTRA_ALLOW_CORRECT), and self-hosting TLS setup for SutraDB v6.4.0.",
     url: "https://sutradb-cloud.vercel.app/docs",
     siteName: "SutraDB Cloud",
     type: "website",
@@ -23,16 +23,16 @@ export const metadata = {
     card: "summary_large_image",
     title: "SutraDB Documentation — Hybrid Vector + BM25 DB & MCP Server",
     description:
-      "Quickstarts for Python, Node.js, Rust, and sutradb-mcp@0.2.3 (Glama Rated A) with zero Docker.",
+      "Quickstarts for Python, Node.js, Rust, and sutradb-mcp@0.3.0 (Glama Rated A) with zero Docker.",
     images: ["/opengraph-image"],
   },
 };
 
 const INSTALL_CMD = `# Python SDK (PyPI)
-pip install sutradb-core==6.3.0
+pip install sutradb-core==6.4.0
 
 # Node.js / TypeScript SDK (npm)
-npm install sutradb-core@6.3.0
+npm install sutradb-core@6.4.0
 
 # Official MCP Memory Server (Claude Desktop / Cursor / Windsurf)
 npx -y sutradb-mcp
@@ -322,13 +322,13 @@ export default function DocsPage() {
             ariaLabel="Copy 1-line Embedder snippet"
           />
           <CodeBlock
-            title="Python (sutradb-core==6.3.0)"
+            title="Python (sutradb-core==6.4.0)"
             language="python"
             code={QUICKSTART_PYTHON}
             ariaLabel="Copy Python quickstart snippet"
           />
           <CodeBlock
-            title="Node.js / TypeScript (sutradb-core@6.3.0)"
+            title="Node.js / TypeScript (sutradb-core@6.4.0)"
             language="typescript"
             code={QUICKSTART_NODE}
             ariaLabel="Copy Node.js quickstart snippet"
@@ -354,7 +354,7 @@ export default function DocsPage() {
               </a>
             </div>
             <h2 className="mt-1.5 text-xl font-semibold tracking-tight text-[var(--text)]">
-              Official MCP Server (<code className="font-mono text-[var(--brand)]">sutradb-mcp@0.2.3</code>)
+              Official MCP Server (<code className="font-mono text-[var(--brand)]">sutradb-mcp@0.3.0</code>)
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
               Run <code className="font-mono text-[var(--text)]">npx -y sutradb-mcp</code> in Claude
@@ -367,10 +367,7 @@ export default function DocsPage() {
               <code className="font-mono text-[var(--text)]">forget</code> tools with{" "}
               <code className="font-mono text-[var(--text)]">ttl_secs</code>,{" "}
               <code className="font-mono text-[var(--text)]">supersedes_id</code>, and{" "}
-              <code className="font-mono text-[var(--text)]">logical_key</code> (
-              <code className="font-mono text-[var(--text)]">list_memories</code> &amp;{" "}
-              <code className="font-mono text-[var(--text)]">get_memory</code> ship in{" "}
-              <code className="font-mono text-[var(--text)]">0.3.0</code>). Set{" "}
+              <code className="font-mono text-[var(--text)]">logical_key</code>. Set{" "}
               <code className="font-mono text-[var(--text)]">SUTRA_ALLOW_CORRECT=0</code> to make
               memories append-only by disabling{" "}
               <code className="font-mono text-[var(--text)]">correct</code> and overwrite/supersede

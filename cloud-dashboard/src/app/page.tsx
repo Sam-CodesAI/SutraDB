@@ -46,7 +46,7 @@ export const metadata = {
     absolute: "SutraDB — AI Agent Memory, Embedded Rust Hybrid Vector + BM25 DB & MCP Server",
   },
   description:
-    "Persistent AI agent memory powered by an embedded Rust hybrid vector + BM25 + time-decay engine (v6.3.0) and MCP server (sutradb-mcp@0.2.3). 0.377 ms 5%-filtered at 100% R@10 on 50K × 768d.",
+    "Persistent AI agent memory powered by an embedded Rust hybrid vector + BM25 + time-decay engine (v6.4.0) and MCP server (sutradb-mcp@0.3.0). 0.377 ms 5%-filtered at 100% R@10 on 50K × 768d.",
   alternates: {
     canonical: "https://sutradb-cloud.vercel.app",
   },
@@ -63,7 +63,7 @@ export const metadata = {
     card: "summary_large_image",
     title: "SutraDB — AI Agent Memory & Rust Hybrid Vector + BM25 MCP Server",
     description:
-      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, native TTL/superseding, and sutradb-mcp@0.2.3.",
+      "0.377 ms 5%-filtered (100% R@10), 100% Hybrid Hit@1, native TTL/superseding, and sutradb-mcp@0.3.0.",
     images: ["/opengraph-image"],
   },
 };
@@ -74,7 +74,7 @@ const SOFTWARE_APP_JSON_LD = {
   name: "SutraDB",
   applicationCategory: "DeveloperApplication",
   operatingSystem: "Linux, macOS, Windows",
-  softwareVersion: "6.3.0",
+  softwareVersion: "6.4.0",
   license: "https://opensource.org/licenses/MIT",
   url: "https://sutradb-cloud.vercel.app",
   downloadUrl: "https://pypi.org/project/sutradb-core/",
@@ -105,7 +105,7 @@ const FAQ_JSON_LD = {
 const PLAYGROUND_URL = "https://sutradb-playground.onrender.com";
 const GLAMA_URL = "https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB";
 const MCP_URL = "https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp";
-const RELEASE_URL = "https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.3.0";
+const RELEASE_URL = "https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.4.0";
 
 const WAYS_TO_BUILD = [
   {
@@ -133,7 +133,7 @@ const WAYS_TO_BUILD = [
     title: "Drop-in memory for coding agents",
     description:
       "Connect Claude Desktop, Cursor, or Windsurf via npx -y sutradb-mcp for remember, recall, correct, and forget tools locally or on Cloud.",
-    meta: "sutradb-mcp@0.2.3 · Glama Rated A",
+    meta: "sutradb-mcp@0.3.0 · Glama Rated A",
   },
 ];
 
@@ -201,26 +201,26 @@ const WORKFLOW_STEPS = [
 const INTEGRATIONS = [
   {
     name: "Python",
-    pkg: "sutradb-core==6.3.0",
+    pkg: "sutradb-core==6.4.0",
     detail: "Embedded PyO3 engine, SutraClient, and zero-dependency Embedder.",
     href: "https://pypi.org/project/sutradb-core/",
   },
   {
     name: "Node.js / TS",
-    pkg: "sutradb-core@6.3.0",
+    pkg: "sutradb-core@6.4.0",
     detail: "Native N-API bindings (glibc / node:22-slim), SutraClient, and createEmbedder.",
     href: "https://www.npmjs.com/package/sutradb-core",
   },
   {
     name: "Rust",
-    pkg: 'sutradb-core = "6.3.0"',
+    pkg: 'sutradb-core = "6.4.0"',
     detail: "Core LSM, SIMD cosine, HNSW/BQ, and Tonic gRPC + HTTP bridge server.",
     href: "https://crates.io/crates/sutradb-core",
   },
   {
     name: "MCP Server",
-    pkg: "sutradb-mcp@0.2.3",
-    detail: "5 stdio tools for Claude Desktop, Cursor, and Windsurf. Glama Rated A.",
+    pkg: "sutradb-mcp@0.3.0",
+    detail: "7 stdio tools for Claude Desktop, Cursor, and Windsurf. Glama Rated A.",
     href: MCP_URL,
   },
   {
@@ -306,7 +306,7 @@ export default function LandingPage() {
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] hover:border-[var(--line-strong)] hover:text-[var(--text)] transition-colors whitespace-nowrap"
               >
-                <span>v6.3.0 (MIT)</span>
+                <span>v6.4.0 (MIT)</span>
               </a>
               <a
                 href={GLAMA_URL}
@@ -323,7 +323,7 @@ export default function LandingPage() {
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] hover:border-[var(--brand)]/40 hover:text-[var(--brand)] transition-colors whitespace-nowrap"
               >
-                <span>Official MCP Registry · v0.2.3</span>
+                <span>Official MCP Registry · v0.3.0</span>
               </a>
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-1)] px-3 py-1 text-[var(--text-secondary)] whitespace-nowrap">
                 <a
@@ -559,7 +559,7 @@ export default function LandingPage() {
             <SectionHeading
               eyebrow="SDKs & Transports"
               title="Use the stack you already ship"
-              description="First-class packages maintained together at v6.3.0 parity across embedded, HTTP, and MCP transports."
+              description="First-class packages maintained together at v6.4.0 parity across embedded, HTTP, and MCP transports."
             />
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">

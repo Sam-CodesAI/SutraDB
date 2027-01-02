@@ -1,25 +1,25 @@
 <div align="center">
 
-# SutraDB (`v6.3.0`)
+# SutraDB (`v6.4.0`)
 
 **Persistent memory and hybrid retrieval for AI applications.**
 
 Embedded Rust engine (Python · Node.js · Rust · MCP) with exact parity to [SutraDB Cloud](https://sutradb-cloud.vercel.app) — zero Docker required.
 
-[![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=64D8E8)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.3.0)
+[![GitHub Release](https://img.shields.io/github/v/release/Sam-CodesAI/SutraDB?style=flat&logo=github&color=64D8E8)](https://github.com/Sam-CodesAI/SutraDB/releases/tag/v6.4.0)
 [![PyPI](https://img.shields.io/pypi/v/sutradb-core.svg?style=flat&logo=pypi&color=3776AB)](https://pypi.org/project/sutradb-core/)
 [![npm sutradb-core](https://img.shields.io/npm/v/sutradb-core.svg?style=flat&logo=npm&color=CB3837)](https://www.npmjs.com/package/sutradb-core)
 [![npm sutradb-mcp](https://img.shields.io/npm/v/sutradb-mcp.svg?style=flat&logo=npm&label=sutradb-mcp&color=CB3837)](https://www.npmjs.com/package/sutradb-mcp)
 [![crates.io](https://img.shields.io/crates/v/sutradb-core.svg?style=flat&logo=rust&color=F2B766)](https://crates.io/crates/sutradb-core)
 [![Glama MCP Score](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB/badges/score.svg)](https://glama.ai/mcp/servers/Sam-CodesAI/SutraDB)
 [![Docker Pulls](https://img.shields.io/docker/pulls/samcodesai/sutradb.svg?style=flat&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/samcodesai/sutradb)
-[![License: MIT](https://img.shields.io/badge/License-MIT-42D69A.svg?style=flat)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-42D69A.svg?style=flat)](https://github.com/Sam-CodesAI/SutraDB/blob/main/LICENSE)
 
-[Docs](https://sutradb-cloud.vercel.app/docs) · [Live Playground](https://sutradb-playground.onrender.com) · [SutraDB Cloud](https://sutradb-cloud.vercel.app) · [Benchmarks](benches/reproducible/RESULTS.md) · [MCP Server](./packages/sutradb-mcp)
+[Docs](https://sutradb-cloud.vercel.app/docs) · [Live Playground](https://sutradb-playground.onrender.com) · [SutraDB Cloud](https://sutradb-cloud.vercel.app) · [Benchmarks](https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/reproducible/RESULTS.md) · [MCP Server](https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp)
 
 <br />
 
-<img src="assets/readme/sutradb-memory-lifecycle.gif" alt="SutraDB v6.3.0 agent memory lifecycle: remember, correct with logical-key superseding, and hybrid recall" width="880" />
+<img src="https://raw.githubusercontent.com/Sam-CodesAI/SutraDB/main/assets/readme/sutradb-memory-lifecycle.gif" alt="SutraDB v6.4.0 agent memory lifecycle: remember, correct with logical-key superseding, and hybrid recall" width="880" />
 
 </div>
 
@@ -39,14 +39,14 @@ Most vector databases were built for static document chunks, not living AI agent
 
 Measured in **isolated subprocesses** on `50,000 × 768d` (`Cosine`, `M=16`, `ef_construction=100`, `ef_search=128`, `seed=42`) at commit `1c3ce55` (`2026-12-20T15:52:49Z`). Host: 2-vCPU `AMD EPYC 7763` (`AVX2 / FMA`), `7.76 GiB` RAM, `Linux 6.8.0-1073-azure (x86_64)`, Python `3.14.2`.
 
-> **Transport Fairness:** `sutradb-core==6.3.0` and `chromadb==1.5.9` execute **in-process (`Embedded`)**, while `qdrant/qdrant:v1.20.4` (`qdrant-client==1.20.1`) runs in a real **Docker container on `localhost` gRPC** (~0.3–1.0 ms loopback RPC overhead per call). Full raw data & `quick` (`10K × 384d`) results: [`benches/reproducible/RESULTS.md`](benches/reproducible/RESULTS.md).
+> **Transport Fairness:** `sutradb-core==6.3.0` and `chromadb==1.5.9` execute **in-process (`Embedded`)**, while `qdrant/qdrant:v1.20.4` (`qdrant-client==1.20.1`) runs in a real **Docker container on `localhost` gRPC** (~0.3–1.0 ms loopback RPC overhead per call). Full raw data & `quick` (`10K × 384d`) results: [`benches/reproducible/RESULTS.md`](https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/reproducible/RESULTS.md).
 
 <p align="center">
-  <img src="assets/readme/bench-filtered-latency.png" alt="Filtered vector search P50 latency at 50K x 768d: SutraDB v6.3.0 vs Qdrant v1.20.4 vs v6.2.0 baseline vs ChromaDB 1.5.9" width="900" />
+  <img src="https://raw.githubusercontent.com/Sam-CodesAI/SutraDB/main/assets/readme/bench-filtered-latency.png" alt="Filtered vector search P50 latency at 50K x 768d: SutraDB v6.3.0 vs Qdrant v1.20.4 vs v6.2.0 baseline vs ChromaDB 1.5.9" width="900" />
 </p>
 
 <p align="center">
-  <img src="assets/readme/bench-hybrid-and-cold.png" alt="Hybrid agent memory accuracy Hit@1 and Recall@5 plus cold open plus first query latency" width="900" />
+  <img src="https://raw.githubusercontent.com/Sam-CodesAI/SutraDB/main/assets/readme/bench-hybrid-and-cold.png" alt="Hybrid agent memory accuracy Hit@1 and Recall@5 plus cold open plus first query latency" width="900" />
 </p>
 
 ### Summary — `50,000 × 768d` (Workloads A & C)
@@ -80,9 +80,9 @@ python3 benches/reproducible/run_benchmarks.py --scale both
 
 ## 1-Line Quickstarts
 
-### MCP Server — Claude Desktop, Cursor & Windsurf (`sutradb-mcp@0.2.3`)
+### MCP Server — Claude Desktop, Cursor & Windsurf (`sutradb-mcp@0.3.0`)
 
-Runs locally at **$0** over `stdio` (zero API keys required). Tools: `remember`, `recall`, `correct`, `forget`, `memory_status`.
+Runs locally at **$0** over `stdio` (zero API keys required). Tools: `remember`, `recall`, `list_memories`, `get_memory`, `correct`, `forget`, `memory_status`.
 
 ```bash
 npx -y sutradb-mcp
@@ -105,12 +105,12 @@ npx -y sutradb-mcp
 }
 ```
 
-Omit `SUTRA_URL` / `SUTRA_API_KEY` for local embedded persistence in `~/.sutradb/mcp-memory`. Full package docs: [`packages/sutradb-mcp`](./packages/sutradb-mcp) · Starter examples: [`examples/agent-memory-starter`](./examples/agent-memory-starter).
+Omit `SUTRA_URL` / `SUTRA_API_KEY` for local embedded persistence in `~/.sutradb/mcp-memory`. Full package docs: [`packages/sutradb-mcp`](https://github.com/Sam-CodesAI/SutraDB/tree/main/packages/sutradb-mcp) · Starter examples: [`examples/agent-memory-starter`](https://github.com/Sam-CodesAI/SutraDB/tree/main/examples/agent-memory-starter).
 
-### Python (`sutradb-core==6.3.0`)
+### Python (`sutradb-core==6.4.0`)
 
 ```bash
-pip install sutradb-core==6.3.0
+pip install sutradb-core==6.4.0
 ```
 
 ```python
@@ -125,10 +125,10 @@ col.upsert([
 hits = col.query(vector=embedder.embed("staging API key"), text="sk-stg-0041", top_k=3)
 ```
 
-### Node.js / TypeScript (`sutradb-core@6.3.0`)
+### Node.js / TypeScript (`sutradb-core@6.4.0`)
 
 ```bash
-npm i sutradb-core@6.3.0
+npm i sutradb-core@6.4.0
 ```
 
 ```ts
@@ -145,7 +145,7 @@ console.log(col.query({ vector: vec, text: "sk-stg-0041", topK: 3 }));
 const cloud = new SutraClient({ baseUrl: "https://sutradb.onrender.com", apiKey: process.env.SUTRA_API_KEY });
 ```
 
-### Rust (`sutradb-core = "6.3.0"`)
+### Rust (`sutradb-core = "6.4.0"`)
 
 ```bash
 cargo add sutradb-core --no-default-features
@@ -205,7 +205,7 @@ When binding to `0.0.0.0` behind an edge proxy (such as `Dockerfile.cloud` on Re
 
 - **Node / MCP Container Base Image:** `sutradb-core` Node N-API prebuilds target glibc (`linux-*-gnu`). Always use **`node:22-slim`** — never `node:22-alpine` (`musl`) — when containerizing `sutradb-mcp`.
 - **Full Documentation:** [https://sutradb-cloud.vercel.app/docs](https://sutradb-cloud.vercel.app/docs)
-- **Docker Hub Note:** `samcodesai/sutradb:latest` currently serves an older snapshot (`v5.5.0`); build [`Dockerfile.cloud`](Dockerfile.cloud) from source for `v6.3.0` + `cloud-r2`.
+- **Docker Hub Note:** `samcodesai/sutradb:latest` currently serves an older snapshot (`v5.5.0`); build [`Dockerfile.cloud`](https://github.com/Sam-CodesAI/SutraDB/blob/main/Dockerfile.cloud) from source for `v6.4.0` + `cloud-r2`.
 
 ---
 
@@ -229,7 +229,7 @@ Preserved verbatim for longitudinal comparison against older releases (supersede
 <details>
 <summary><strong>Historical v5.6.0 vs. ChromaDB 1.5.9 (100K × 768d)</strong></summary>
 
-See [`benches/CHROMA_COMPARISON.md`](benches/CHROMA_COMPARISON.md) — SutraDB `v5.6.0` HNSW: `41.71 s` build, `0.398 ms` unfiltered P50, `0.183 ms` 1%-filtered P50, `96.6 ms` cold restart (vs. ChromaDB `1.5.9`: `77.80 s`, `1.961 ms`, `48.018 ms`, `511.7 ms`).
+See [`benches/CHROMA_COMPARISON.md`](https://github.com/Sam-CodesAI/SutraDB/blob/main/benches/CHROMA_COMPARISON.md) — SutraDB `v5.6.0` HNSW: `41.71 s` build, `0.398 ms` unfiltered P50, `0.183 ms` 1%-filtered P50, `96.6 ms` cold restart (vs. ChromaDB `1.5.9`: `77.80 s`, `1.961 ms`, `48.018 ms`, `511.7 ms`).
 
 </details>
 
