@@ -184,6 +184,8 @@ begin
 end;
 $$;
 
+revoke all on function public.generate_workspace_slug(text, uuid) from public, anon, authenticated;
+
 -- 5. Auto-provision tenant profile on OAuth (GitHub/Google) or Email sign-up
 create or replace function public.handle_new_user()
 returns trigger
@@ -347,13 +349,15 @@ create trigger protect_profile_fields
   before update on public.profiles
   for each row execute function public.guard_profile_update();
 
--- 6b. Guard profile inserts: force Hobby defaults for non-service_role end-user sessions
+-- 6b. Guard profile inserts: force Hobby defaults, safe tenant_namespace format, and prevent github_username spoofing
 create or replace function public.guard_profile_insert()
 returns trigger
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, auth
 as $$
+declare
+  v_real_github text;
 begin
   if auth.uid() is not null and coalesce(auth.role(), '') <> 'service_role' then
     new.tier := 'hobby';
@@ -361,6 +365,28 @@ begin
     new.max_collections := 3;
     new.max_qps := 10;
     new.onboarding_completed := false;
+
+    if new.tenant_namespace is null
+       or new.tenant_namespace !~ '^[a-z0-9][a-z0-9-]{2,28}-[a-z0-9]{4}$' then
+      new.tenant_namespace := public.generate_workspace_slug(
+        coalesce(nullif(trim(new.workspace_name), ''), nullif(trim(new.github_username), ''), 'workspace'),
+        auth.uid()
+      );
+    end if;
+
+    select nullif(trim(i.identity_data ->> 'user_name'), '')
+      into v_real_github
+      from auth.identities i
+      where i.user_id = auth.uid()
+        and i.provider = 'github'
+      order by i.created_at asc
+      limit 1;
+
+    if v_real_github is not null then
+      new.github_username := v_real_github;
+    elsif lower(coalesce(trim(new.github_username), '')) = 'sam-codesai' then
+      new.github_username := null;
+    end if;
   end if;
 
   return new;

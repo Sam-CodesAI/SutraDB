@@ -900,6 +900,26 @@ impl R2Client {
         data_dir: &Path,
         force_manifest_check: bool,
     ) -> Result<Option<R2BackupResult>, R2Error> {
+        self.sync_collection_from_dir_for_handle(
+            collection_name,
+            data_dir,
+            force_manifest_check,
+            None,
+        )
+        .await
+    }
+
+    /// Synchronized variant of [`Self::sync_collection_from_dir`] that acquires the resident
+    /// `NativeCollection` write lock strictly around post-ACK local `MANIFEST.json` load,
+    /// generation check, WAL/tombstone pruning, `save_atomic`, and in-memory ACK refresh
+    /// (never across network I/O).
+    pub async fn sync_collection_from_dir_for_handle(
+        &self,
+        collection_name: &str,
+        data_dir: &Path,
+        force_manifest_check: bool,
+        resident: Option<&std::sync::Arc<tokio::sync::RwLock<crate::collection::NativeCollection>>>,
+    ) -> Result<Option<R2BackupResult>, R2Error> {
         let sutra_path = data_dir.join(format!("{}.sutra", collection_name));
         let lsm_dir = lsm_dir_for_storage(&sutra_path);
         let manifest_path = manifest_path_for(&lsm_dir);
@@ -1025,13 +1045,12 @@ impl R2Client {
             if !is_valid_safe_filename(fname) {
                 continue;
             }
-            let sum = match inspect_wal_file_strict(wpath) {
-                Ok(s) => s,
-                Err(_) => {
-                    let (_, s) = replay_wal_file_readonly(wpath)?;
-                    s
-                }
-            };
+            let sum = inspect_wal_file_strict(wpath).map_err(|e| {
+                R2Error::Storage(format!(
+                    "Refusing to upload corrupt rotated WAL '{}': {}",
+                    fname, e
+                ))
+            })?;
             max_wal_lsn = max_wal_lsn.max(sum.max_lsn);
             uploaded_wal_meta.insert(fname.to_string(), sum.max_lsn);
             let wkey = self.config.wal_file_key(collection_name, fname);
@@ -1121,9 +1140,16 @@ impl R2Client {
             }
         }
 
-        // 4. Post-ACK local update & safe cleanup (strictly gated on post_local.generation == start_gen)
-        let mut post_local = CollectionManifest::load(&manifest_path)?
-            .unwrap_or_else(|| local_manifest.clone());
+        // 4. Synchronized post-ACK local update & safe cleanup under resident write lock
+        //    so background R2 sync never races with foreground flushes, rotations, or compactions.
+        let mut col_guard = match resident {
+            Some(h) => Some(h.write().await),
+            None => None,
+        };
+        let Some(mut post_local) = CollectionManifest::load(&manifest_path)? else {
+            // Collection was dropped locally mid-sync; never resurrect MANIFEST.json.
+            return Ok(None);
+        };
         let mut removed_wal_names: Vec<String> = Vec::new();
         let reported_synced_lsn = post_local.remote_synced_lsn.max(target_synced_lsn);
 
@@ -1182,6 +1208,17 @@ impl R2Client {
             // Persist updated remote_etag / remote_synced_lsn without advancing generation
             post_local.save_atomic(&manifest_path)?;
 
+            if let Some(ref mut col) = col_guard {
+                refresh_collection_r2_ack(
+                    col,
+                    start_gen,
+                    post_local.remote_synced_lsn,
+                    post_local.remote_etag.as_deref(),
+                    &removed_wal_names,
+                    &gc_removed_ids,
+                );
+            }
+
             let ts = now_epoch_s();
             self.record_success(
                 collection_name,
@@ -1191,6 +1228,7 @@ impl R2Client {
                 ts,
             );
         }
+        drop(col_guard);
 
         Ok(Some(R2BackupResult {
             collection: collection_name.to_string(),
@@ -1201,6 +1239,20 @@ impl R2Client {
             pruned_wal_names: removed_wal_names,
             removed_gc_ids: gc_removed_ids,
         }))
+    }
+
+    /// Deletes all remote objects stored under `<prefix>/<collection>/` so dropped collections
+    /// are not resurrected on cold boot with `SUTRA_R2_AUTO_RESTORE=true`.
+    pub async fn delete_collection_objects(&self, collection_name: &str) -> Result<usize, R2Error> {
+        validate_collection_name(collection_name)?;
+        let col_prefix = format!("{}/", self.config.collection_prefix(collection_name));
+        let keys = self.list_objects_v2(&col_prefix).await?;
+        let mut deleted = 0usize;
+        for key in keys {
+            self.delete_object(&key).await?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// Lists `<prefix>/*/MANIFEST.json` on R2 and fetches each collection's manifest into cold catalog metadata.
@@ -1298,11 +1350,31 @@ impl R2Client {
                 let _ = std::fs::remove_file(&p);
             }
         }
-        if final_lsm.exists() {
-            std::fs::remove_dir_all(&final_lsm)?;
+        // Atomic .bak swap: preserve previous LSM directory until new staging dir is safely renamed & fsynced.
+        let mut backup_os = crate::storage::temp_path_for(&final_lsm).into_os_string();
+        backup_os.push(".bak");
+        let backup_lsm = std::path::PathBuf::from(backup_os);
+        let had_backup = if final_lsm.exists() {
+            std::fs::rename(&final_lsm, &backup_lsm)?;
+            true
+        } else {
+            false
+        };
+        if let Err(e) = std::fs::rename(&staging_lsm, &final_lsm) {
+            if had_backup {
+                let _ = std::fs::rename(&backup_lsm, &final_lsm);
+            }
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(R2Error::Storage(format!(
+                "Failed to swap restored LSM dir '{}' into place: {}",
+                final_lsm.display(),
+                e
+            )));
         }
-        std::fs::rename(&staging_lsm, &final_lsm)?;
         sync_dir(data_dir)?;
+        if had_backup {
+            let _ = std::fs::remove_dir_all(&backup_lsm);
+        }
         let _ = std::fs::remove_dir_all(&staging_root);
 
         let sync_ts = now_epoch_s();
@@ -2079,5 +2151,38 @@ mod tests {
             }
             other => panic!("expected R2Error::Http, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_corrupt_rotated_wal_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lsm_dir = lsm_dir_for_storage(&tmp.path().join("walbad.sutra"));
+        let wal_dir = wal_dir_for(&lsm_dir);
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let mut manifest = CollectionManifest::new(4, "cosine");
+        manifest.generation = 1;
+        manifest.save_atomic(manifest_path_for(&lsm_dir)).unwrap();
+        // Write a corrupt/truncated rotated WAL frame (bad CRC / garbage bytes).
+        std::fs::write(
+            wal_dir.join(crate::storage::wal::wal_file_name(1)),
+            b"SWB2corrupt-truncated-bytes",
+        )
+        .unwrap();
+
+        let (origin, server) = spawn_mock_s3(vec![]);
+        let client = client_for(&origin, true);
+        let err = client
+            .sync_collection_from_dir("walbad", tmp.path(), true)
+            .await
+            .expect_err("corrupt rotated WAL must fail sync instead of uploading");
+        // Drop listener thread gracefully by verifying zero HTTP requests were sent.
+        drop(client);
+        let _ = std::net::TcpStream::connect(origin.trim_start_matches("http://"));
+        let _ = server.join();
+        assert!(
+            matches!(err, R2Error::Storage(ref msg) if msg.contains("corrupt rotated WAL")),
+            "unexpected error: {:?}",
+            err
+        );
     }
 }

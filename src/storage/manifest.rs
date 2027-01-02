@@ -328,7 +328,6 @@ pub fn wal_dir_for(lsm_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::temp_path_for;
     use tempfile::tempdir;
 
     #[test]
@@ -357,7 +356,7 @@ mod tests {
             tombstone_crc32: 333,
         });
         m.save_atomic(&mpath).unwrap();
-        assert!(!temp_path_for(&mpath).exists());
+        assert!(!crate::storage::has_temp_siblings(&mpath));
 
         let loaded = CollectionManifest::load(&mpath).unwrap().unwrap();
         assert_eq!(loaded, m);

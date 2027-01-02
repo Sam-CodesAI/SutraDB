@@ -393,7 +393,11 @@ impl SutraGrpcService {
             {
                 let mut col = Arc::clone(&col_arc).write_owned().await;
                 let _ = tokio::task::spawn_blocking(move || {
-                    col.commit_segment_compaction(output.built, &output.replaced_ids)
+                    col.commit_segment_compaction_for_dir(
+                        output.built,
+                        &output.replaced_ids,
+                        Some(&output.lsm_dir),
+                    )
                 })
                 .await;
             }
@@ -637,7 +641,12 @@ impl SutraGrpcService {
             removed_any_file |= unlink(sp)?;
         }
 
-        Ok(removed_from_pool || removed_any_file)
+        #[cfg(feature = "cloud-r2")]
+        let removed_remote = self.pool.delete_collection_remote(name).await?;
+        #[cfg(not(feature = "cloud-r2"))]
+        let removed_remote = 0usize;
+
+        Ok(removed_from_pool || removed_any_file || removed_remote > 0)
     }
 
     pub(crate) async fn acquire_lease(&self, name: &str) -> Result<CollectionLease, Box<Status>> {
@@ -1777,8 +1786,8 @@ mod batch2_isolation_tests {
         let (_a_secret, _) = auth
             .create_key(CreateKeySpec {
                 role: Role::Admin,
-                collections: Some(vec!["*".into()]),
-                prefixes: Some(vec![]),
+                collections: None,
+                prefixes: None,
                 tenant_namespace: None,
                 max_qps: None,
                 max_docs: None,
@@ -1870,8 +1879,8 @@ mod batch2_isolation_tests {
         let (cluster_admin_key, _) = auth
             .create_key(CreateKeySpec {
                 role: Role::Admin,
-                collections: Some(vec!["*".into()]),
-                prefixes: Some(vec![]),
+                collections: None,
+                prefixes: None,
                 tenant_namespace: None,
                 max_qps: None,
                 max_docs: None,
@@ -1916,6 +1925,84 @@ mod batch2_isolation_tests {
             .await
             .expect("cluster-admin should be allowed TermStats");
         assert_eq!(ok.into_inner().doc_count, 0);
+    }
+
+    #[cfg(feature = "cloud-r2")]
+    #[tokio::test]
+    async fn drop_collection_internal_deletes_remote_r2_objects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let methods_paths: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&methods_paths);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let list_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prod/drop_me/MANIFEST.json</Key></Contents><Contents><Key>prod/drop_me/segments/seg_000000/segment.sutra</Key></Contents></ListBucketResult>";
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                recorded.lock().unwrap().push((method, path));
+                if idx == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        list_xml.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.write_all(list_xml).unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        });
+
+        let origin = format!("http://{}", addr);
+        let cfg = crate::storage::r2_sync::R2Config::from_env_with(|k| match k {
+            "SUTRA_R2_ENDPOINT" => Some(origin.clone()),
+            "SUTRA_R2_BUCKET" => Some("test-bucket".into()),
+            "SUTRA_R2_ACCESS_KEY_ID" => Some("test-ak".into()),
+            "SUTRA_R2_SECRET_ACCESS_KEY" => Some("test-sk".into()),
+            "SUTRA_R2_PREFIX" => Some("prod".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let r2 = crate::storage::r2_sync::R2Client::new(cfg).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let service = SutraGrpcService::with_auth_and_r2(
+            Some(tmp.path().to_path_buf()),
+            AuthConfig::default(),
+            Some(r2),
+        );
+        let col = NativeCollection::new("drop_me".into(), 4, Metric::Cosine, None, false).unwrap();
+        service
+            .pool
+            .insert_new_collection(make_entry("drop_me", None), col)
+            .await;
+
+        let dropped = service.drop_collection_internal("drop_me").await.unwrap();
+        assert!(dropped);
+        server.join().unwrap();
+        let reqs = methods_paths.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].0, "GET");
+        assert_eq!(reqs[1].0, "DELETE");
+        assert!(reqs[1].1.ends_with("/prod/drop_me/MANIFEST.json"));
+        assert_eq!(reqs[2].0, "DELETE");
+        assert!(reqs[2].1.ends_with("/prod/drop_me/segments/seg_000000/segment.sutra"));
     }
 }
 

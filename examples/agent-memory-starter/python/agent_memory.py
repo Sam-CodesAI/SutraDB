@@ -146,7 +146,7 @@ def open_memory_backend():
         try:
             client.stats(collection_name)
         except Exception as exc:
-            if getattr(exc, "status_code", None) == 404 or "404" in str(exc):
+            if getattr(exc, "status", None) == 404:
                 client.create_collection(
                     collection_name,
                     dimension=EMBEDDING_DIM,

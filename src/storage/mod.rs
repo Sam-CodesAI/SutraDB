@@ -29,6 +29,7 @@ pub use mmap::MmapVectorStorage;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crc32fast::Hasher;
 use crate::distance::VectorStore;
 use crate::error::SutraError;
@@ -78,11 +79,37 @@ pub fn r2_gc_grace_secs() -> u64 {
         .unwrap_or(DEFAULT_R2_GC_GRACE_SECS)
 }
 
-/// Returns a sibling temporary path (`<path>.tmp`) without clobbering existing extensions.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a unique sibling temporary path (`<path>.tmp.<pid>.<seq>`) so concurrent
+/// atomic writes never collide on a shared `<path>.tmp`.
 pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
+    os.push(format!(".tmp.{}.{}", std::process::id(), seq));
     PathBuf::from(os)
+}
+
+#[cfg(test)]
+pub(crate) fn has_temp_siblings(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let prefix = format!("{}.tmp", name);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n == prefix || n.starts_with(&format!("{}.", prefix)))
+        })
 }
 
 /// Ensures the parent directory of `path` exists when non-empty.
@@ -535,7 +562,7 @@ mod tests {
         let docs = br#"[{"id":"a"},{"id":"b"}]"#;
         let written = BinaryStorage::write_f32(&sutra_path, &vecs, 2, 2, "cosine", docs).unwrap();
         assert!(written > HEADER_SIZE as u64);
-        assert!(!temp_path_for(&sutra_path).exists());
+        assert!(!has_temp_siblings(&sutra_path));
         assert_eq!(std::fs::read(&wal_sibling).unwrap(), b"wal-bytes");
 
         let mmap = MmapVectorStorage::open(&sutra_path).unwrap();
@@ -552,11 +579,27 @@ mod tests {
         let res = BinaryStorage::write_f32_from_store(&bad_path, &store, 1, 2, "cosine", b"[]");
         assert!(res.is_err());
         assert!(!bad_path.exists());
-        assert!(!temp_path_for(&bad_path).exists());
+        assert!(!has_temp_siblings(&bad_path));
 
         let sq8_path = dir.path().join("bad_sq8.sutra");
         let sq8_err = BinaryStorage::write_sq8_v4(&sq8_path, &[(0.0, 1.0)], &[1u8, 2], 2, 1, "cosine", b"[]");
         assert!(sq8_err.is_err());
-        assert!(!temp_path_for(&sq8_path).exists());
+        assert!(!has_temp_siblings(&sq8_path));
+    }
+
+    #[test]
+    fn temp_path_for_returns_unique_sibling_paths() {
+        let p = Path::new("/tmp/MANIFEST.json");
+        let t1 = temp_path_for(p);
+        let t2 = temp_path_for(p);
+        assert_ne!(t1, t2);
+        assert!(t1
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("MANIFEST.json.tmp.")));
+        assert!(t2
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("MANIFEST.json.tmp.")));
     }
 }

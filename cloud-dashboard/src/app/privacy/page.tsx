@@ -96,10 +96,9 @@ export default function PrivacyPage() {
               Control-plane profiles and API key metadata reside in Supabase Postgres hosted in{" "}
               <strong className="text-[var(--text)]">Mumbai (ap-south-1)</strong> with Row-Level
               Security (RLS) scoped strictly to <code className="font-mono">auth.uid()</code>.
-              Vector collections run on a dedicated cloud VPS running{" "}
-              <code className="font-mono">sutradb-server v6.3</code> with durable LSM segment, SWB2
-              WAL, and CRC32 tombstone snapshots synced to S3-compatible object storage (Cloudflare
-              R2 or Backblaze B2).
+              Vector collections run on hosted <code className="font-mono">sutradb-server v6.3</code>{" "}
+              infrastructure (Render) with durable LSM segment, SWB2 WAL, and CRC32 tombstone
+              snapshots synced to S3-compatible object storage (Cloudflare R2 or Backblaze B2).
             </p>
           </section>
 
@@ -118,6 +117,13 @@ export default function PrivacyPage() {
                     <td className="px-4 py-2.5 font-medium text-[var(--text)]">Vercel</td>
                     <td className="px-4 py-2.5">
                       Next.js dashboard hosting, SSR API proxy, and TLS edge termination
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5 font-medium text-[var(--text)]">Render</td>
+                    <td className="px-4 py-2.5">
+                      Hosted <code className="font-mono">sutradb-server</code> engine compute,
+                      persistent disk, and TLS edge termination
                     </td>
                   </tr>
                   <tr>

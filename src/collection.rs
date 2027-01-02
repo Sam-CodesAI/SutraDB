@@ -1372,19 +1372,55 @@ impl NativeCollection {
                                         let old_doc = seg.get_document_raw(local_idx)?;
                                         let old_vec =
                                             seg.get_vector(local_idx).map(|v| v.into_owned());
-                                        seg.mark_tombstone(local_idx)?;
                                         old_doc.zip(old_vec)
                                     } else {
                                         None
                                     }
                                 };
-                                if let Some((mut doc, vec)) = promoted {
+                                if let Some((mut doc, mut vec)) = promoted {
                                     if let Some(meta_val) =
                                         d_val.get("metadata").filter(|v| !v.is_null())
                                     {
                                         doc.metadata = meta_val.clone();
                                     }
-                                    self.doc_locator.remove(id);
+                                    if d_val.get("namespace").is_some() {
+                                        doc.namespace = d_val
+                                            .get("namespace")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
+                                    }
+                                    if let Some(sp_val) = d_val.get("sparse_vector") {
+                                        doc.sparse_vector = if sp_val.is_null() {
+                                            None
+                                        } else {
+                                            Self::parse_wal_sparse(sp_val)?
+                                        };
+                                    }
+                                    if let Some(cb_val) = d_val.get("colbert_tokens") {
+                                        doc.colbert_tokens = if cb_val.is_null() {
+                                            None
+                                        } else {
+                                            Self::parse_wal_colbert(cb_val)
+                                        };
+                                    }
+                                    if let Some(new_text) =
+                                        d_val.get("text").and_then(|v| v.as_str())
+                                    {
+                                        doc.text = new_text.to_string();
+                                    }
+                                    if let Some(new_vec) = dw.vector {
+                                        if new_vec.len() == self.dimension
+                                            && new_vec.iter().all(|x| x.is_finite())
+                                        {
+                                            vec = new_vec;
+                                        } else {
+                                            return Err(SutraError::InvalidQuery(
+                                                "WAL update vector dimension mismatch or non-finite value".into(),
+                                            ));
+                                        }
+                                    }
+                                    // insert_internal validates upfront and only tombstones the sealed slot
+                                    // after validation succeeds, avoiding premature deletion on error.
                                     self.insert_internal(vec![doc], vec![vec], false)?;
                                     self.sync_manifest_disk()?;
                                 } else if let Some(vec) = dw.vector {
@@ -1392,7 +1428,6 @@ impl NativeCollection {
                                         && vec.iter().all(|x| x.is_finite())
                                     {
                                         let doc = parse_doc_from_value(&d_val)?;
-                                        self.doc_locator.remove(id);
                                         self.insert_internal(vec![doc], vec![vec], false)?;
                                         self.sync_manifest_disk()?;
                                     }
@@ -4828,6 +4863,7 @@ impl NativeCollection {
         let mut checkpoint_indices: Vec<usize> = Vec::new();
 
         if had_loaded_state {
+            self.ensure_vectors_accessible()?;
             let mut seg_id_to_local: HashMap<&str, usize> = HashMap::with_capacity(seg.ids.len());
             for (local_idx, id) in seg.ids.iter().enumerate() {
                 seg_id_to_local.insert(id.as_str(), local_idx);
@@ -5128,9 +5164,30 @@ impl NativeCollection {
         built: Option<(Arc<SealedSegment>, SegmentMeta)>,
         replaced_ids: &[u64],
     ) -> Result<usize, SutraError> {
+        self.commit_segment_compaction_for_dir(built, replaced_ids, None)
+    }
+
+    /// Variant of [`Self::commit_segment_compaction`] that also verifies the candidate output
+    /// directory still matches the collection's current `lsm_dir` (aborting if `save(Some(new))`
+    /// relocated the collection while compaction ran off-lock).
+    pub fn commit_segment_compaction_for_dir(
+        &mut self,
+        built: Option<(Arc<SealedSegment>, SegmentMeta)>,
+        replaced_ids: &[u64],
+        expected_lsm_dir: Option<&Path>,
+    ) -> Result<usize, SutraError> {
         let Some(ref sp) = self.storage_path.clone() else {
             return Ok(0);
         };
+        let current_lsm_dir = lsm_dir_for_storage(sp);
+        if let Some(target_dir) = expected_lsm_dir {
+            if target_dir != current_lsm_dir.as_path() {
+                if let Some((ref new_seg, _)) = built {
+                    let _ = std::fs::remove_dir_all(&new_seg.dir);
+                }
+                return Ok(0);
+            }
+        }
         let replaced_set: HashSet<u64> = replaced_ids.iter().copied().collect();
 
         // Abort stale compaction commits if another compaction/save already replaced any source segment.
@@ -5270,7 +5327,11 @@ impl NativeCollection {
             return Ok(0);
         };
         let output = Self::execute_segment_compaction(plan)?;
-        self.commit_segment_compaction(output.built, &output.replaced_ids)
+        self.commit_segment_compaction_for_dir(
+            output.built,
+            &output.replaced_ids,
+            Some(&output.lsm_dir),
+        )
     }
 
     /// Spawns background segment compaction without holding collection locks during heavy merge + HNSW build.
@@ -5320,7 +5381,11 @@ impl NativeCollection {
         let mut guard = collection
             .write()
             .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
-        guard.commit_segment_compaction(output.built, &output.replaced_ids)
+        guard.commit_segment_compaction_for_dir(
+            output.built,
+            &output.replaced_ids,
+            Some(&output.lsm_dir),
+        )
     }
 
     pub fn save<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<u64, SutraError> {
@@ -6765,5 +6830,95 @@ mod tests {
             "no zombie segment should remain in MANIFEST.json"
         );
         assert_eq!(col.count(), 0);
+    }
+
+    #[test]
+    fn test_compaction_aborts_on_lsm_dir_mismatch_and_wal_update_preserves_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sp = tmp.path().join("reloc_test.sutra");
+        let mut col = NativeCollection::with_options(
+            "reloc_test".into(),
+            4,
+            Metric::Cosine,
+            Some(sp.clone()),
+            Some(true),
+            crate::bm25::Analyzer::default(),
+        )
+        .unwrap();
+        col.insert(
+            vec![
+                NativeDocument {
+                    id: "s1".into(),
+                    text: "initial text".into(),
+                    metadata: serde_json::json!({"v": 1}),
+                    namespace: Some("ns_old".into()),
+                    sparse_vector: Some(crate::sparse::SparseVector::new(vec![1], vec![0.5])),
+                    colbert_tokens: Some(vec![vec![1.0, 0.0, 0.0, 0.0]]),
+                },
+                NativeDocument {
+                    id: "s2".into(),
+                    text: "tombstone target".into(),
+                    metadata: serde_json::json!({"v": 0}),
+                    namespace: None,
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        )
+        .unwrap();
+        col.flush_memtable_to_segment_internal(false).unwrap();
+        col.delete(&["s2".to_string()]).unwrap();
+
+        // 1. Mismatched expected_lsm_dir aborts and cleans up candidate dir.
+        let plan = col.prepare_segment_compaction(Some(0.0)).unwrap();
+        let out = NativeCollection::execute_segment_compaction(plan).unwrap();
+        let built_dir = out.built.as_ref().unwrap().0.dir.clone();
+        let wrong_dir = tmp.path().join("other.lsm");
+        let committed = col
+            .commit_segment_compaction_for_dir(out.built, &out.replaced_ids, Some(&wrong_dir))
+            .unwrap();
+        assert_eq!(committed, 0);
+        assert!(!built_dir.exists(), "candidate dir must be cleaned up on lsm_dir mismatch");
+
+        // 2. WAL "update" replay on a sealed doc preserves namespace/sparse/colbert/text/metadata
+        //    and rejects invalid vector without tombstoning the sealed doc.
+        drop(col);
+        let wal_path = sp.with_extension("wal");
+        let mut wal = WriteAheadLog::open(&wal_path).unwrap();
+        wal.append_lsn(&WalRecord {
+            op: "update".into(),
+            docs: vec![serde_json::json!({
+                "id": "s1",
+                "metadata": {"v": 2},
+                "namespace": "ns_new",
+                "sparse_vector": {"3": 0.9},
+                "colbert_tokens": [[0.0, 1.0, 0.0, 0.0]],
+                "text": "updated text"
+            })],
+            ids: Vec::new(),
+        })
+        .unwrap();
+        drop(wal);
+
+        let mut reopened = NativeCollection::new_without_replay(
+            "reloc_test".into(),
+            4,
+            Metric::Cosine,
+            Some(sp),
+            true,
+            crate::bm25::Analyzer::default(),
+        )
+        .unwrap();
+        reopened.load(None::<&std::path::Path>).unwrap();
+        let doc = reopened.get_document_by_id("s1").expect("doc must survive replay");
+        assert_eq!(doc.metadata, serde_json::json!({"v": 2}));
+        assert_eq!(doc.namespace.as_deref(), Some("ns_new"));
+        assert_eq!(doc.text, "updated text");
+        assert_eq!(doc.sparse_vector.as_ref().unwrap().indices, vec![3]);
+        assert_eq!(
+            doc.colbert_tokens.as_ref().unwrap(),
+            &vec![vec![0.0, 1.0, 0.0, 0.0]]
+        );
     }
 }

@@ -1103,7 +1103,6 @@ impl Drop for WriteAheadLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::temp_path_for;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -1232,7 +1231,7 @@ mod tests {
         assert_eq!(wal.next_lsn(), 6);
 
         wal.truncate_through_lsn(3).unwrap();
-        assert!(!temp_path_for(&wal_path).exists());
+        assert!(!crate::storage::has_temp_siblings(&wal_path));
         let rem = wal.replay_with_lsn().unwrap();
         assert_eq!(rem.len(), 2);
         assert_eq!(rem[0].lsn, 4);

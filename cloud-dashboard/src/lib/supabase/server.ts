@@ -50,6 +50,7 @@ export interface AuthProfileResult {
   user: User;
   profile: Profile;
   mfaRequired: boolean;
+  mfaError?: boolean;
 }
 
 /**
@@ -140,17 +141,20 @@ export async function getAuthenticatedProfile(): Promise<AuthProfileResult | nul
   }
 
   // Enforce AAL2 check concurrently with profile lookup so MFA cannot be bypassed on /api/** or SSR
-  const [{ data: aalData }, { data: existingProfile, error: profileError }] = await Promise.all([
-    supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
-    supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
-  ]);
-  const mfaRequired = isMfaVerificationRequired(aalData);
+  const [{ data: aalData, error: aalError }, { data: existingProfile, error: profileError }] =
+    await Promise.all([
+      supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+      supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
+    ]);
+  const mfaError = Boolean(aalError);
+  const mfaRequired = mfaError || isMfaVerificationRequired(aalData);
 
   if (existingProfile) {
     return {
       supabase,
       user,
       mfaRequired,
+      mfaError,
       profile: {
         ...(existingProfile as Profile),
         theme_preference:
@@ -190,6 +194,7 @@ export async function getAuthenticatedProfile(): Promise<AuthProfileResult | nul
         supabase,
         user,
         mfaRequired,
+        mfaError,
         profile: insertedProfile as Profile,
       };
     }
@@ -206,6 +211,15 @@ export async function requireApiAuth(): Promise<
     return {
       ok: false,
       response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    };
+  }
+  if (auth.mfaError) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "Unable to verify MFA status; please retry" },
+        { status: 503 },
+      ),
     };
   }
   if (auth.mfaRequired) {

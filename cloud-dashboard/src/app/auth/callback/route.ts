@@ -55,8 +55,9 @@ export async function GET(request: NextRequest) {
         { onConflict: "id", ignoreDuplicates: true },
       );
 
-      const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-      if (isMfaVerificationRequired(aal)) {
+      const { data: aal, error: aalError } =
+        await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aalError || isMfaVerificationRequired(aal)) {
         return NextResponse.redirect(
           `${origin}/mfa-verify?next=${encodeURIComponent(nextPath)}`,
         );

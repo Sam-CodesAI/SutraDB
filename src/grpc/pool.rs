@@ -19,9 +19,7 @@ use crate::error::SutraError;
 use crate::grpc::auth::{ApiKeyPolicy, AuthRegistry};
 use crate::grpc::metrics::MetricsRegistry;
 #[cfg(feature = "cloud-r2")]
-use crate::storage::r2_sync::{
-    refresh_collection_r2_ack, R2BackupResult, R2Client, R2Error,
-};
+use crate::storage::r2_sync::{R2BackupResult, R2Client, R2Error};
 use crate::storage::{
     atomic_write_with, index_sidecar_path, lock_path_for_storage, lsm_dir_for_storage,
     manifest_path_for as lsm_manifest_path_for, SutraHeader, WriteAheadLog, HEADER_SIZE,
@@ -1386,6 +1384,23 @@ impl CollectionPool {
         }
     }
 
+    /// Deletes remote R2/B2 objects for a dropped collection while holding `per_collection_lock`
+    /// so background sync cannot re-upload objects concurrently.
+    #[cfg(feature = "cloud-r2")]
+    pub async fn delete_collection_remote(&self, name: &str) -> Result<usize, Box<Status>> {
+        let Some(ref r2) = self.r2 else {
+            return Ok(0);
+        };
+        let sync_lock = self.per_collection_lock(name).await;
+        let _guard = sync_lock.lock().await;
+        let deleted = r2
+            .delete_collection_objects(name)
+            .await
+            .map_err(|e| Box::new(Self::map_r2_err_to_status(e)))?;
+        r2.remove_status(name);
+        Ok(deleted)
+    }
+
     #[cfg(feature = "cloud-r2")]
     pub async fn backup_collection_to_r2(&self, name: &str) -> Result<R2BackupResult, Box<Status>> {
         validate_collection_name(name).map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?;
@@ -1464,14 +1479,18 @@ impl CollectionPool {
             .map_err(|e| Box::new(crate::grpc::service::sutra_err_to_status(e)))?
         };
 
-        // Phase 2: Hold per-collection async lock across HTTP uploads (never holding NativeCollection lock!)
+        // Phase 2: Hold per-collection async lock across HTTP uploads (NativeCollection write lock is acquired
+        // inside sync_collection_from_dir_for_handle strictly around post-ACK local manifest persistence).
         let sync_lock = self.per_collection_lock(name).await;
         let _guard = sync_lock.lock().await;
 
         let mut last_err = None;
         let mut synced_opt = None;
         for attempt in 0..3 {
-            match r2.sync_collection_from_dir(name, &storage_dir, true).await {
+            match r2
+                .sync_collection_from_dir_for_handle(name, &storage_dir, true, Some(&col_arc))
+                .await
+            {
                 Ok(Some(res)) => {
                     synced_opt = Some(res);
                     break;
@@ -1503,17 +1522,9 @@ impl CollectionPool {
             }
         };
 
-        // Phase 3: Refresh in-memory manifest ACK metadata & catalog hints
+        // Phase 3: Refresh catalog hints (in-memory manifest ACK already updated under write lock in Phase 2)
         {
-            let mut col = col_arc.write().await;
-            refresh_collection_r2_ack(
-                &mut col,
-                res.generation,
-                res.synced_lsn,
-                Some(&res.etag),
-                &res.pruned_wal_names,
-                &res.removed_gc_ids,
-            );
+            let col = col_arc.read().await;
             let st = r2.get_status(name);
             let mut cat = self.catalog.write().await;
             if let Some(ce) = cat.get_mut(name) {
@@ -1729,19 +1740,16 @@ impl CollectionPool {
                         continue;
                     };
 
-                    match r2.sync_collection_from_dir(&col_name, &storage_dir, false).await {
+                    match r2
+                        .sync_collection_from_dir_for_handle(
+                            &col_name,
+                            &storage_dir,
+                            false,
+                            resident_handle.as_ref(),
+                        )
+                        .await
+                    {
                         Ok(Some(res)) => {
-                            if let Some(ref h) = resident_handle {
-                                let mut col = h.write().await;
-                                refresh_collection_r2_ack(
-                                    &mut col,
-                                    res.generation,
-                                    res.synced_lsn,
-                                    Some(&res.etag),
-                                    &res.pruned_wal_names,
-                                    &res.removed_gc_ids,
-                                );
-                            }
                             let ts = r2.get_status(&col_name).r2_last_sync_ts;
                             let mut cat = pool.catalog.write().await;
                             if let Some(ce) = cat.get_mut(&col_name) {

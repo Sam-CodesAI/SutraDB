@@ -328,7 +328,10 @@ impl ApiKeyPolicy {
     }
 
     pub fn is_cluster_admin(&self) -> bool {
-        self.role == Role::Admin && self.tenant_namespace.is_none()
+        self.role == Role::Admin
+            && self.tenant_namespace.is_none()
+            && self.collections.is_none()
+            && self.prefixes.is_none()
     }
 
     pub fn allows_collection(&self, collection_name: &str) -> bool {
@@ -1278,5 +1281,41 @@ mod tests {
         let dir3 = tempfile::tempdir().unwrap();
         let reg3 = AuthRegistry::new(AuthConfig { policies: vec![] }, Some(dir3.path()));
         assert_eq!(reg3.restore_keys_from_bytes_if_missing(legacy_json).unwrap(), 1);
+    }
+
+    #[test]
+    fn scoped_admin_is_not_cluster_admin() {
+        let base = ApiKeyPolicy {
+            key_id: "k".into(),
+            key_prefix: "sk_sutra_adm".into(),
+            key_hash: [0u8; 32],
+            role: Role::Admin,
+            collections: None,
+            prefixes: None,
+            tenant_namespace: None,
+            max_qps: None,
+            max_docs: None,
+            max_collections: None,
+            expires_at: None,
+            agent_id: None,
+            from_env_source: false,
+        };
+        assert!(base.is_cluster_admin());
+
+        let mut col_scoped = base.clone();
+        col_scoped.collections = Some(vec!["sandbox".into()]);
+        assert!(!col_scoped.is_cluster_admin());
+
+        let mut wildcard_col_scoped = base.clone();
+        wildcard_col_scoped.collections = Some(vec!["*".into()]);
+        assert!(!wildcard_col_scoped.is_cluster_admin());
+
+        let mut prefix_scoped = base.clone();
+        prefix_scoped.prefixes = Some(vec!["dev_".into()]);
+        assert!(!prefix_scoped.is_cluster_admin());
+
+        let mut tenant_scoped = base;
+        tenant_scoped.tenant_namespace = Some("ns_a".into());
+        assert!(!tenant_scoped.is_cluster_admin());
     }
 }

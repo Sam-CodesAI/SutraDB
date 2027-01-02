@@ -80,7 +80,7 @@ export async function proxy(request: NextRequest) {
   const needsProfileCheck = isProtectedPath(pathname) || AUTH_ENTRY_PATHS.has(pathname);
 
   // Run TOTP AAL2 check and onboarding profile lookup concurrently once user is known
-  const [{ data: aal }, profileLookup] = await Promise.all([
+  const [{ data: aal, error: aalError }, profileLookup] = await Promise.all([
     supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
     needsProfileCheck
       ? supabase
@@ -91,7 +91,7 @@ export async function proxy(request: NextRequest) {
       : Promise.resolve({ data: null }),
   ]);
 
-  const needsMfa = isMfaVerificationRequired(aal);
+  const needsMfa = Boolean(aalError) || isMfaVerificationRequired(aal);
 
   if (needsMfa) {
     if (pathname !== "/mfa-verify") {
