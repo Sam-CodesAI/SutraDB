@@ -269,6 +269,8 @@ begin
 end;
 $$;
 
+revoke all on function public.handle_new_user() from public, anon, authenticated;
+
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
   after insert on auth.users
@@ -296,7 +298,7 @@ as $$
   );
 $$;
 
-revoke all on function public.is_sutra_owner() from public;
+revoke all on function public.is_sutra_owner() from public, anon;
 grant execute on function public.is_sutra_owner() to authenticated;
 
 -- 6. Guard profile updates: block quota/tier escalation, handle spoofing & lock tenant_namespace once onboarded or keys exist
@@ -343,6 +345,8 @@ begin
   return new;
 end;
 $$;
+
+revoke all on function public.guard_profile_update() from public, anon, authenticated;
 
 drop trigger if exists protect_profile_fields on public.profiles;
 create trigger protect_profile_fields
@@ -393,6 +397,8 @@ begin
 end;
 $$;
 
+revoke all on function public.guard_profile_insert() from public, anon, authenticated;
+
 drop trigger if exists protect_profile_insert on public.profiles;
 create trigger protect_profile_insert
   before insert on public.profiles
@@ -413,6 +419,8 @@ begin
   return new;
 end;
 $$;
+
+revoke all on function public.guard_upgrade_request_insert() from public, anon, authenticated;
 
 drop trigger if exists protect_upgrade_request_insert on public.upgrade_requests;
 create trigger protect_upgrade_request_insert
