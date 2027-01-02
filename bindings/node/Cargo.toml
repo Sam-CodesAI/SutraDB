@@ -1,6 +1,6 @@
 [package]
 name = "sutradb-node"
-version = "6.3.1"
+version = "6.3.2"
 edition = "2021"
 license = "MIT"
 description = "Native Node.js & TypeScript N-API bindings for SutraDB"
