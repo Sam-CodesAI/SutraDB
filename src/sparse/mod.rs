@@ -12,6 +12,8 @@ pub struct SparseVector {
 }
 
 impl SparseVector {
+    /// Constructs a validated `SparseVector` sorted ascending by dimension index.
+    /// Duplicate dimension indices are coalesced by summing their values.
     pub fn try_new(indices: Vec<u32>, values: Vec<f32>) -> Result<Self, SutraError> {
         if indices.len() != values.len() {
             return Err(SutraError::DimensionMismatch {
@@ -22,11 +24,17 @@ impl SparseVector {
         let mut pairs: Vec<(u32, f32)> = indices.into_iter().zip(values).collect();
         pairs.sort_by_key(|p| p.0);
 
-        let mut sorted_indices = Vec::with_capacity(pairs.len());
-        let mut sorted_values = Vec::with_capacity(pairs.len());
+        let mut sorted_indices: Vec<u32> = Vec::with_capacity(pairs.len());
+        let mut sorted_values: Vec<f32> = Vec::with_capacity(pairs.len());
         for (idx, val) in pairs {
-            sorted_indices.push(idx);
-            sorted_values.push(val);
+            if sorted_indices.last().copied() == Some(idx) {
+                if let Some(last_val) = sorted_values.last_mut() {
+                    *last_val += val;
+                }
+            } else {
+                sorted_indices.push(idx);
+                sorted_values.push(val);
+            }
         }
 
         Ok(Self {
@@ -77,6 +85,11 @@ impl SparseVector {
     }
 }
 
+#[inline]
+fn is_wand_unsafe_weight(w: f32) -> bool {
+    !w.is_finite() || w < 0.0
+}
+
 /// Inverted posting list for a single sparse dimension with ascending `doc_ids`
 /// and precomputed `max_weight` for WAND dynamic pruning.
 #[derive(Clone, Debug, Default)]
@@ -84,32 +97,62 @@ pub struct PostingList {
     pub doc_ids: Vec<u32>,
     pub weights: Vec<f32>,
     pub max_weight: f32,
+    /// Number of negative or non-finite weights currently stored in this list,
+    /// allowing `SparseIndex::search` to check WAND eligibility in O(1).
+    pub invalid_wand_count: usize,
 }
 
 impl PostingList {
+    #[inline]
+    pub fn has_invalid_wand_weights(&self) -> bool {
+        self.invalid_wand_count > 0
+    }
+
+    #[inline]
+    fn recompute_max_weight(&mut self) {
+        self.max_weight = self
+            .weights
+            .iter()
+            .copied()
+            .fold(0.0f32, |acc, w| if w.is_finite() { acc.max(w) } else { acc });
+    }
+
     /// Appends or inserts `(doc_id, weight)` while keeping `doc_ids` sorted ascending.
     pub fn add(&mut self, doc_id: u32, weight: f32) {
         if self.doc_ids.last().is_none_or(|&last| doc_id > last) {
             self.doc_ids.push(doc_id);
             self.weights.push(weight);
+            if is_wand_unsafe_weight(weight) {
+                self.invalid_wand_count += 1;
+            }
         } else {
             match self.doc_ids.binary_search(&doc_id) {
                 Ok(pos) => {
+                    let old_w = self.weights[pos];
+                    if is_wand_unsafe_weight(old_w) {
+                        self.invalid_wand_count = self.invalid_wand_count.saturating_sub(1);
+                    }
+                    if is_wand_unsafe_weight(weight) {
+                        self.invalid_wand_count += 1;
+                    }
                     self.weights[pos] = weight;
-                    if weight > self.max_weight {
+                    if weight.is_finite() && weight > self.max_weight {
                         self.max_weight = weight;
                     } else {
-                        self.max_weight = self.weights.iter().copied().fold(0.0f32, f32::max);
+                        self.recompute_max_weight();
                     }
                     return;
                 }
                 Err(pos) => {
                     self.doc_ids.insert(pos, doc_id);
                     self.weights.insert(pos, weight);
+                    if is_wand_unsafe_weight(weight) {
+                        self.invalid_wand_count += 1;
+                    }
                 }
             }
         }
-        if weight > self.max_weight {
+        if weight.is_finite() && weight > self.max_weight {
             self.max_weight = weight;
         }
     }
@@ -217,11 +260,15 @@ impl SparseIndex {
                     if let Ok(pos) = list.doc_ids.binary_search(&doc_id) {
                         list.doc_ids.remove(pos);
                         let removed_w = list.weights.remove(pos);
+                        if is_wand_unsafe_weight(removed_w) {
+                            list.invalid_wand_count = list.invalid_wand_count.saturating_sub(1);
+                        }
                         if list.weights.is_empty() {
                             list.max_weight = 0.0;
+                            list.invalid_wand_count = 0;
                             remove_list = true;
                         } else if removed_w >= list.max_weight - f32::EPSILON {
-                            list.max_weight = list.weights.iter().copied().fold(0.0f32, f32::max);
+                            list.recompute_max_weight();
                         }
                     }
                 }
@@ -262,7 +309,8 @@ impl SparseIndex {
     }
 
     /// Searches the sparse inverted index using lossless Weak AND (WAND) dynamic pruning.
-    /// Falls back to exact accumulator only if any posting or query weight is negative.
+    /// Checks per-list `invalid_wand_count` in O(1) and falls back to exact accumulator
+    /// only if any active posting list or query weight is negative or non-finite.
     pub fn search(
         &self,
         query: &SparseVector,
@@ -281,7 +329,7 @@ impl SparseIndex {
             }
             if let Some(list) = self.postings.get(&dim) {
                 if !list.doc_ids.is_empty() {
-                    if q_val < 0.0 || list.weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
+                    if q_val < 0.0 || list.has_invalid_wand_weights() {
                         has_negative = true;
                     }
                     active_lists.push((list, q_val));
@@ -489,5 +537,59 @@ mod tests {
                 assert!((ws - es).abs() < 1e-5, "WAND score mismatch: {} vs {}", ws, es);
             }
         }
+    }
+
+    #[test]
+    fn test_sparse_vector_coalesces_duplicate_indices() {
+        let v = SparseVector::try_new(vec![5, 2, 5, 2, 9], vec![1.5, 0.4, 2.5, 0.6, 3.0]).unwrap();
+        assert_eq!(v.indices, vec![2, 5, 9]);
+        assert!((v.values[0] - 1.0).abs() < 1e-6);
+        assert!((v.values[1] - 4.0).abs() < 1e-6);
+        assert!((v.values[2] - 3.0).abs() < 1e-6);
+
+        let q = SparseVector::new(vec![2, 5], vec![2.0, 0.5]);
+        assert!((v.dot(&q) - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_wand_invalid_weight_tracking_and_fallback() {
+        let mut index = SparseIndex::new();
+        index.add_document(0, &SparseVector::new(vec![1, 2], vec![2.0, 1.0]));
+        index.add_document(1, &SparseVector::new(vec![1, 2], vec![1.5, 3.0]));
+        assert!(!index.postings[&1].has_invalid_wand_weights());
+        assert!(!index.postings[&2].has_invalid_wand_weights());
+
+        // Inserting a negative weight marks only the affected posting list unsafe for WAND.
+        index.add_document(2, &SparseVector::new(vec![1, 2], vec![-1.0, 2.0]));
+        assert!(index.postings[&1].has_invalid_wand_weights());
+        assert!(!index.postings[&2].has_invalid_wand_weights());
+
+        // Search must fall back cleanly to exact scoring and match exhaustive results.
+        let query = SparseVector::new(vec![1, 2], vec![1.0, 1.0]);
+        let hits = index.search(&query, 5, None);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].0, 1);
+        assert!((hits[0].1 - 4.5).abs() < 1e-5);
+        assert_eq!(hits[1].0, 0);
+        assert!((hits[1].1 - 3.0).abs() < 1e-5);
+        assert_eq!(hits[2].0, 2);
+        assert!((hits[2].1 - 1.0).abs() < 1e-5);
+
+        // Overwriting doc 2's negative posting with positive restores O(1) WAND fast path.
+        index.postings.get_mut(&1).unwrap().add(2, 0.5);
+        assert!(!index.postings[&1].has_invalid_wand_weights());
+
+        // Inserting and removing a doc with a negative weight also restores the fast path.
+        index.add_document(3, &SparseVector::new(vec![1], vec![-0.8]));
+        assert!(index.postings[&1].has_invalid_wand_weights());
+        index.remove_document(3);
+        assert!(!index.postings[&1].has_invalid_wand_weights());
+
+        // Non-finite (inf) weight also triggers unsafe tracking until removed.
+        index.add_document(4, &SparseVector::new(vec![1], vec![f32::INFINITY]));
+        assert!(index.postings[&1].has_invalid_wand_weights());
+        assert!((index.postings[&1].max_weight - 2.0).abs() < 1e-5);
+        index.remove_document(4);
+        assert!(!index.postings[&1].has_invalid_wand_weights());
     }
 }

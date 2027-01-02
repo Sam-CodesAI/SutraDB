@@ -537,7 +537,7 @@ impl std::fmt::Display for SimdLevel {
 pub fn detect_simd_capabilities() -> SimdLevel {
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") {
+        if is_x86_feature_detected!("avx512f") {
             return SimdLevel::AVX512;
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {

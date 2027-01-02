@@ -943,7 +943,7 @@ impl HNSWIndex {
                 .collect();
             let neighbors = Self::select_neighbors_heuristic_source(
                 &filtered_cands,
-                self.config.m,
+                m_max,
                 source,
             );
             self.layers[l][idx] = neighbors.clone();
@@ -1029,7 +1029,7 @@ impl HNSWIndex {
         let insert_top = node_level.min(self.max_level);
         for l in (0..=insert_top).rev() {
             let m_max = if l == 0 { self.config.m0 } else { self.config.m };
-            let m_select = self.config.m;
+            let m_select = m_max;
             Self::search_layer_source(
                 self.layers[l].as_slice(),
                 &self.tombstones,
@@ -1257,7 +1257,7 @@ impl HNSWIndex {
                         }
                         Self::select_neighbors_heuristic_into(
                             &scratch.filtered_cands,
-                            m,
+                            m_max,
                             source,
                             &mut scratch.selected_buf,
                             &mut scratch.discarded_buf,

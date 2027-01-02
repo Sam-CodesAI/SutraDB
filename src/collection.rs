@@ -44,6 +44,35 @@ fn current_epoch_s() -> u64 {
         .unwrap_or(0)
 }
 
+#[inline]
+fn is_expires_at_expired(meta: &Value, now_s: i64) -> bool {
+    let Some(val) = meta.get("expires_at") else {
+        return false;
+    };
+    let check_scalar = |v: &Value| -> bool {
+        match v {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    i <= now_s
+                } else if let Some(u) = n.as_u64() {
+                    u <= now_s.max(0) as u64
+                } else if let Some(f) = n.as_f64() {
+                    f.is_finite() && f <= now_s as f64
+                } else {
+                    false
+                }
+            }
+            Value::String(s) => crate::filter::parse_iso8601_epoch_ms(s)
+                .is_some_and(|ms| ms <= now_s.saturating_mul(1000)),
+            _ => false,
+        }
+    };
+    match val {
+        Value::Array(arr) => arr.iter().any(check_scalar),
+        other => check_scalar(other),
+    }
+}
+
 /// Per-document lifecycle options supplied on `upsert_with_options` / HTTP `/upsert`.
 #[derive(Debug, Clone, Default)]
 pub struct UpsertDocMeta {
@@ -507,6 +536,7 @@ pub struct NativeCollection {
     pub use_pq: bool,
     pub id_to_index: HashMap<String, usize>,
     pub tombstones: Vec<bool>,
+    pub(crate) memtable_tombstone_count: usize,
     pub bm25: BM25Index,
     pub hnsw: Option<HNSWIndex>,
     pub ivf: Option<IVFIndex>,
@@ -614,6 +644,7 @@ impl NativeCollection {
             use_pq: false,
             id_to_index: HashMap::new(),
             tombstones: Vec::new(),
+            memtable_tombstone_count: 0,
             bm25: BM25Index::with_analyzer(1.5, 0.75, analyzer),
             hnsw: None,
             ivf: None,
@@ -731,46 +762,59 @@ impl NativeCollection {
         self.sealed.read().map(|s| !s.is_empty()).unwrap_or(false)
     }
 
+    #[inline]
     fn memtable_active_count(&self) -> usize {
-        if self.tombstones.is_empty() {
-            self.documents.len()
-        } else {
-            self.tombstones.iter().filter(|&&t| !t).count()
-        }
+        self.documents.len().saturating_sub(self.memtable_tombstone_count)
     }
 
-    /// Looks up any live document by ID across both the active memtable and sealed segments in O(1).
+    /// Looks up any live, non-expired document by ID across both the active memtable and sealed segments in O(1).
     pub fn get_document_by_id(&self, doc_id: &str) -> Option<Cow<'_, NativeDocument>> {
+        let now_s = current_epoch_s() as i64;
         if let Some(loc) = self.doc_locator.get(doc_id).copied() {
             return match loc {
                 DocLocation::Memtable(idx) => {
                     if idx < self.tombstones.len() && self.tombstones[idx] {
                         None
                     } else {
-                        self.documents.get(idx)
+                        self.documents
+                            .get(idx)
+                            .filter(|doc| !is_expires_at_expired(&doc.metadata, now_s))
                     }
                 }
                 DocLocation::Sealed { segment_id, local_idx } => {
                     let guard = self.sealed.read().ok()?;
                     let seg = guard.iter().find(|s| s.segment_id == segment_id)?;
-                    seg.get_document(local_idx).ok().flatten().map(Cow::Owned)
+                    seg.get_document(local_idx)
+                        .ok()
+                        .flatten()
+                        .filter(|doc| !is_expires_at_expired(&doc.metadata, now_s))
+                        .map(Cow::Owned)
                 }
             };
         }
         if let Some(&idx) = self.id_to_index.get(doc_id) {
             if idx >= self.tombstones.len() || !self.tombstones[idx] {
-                return self.documents.get(idx);
+                return self
+                    .documents
+                    .get(idx)
+                    .filter(|doc| !is_expires_at_expired(&doc.metadata, now_s));
             }
         }
         None
     }
 
-    /// Looks up a live vector by document ID across memtable and sealed segments in O(1).
+    /// Looks up a live, non-expired vector by document ID across memtable and sealed segments in O(1).
     pub fn get_vector_by_id(&self, doc_id: &str) -> Option<Cow<'_, [f32]>> {
+        let now_s = current_epoch_s() as i64;
         if let Some(loc) = self.doc_locator.get(doc_id).copied() {
             return match loc {
                 DocLocation::Memtable(idx) => {
-                    if idx < self.tombstones.len() && self.tombstones[idx] {
+                    if (idx < self.tombstones.len() && self.tombstones[idx])
+                        || self
+                            .documents
+                            .get(idx)
+                            .is_some_and(|doc| is_expires_at_expired(&doc.metadata, now_s))
+                    {
                         None
                     } else {
                         self.get_vector(idx)
@@ -779,7 +823,13 @@ impl NativeCollection {
                 DocLocation::Sealed { segment_id, local_idx } => {
                     let guard = self.sealed.read().ok()?;
                     let seg = guard.iter().find(|s| s.segment_id == segment_id)?;
-                    if seg.is_tombstoned(local_idx) {
+                    if seg.is_tombstoned(local_idx)
+                        || seg
+                            .get_document_raw(local_idx)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|doc| is_expires_at_expired(&doc.metadata, now_s))
+                    {
                         None
                     } else {
                         seg.get_vector(local_idx).map(|v| Cow::Owned(v.into_owned()))
@@ -789,6 +839,13 @@ impl NativeCollection {
         }
         if let Some(&idx) = self.id_to_index.get(doc_id) {
             if idx >= self.tombstones.len() || !self.tombstones[idx] {
+                if self
+                    .documents
+                    .get(idx)
+                    .is_some_and(|doc| is_expires_at_expired(&doc.metadata, now_s))
+                {
+                    return None;
+                }
                 return self.get_vector(idx);
             }
         }
@@ -1787,8 +1844,9 @@ impl NativeCollection {
                     self.bm25.update_document(existing_idx as u32, &old_doc.text, &doc.text);
                 }
                 self.documents.set(existing_idx, doc);
-                if existing_idx < self.tombstones.len() {
+                if existing_idx < self.tombstones.len() && self.tombstones[existing_idx] {
                     self.tombstones[existing_idx] = false;
+                    self.memtable_tombstone_count = self.memtable_tombstone_count.saturating_sub(1);
                 }
                 if track_hnsw {
                     if let Some(ref mut hnsw) = self.hnsw {
@@ -1910,20 +1968,24 @@ impl NativeCollection {
         self.insert(documents, vectors)
     }
 
-    /// Finds active document IDs with `metadata["logical_key"] == logical_key` in the matching `namespace`.
+    /// Finds active (non-tombstoned, non-expired) document IDs with
+    /// `metadata["logical_key"] == logical_key` in the matching `namespace`.
     pub fn find_active_ids_by_logical_key(
         &self,
         namespace: Option<&str>,
         logical_key: &str,
     ) -> Vec<String> {
+        let now_s = current_epoch_s() as i64;
         let flt = serde_json::json!({ "logical_key": logical_key });
         let mut ids = Vec::new();
+        let mem_expired = self.metadata_index.expired_bitmap(now_s);
         match self.metadata_index.evaluate_filter_checked(Some(&flt)) {
             Some((bm, true)) => {
                 for doc_id in bm.iter() {
                     let idx = doc_id as usize;
                     if idx < self.documents.len()
                         && (idx >= self.tombstones.len() || !self.tombstones[idx])
+                        && !mem_expired.contains(doc_id)
                         && self.documents.namespace_at(idx) == namespace
                     {
                         if let Some(id) = self.documents.id_at(idx) {
@@ -1932,12 +1994,31 @@ impl NativeCollection {
                     }
                 }
             }
-            _ => {
-                for idx in 0..self.documents.len() {
-                    if idx < self.tombstones.len() && self.tombstones[idx] {
+            Some((bm, false)) => {
+                for doc_id in bm.iter() {
+                    let idx = doc_id as usize;
+                    if idx >= self.documents.len()
+                        || (idx < self.tombstones.len() && self.tombstones[idx])
+                        || mem_expired.contains(doc_id)
+                        || self.documents.namespace_at(idx) != namespace
+                    {
                         continue;
                     }
-                    if self.documents.namespace_at(idx) != namespace {
+                    if let Some(doc) = self.documents.get(idx) {
+                        if doc.metadata.get("logical_key").and_then(|v| v.as_str())
+                            == Some(logical_key)
+                        {
+                            ids.push(doc.id.clone());
+                        }
+                    }
+                }
+            }
+            None => {
+                for idx in 0..self.documents.len() {
+                    if (idx < self.tombstones.len() && self.tombstones[idx])
+                        || mem_expired.contains(idx as u32)
+                        || self.documents.namespace_at(idx) != namespace
+                    {
                         continue;
                     }
                     if let Some(doc) = self.documents.get(idx) {
@@ -1950,13 +2031,30 @@ impl NativeCollection {
                 }
             }
         }
-        if let Ok(guard) = self.sealed.read() {
-            for seg in guard.iter() {
-                if let Some((bm, _)) = seg.metadata_index.evaluate_filter_checked(Some(&flt)) {
+        let guard = self.sealed.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for seg in guard.iter() {
+            let seg_expired = seg.metadata_index.expired_bitmap(now_s);
+            match seg.metadata_index.evaluate_filter_checked(Some(&flt)) {
+                Some((bm, true)) => {
                     for doc_id in bm.iter() {
                         let idx = doc_id as usize;
                         if idx < seg.doc_count
                             && !seg.is_tombstoned(idx)
+                            && !seg_expired.contains(doc_id)
+                            && seg.namespaces.get(&idx).map(|s| s.as_str()) == namespace
+                        {
+                            if let Ok(Some(doc)) = seg.get_document_raw(idx) {
+                                ids.push(doc.id);
+                            }
+                        }
+                    }
+                }
+                Some((bm, false)) => {
+                    for doc_id in bm.iter() {
+                        let idx = doc_id as usize;
+                        if idx < seg.doc_count
+                            && !seg.is_tombstoned(idx)
+                            && !seg_expired.contains(doc_id)
                             && seg.namespaces.get(&idx).map(|s| s.as_str()) == namespace
                         {
                             if let Ok(Some(doc)) = seg.get_document_raw(idx) {
@@ -1965,6 +2063,23 @@ impl NativeCollection {
                                 {
                                     ids.push(doc.id);
                                 }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for idx in 0..seg.doc_count {
+                        if seg.is_tombstoned(idx)
+                            || seg_expired.contains(idx as u32)
+                            || seg.namespaces.get(&idx).map(|s| s.as_str()) != namespace
+                        {
+                            continue;
+                        }
+                        if let Ok(Some(doc)) = seg.get_document_raw(idx) {
+                            if doc.metadata.get("logical_key").and_then(|v| v.as_str())
+                                == Some(logical_key)
+                            {
+                                ids.push(doc.id);
                             }
                         }
                     }
@@ -2082,7 +2197,9 @@ impl NativeCollection {
         Ok(retire_ids)
     }
 
-    /// Atomically upserts documents with optional TTL (`ttl_secs`) and superseding (`supersedes_id` / `logical_key`).
+    /// Upserts documents with optional TTL (`ttl_secs`) and superseding (`supersedes_id` / `logical_key`).
+    /// Inserts the new versions first and then tombstones retired IDs; this is insert-then-tombstone
+    /// rather than a single cross-step atomic transaction.
     pub fn upsert_with_options(
         &mut self,
         mut documents: Vec<NativeDocument>,
@@ -2320,6 +2437,7 @@ impl NativeCollection {
         for (id, idx) in mem_targets {
             if idx < self.tombstones.len() && !self.tombstones[idx] {
                 self.tombstones[idx] = true;
+                self.memtable_tombstone_count += 1;
                 deleted_count += 1;
 
                 self.metadata_index.remove_document(idx as u32);
@@ -2345,12 +2463,35 @@ impl NativeCollection {
     }
 
     pub fn count(&self) -> usize {
+        let now_s = current_epoch_s() as i64;
+        let mem_active = self.memtable_active_count();
+        let mem_expired = {
+            let bm = self.metadata_index.expired_bitmap(now_s);
+            if bm.is_empty() {
+                0
+            } else {
+                bm.iter()
+                    .filter(|&doc_id| {
+                        let idx = doc_id as usize;
+                        idx < self.documents.len()
+                            && (idx >= self.tombstones.len() || !self.tombstones[idx])
+                    })
+                    .count()
+            }
+        };
         let sealed_active: usize = self
             .sealed
             .read()
-            .map(|guard| guard.iter().map(|s| s.active_count()).sum())
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|s| s.active_count().saturating_sub(s.expired_active_count(now_s)))
+                    .sum()
+            })
             .unwrap_or(0);
-        self.memtable_active_count().saturating_add(sealed_active)
+        mem_active
+            .saturating_sub(mem_expired)
+            .saturating_add(sealed_active)
     }
 
     pub fn build_hnsw(&mut self, config: Option<HNSWConfig>) -> Result<(), SutraError> {
@@ -3027,7 +3168,7 @@ impl NativeCollection {
             self.documents.len().saturating_sub(dead.len() as usize).max(1)
         };
         let has_complex = filter.is_some_and(crate::filter::has_complex_operators);
-        let has_mem_tombstones = self.tombstones.iter().any(|&t| t);
+        let has_mem_tombstones = self.memtable_tombstone_count > 0;
         let exact_live_bm: Option<RoaringBitmap> = if !has_complex && namespace.is_none() {
             match eval_res {
                 Some((ref bm, true)) => {
@@ -4616,6 +4757,7 @@ impl NativeCollection {
         self.pq_vectors = PQArena::new(self.pq_codebook.as_ref().map_or(0, |c| c.m));
         self.id_to_index.clear();
         self.tombstones.clear();
+        self.memtable_tombstone_count = 0;
         self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer);
         self.metadata_index.clear();
         self.sparse_index = crate::sparse::SparseIndex::new();
@@ -4823,7 +4965,7 @@ impl NativeCollection {
                 }
             } else if !self.managed_async_compaction {
                 if let Some(_flight_guard) = CompactionFlightGuard::try_acquire(&self.compaction_in_flight) {
-                    let _ = self.compact_segments(Some(0.25));
+                    let _ = self.compact_segments_unguarded(Some(0.25));
                 }
             }
         }
@@ -5321,8 +5463,10 @@ impl NativeCollection {
         Ok(replaced_ids.len())
     }
 
-    /// Synchronously compacts eligible sealed segments using the non-blocking prepare/execute/commit protocol.
-    pub fn compact_segments(&mut self, tombstone_threshold: Option<f64>) -> Result<usize, SutraError> {
+    fn compact_segments_unguarded(
+        &mut self,
+        tombstone_threshold: Option<f64>,
+    ) -> Result<usize, SutraError> {
         let Some(plan) = self.prepare_segment_compaction(tombstone_threshold) else {
             return Ok(0);
         };
@@ -5334,23 +5478,33 @@ impl NativeCollection {
         )
     }
 
+    /// Synchronously compacts eligible sealed segments using the non-blocking prepare/execute/commit protocol.
+    /// Returns `Ok(0)` if another compaction is already in flight.
+    pub fn compact_segments(&mut self, tombstone_threshold: Option<f64>) -> Result<usize, SutraError> {
+        let Some(_flight_guard) = CompactionFlightGuard::try_acquire(&self.compaction_in_flight) else {
+            return Ok(0);
+        };
+        self.compact_segments_unguarded(tombstone_threshold)
+    }
+
     /// Spawns background segment compaction without holding collection locks during heavy merge + HNSW build.
+    /// Acquires `CompactionFlightGuard` before spawning so callers never race past the in-flight check.
     pub fn spawn_background_compaction(
         collection: Arc<RwLock<NativeCollection>>,
         tombstone_threshold: Option<f64>,
     ) -> std::thread::JoinHandle<Result<usize, SutraError>> {
-        std::thread::spawn(move || {
-            let flight_flag = {
-                let guard = collection
-                    .read()
-                    .map_err(|_| SutraError::InvalidQuery("Collection lock poisoned".into()))?;
-                Arc::clone(&guard.compaction_in_flight)
-            };
-            let Some(_flight_guard) = CompactionFlightGuard::try_acquire(&flight_flag) else {
-                return Ok(0);
-            };
-            Self::run_background_compaction_locked(collection, tombstone_threshold)
-        })
+        let flight_flag = match collection.read() {
+            Ok(guard) => Arc::clone(&guard.compaction_in_flight),
+            Err(_) => {
+                return std::thread::spawn(|| {
+                    Err(SutraError::InvalidQuery("Collection lock poisoned".into()))
+                });
+            }
+        };
+        let Some(flight_guard) = CompactionFlightGuard::try_acquire(&flight_flag) else {
+            return std::thread::spawn(|| Ok(0));
+        };
+        Self::spawn_background_compaction_with_guard(collection, tombstone_threshold, flight_guard)
     }
 
     fn spawn_background_compaction_with_guard(
@@ -5448,7 +5602,7 @@ impl NativeCollection {
             if let Some(_flight_guard) =
                 CompactionFlightGuard::try_acquire(&self.compaction_in_flight)
             {
-                let _ = self.compact_segments(None)?;
+                let _ = self.compact_segments_unguarded(None)?;
             }
             self.sync_manifest_disk()?;
             let mpath = manifest_path_for(&new_lsm);
@@ -5790,6 +5944,7 @@ impl NativeCollection {
         self.vectors_evicted = false;
         self.id_to_index.clear();
         self.tombstones.clear();
+        self.memtable_tombstone_count = 0;
         self.bm25 = BM25Index::with_analyzer(saved_k1, saved_b, saved_analyzer.clone());
         self.metadata_index.clear();
         self.sparse_index = crate::sparse::SparseIndex::new();
@@ -5926,6 +6081,7 @@ impl NativeCollection {
                 appended: Vec::new(),
             }));
             self.tombstones = vec![false; doc_count];
+            self.memtable_tombstone_count = 0;
             self.metadata_index = meta_idx;
             self.bm25 = bm25_restored;
         } else {
@@ -6051,11 +6207,14 @@ impl NativeCollection {
     }
 
     pub fn compact(&mut self) -> Result<(), SutraError> {
+        let Some(_flight_guard) = CompactionFlightGuard::try_acquire(&self.compaction_in_flight) else {
+            return Ok(());
+        };
         let _ = self.expire_stale_documents()?;
         if self.has_sealed_segments() {
-            self.compact_segments(Some(0.0))?;
+            self.compact_segments_unguarded(Some(0.0))?;
         }
-        let has_tombstones = self.tombstones.iter().any(|&t| t);
+        let has_tombstones = self.memtable_tombstone_count > 0;
         if !has_tombstones {
             if let Some(ref mut hnsw) = self.hnsw {
                 hnsw.compact_tombstones();
@@ -6119,6 +6278,7 @@ impl NativeCollection {
             self.doc_locator.insert(id, DocLocation::Memtable(idx));
         }
         self.tombstones = vec![false; self.documents.len()];
+        self.memtable_tombstone_count = 0;
         self.bm25 = new_bm25;
         self.metadata_index = new_meta_idx;
         self.sparse_index = new_sparse_idx;
@@ -6564,7 +6724,7 @@ mod tests {
         );
 
         col.build_hnsw(None).unwrap();
-        assert_eq!(col.count(), 3);
+        assert_eq!(col.count(), 2);
 
         // Unfiltered HNSW, exact filtered HNSW, and hybrid BM25+Vector must all hide d_past
         let hits_unfiltered = col
@@ -6620,7 +6780,7 @@ mod tests {
         )
         .unwrap();
         col.flush_memtable_for_shutdown().unwrap();
-        assert_eq!(col.count(), 3);
+        assert_eq!(col.count(), 2);
 
         let seg_flt = serde_json::json!({"tag": "seg"});
         let seg_hits = col
@@ -6920,5 +7080,206 @@ mod tests {
             doc.colbert_tokens.as_ref().unwrap(),
             &vec![vec![0.0, 1.0, 0.0, 0.0]]
         );
+    }
+
+    #[test]
+    fn test_ttl_hidden_from_lookups_count_and_logical_key() {
+        let dir = tempdir().unwrap();
+        let sp = dir.path().join("ttl_consistency.sutra");
+        let mut col =
+            NativeCollection::new("ttl_consistency".into(), 4, Metric::Cosine, Some(sp), true)
+                .unwrap();
+        let now_s = current_epoch_s();
+        let v = vec![1.0f32, 0.0, 0.0, 0.0];
+
+        // Memtable: one expired, one live (both sharing logical_key="k1")
+        col.insert(
+            vec![
+                NativeDocument {
+                    id: "m_exp".into(),
+                    text: "expired mem".into(),
+                    metadata: serde_json::json!({
+                        "logical_key": "k1",
+                        "expires_at": now_s.saturating_sub(60)
+                    }),
+                    namespace: Some("ns".into()),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "m_live".into(),
+                    text: "live mem".into(),
+                    metadata: serde_json::json!({
+                        "logical_key": "k1",
+                        "expires_at": now_s + 3600
+                    }),
+                    namespace: Some("ns".into()),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![v.clone(), v.clone()],
+        )
+        .unwrap();
+
+        assert_eq!(col.count(), 1);
+        assert!(col.get_document_by_id("m_exp").is_none());
+        assert!(col.get_vector_by_id("m_exp").is_none());
+        assert!(col.get_document_by_id("m_live").is_some());
+        assert!(col.get_vector_by_id("m_live").is_some());
+        assert_eq!(
+            col.find_active_ids_by_logical_key(Some("ns"), "k1"),
+            vec!["m_live".to_string()]
+        );
+
+        // Flush to sealed segment and verify all four paths stay consistent on sealed docs too.
+        col.flush_memtable_for_shutdown().unwrap();
+        assert_eq!(col.count(), 1);
+        assert!(col.get_document_by_id("m_exp").is_none());
+        assert!(col.get_vector_by_id("m_exp").is_none());
+        assert!(col.get_document_by_id("m_live").is_some());
+        assert!(col.get_vector_by_id("m_live").is_some());
+        assert_eq!(
+            col.find_active_ids_by_logical_key(Some("ns"), "k1"),
+            vec!["m_live".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_compaction_flight_guards_and_poisoned_sealed_lookup() {
+        let dir = tempdir().unwrap();
+        let sp = dir.path().join("guard_test.sutra");
+        let mut col =
+            NativeCollection::new("guard_test".into(), 4, Metric::Cosine, Some(sp), true).unwrap();
+        col.insert(
+            vec![
+                NativeDocument {
+                    id: "g1".into(),
+                    text: "doc one".into(),
+                    metadata: serde_json::json!({"logical_key": "lk"}),
+                    namespace: Some("ns".into()),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+                NativeDocument {
+                    id: "g2".into(),
+                    text: "doc two".into(),
+                    metadata: serde_json::json!({"logical_key": "lk2"}),
+                    namespace: Some("ns".into()),
+                    sparse_vector: None,
+                    colbert_tokens: None,
+                },
+            ],
+            vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        )
+        .unwrap();
+        col.flush_memtable_to_segment_internal(false).unwrap();
+        col.delete(&["g2".to_string()]).unwrap();
+
+        // While flight guard is held, compact_segments() and compact() return early without compacting.
+        let held = CompactionFlightGuard::try_acquire(&col.compaction_in_flight)
+            .expect("flight guard must be free");
+        assert_eq!(col.compact_segments(Some(0.0)).unwrap(), 0);
+        col.compact().unwrap();
+        assert_eq!(col.sealed_segment_count(), 1);
+        drop(held);
+
+        // spawn_background_compaction() acquires the guard before spawning, blocking concurrent callers.
+        let col_arc = Arc::new(std::sync::RwLock::new(col));
+        let bg = NativeCollection::spawn_background_compaction(Arc::clone(&col_arc), Some(0.0));
+        let bg_res = bg.join().unwrap().unwrap();
+        assert_eq!(bg_res, 1);
+
+        // Verify find_active_ids_by_logical_key recovers cleanly even if self.sealed is poisoned.
+        let sealed_clone = Arc::clone(&col_arc.read().unwrap().sealed);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _w = sealed_clone.write().unwrap();
+            panic!("intentional poison for test");
+        }));
+        assert!(sealed_clone.is_poisoned());
+        let ids = col_arc
+            .read()
+            .unwrap()
+            .find_active_ids_by_logical_key(Some("ns"), "lk");
+        assert_eq!(ids, vec!["g1".to_string()]);
+    }
+
+    #[test]
+    fn test_memtable_active_count_counter_invariants() {
+        let dir = tempdir().unwrap();
+        let sp = dir.path().join("tomb_counter.sutra");
+        let mut col =
+            NativeCollection::new("tomb_counter".into(), 4, Metric::Cosine, Some(sp.clone()), true)
+                .unwrap();
+        let make_doc = |id: &str| NativeDocument {
+            id: id.into(),
+            text: format!("doc {}", id),
+            metadata: serde_json::json!({}),
+            namespace: None,
+            sparse_vector: None,
+            colbert_tokens: None,
+        };
+        let v = vec![1.0f32, 0.0, 0.0, 0.0];
+
+        assert_eq!(col.memtable_active_count(), 0);
+        assert_eq!(col.memtable_tombstone_count, 0);
+
+        col.insert(
+            vec![make_doc("a"), make_doc("b"), make_doc("c")],
+            vec![v.clone(), v.clone(), v.clone()],
+        )
+        .unwrap();
+        assert_eq!(col.memtable_active_count(), 3);
+        assert_eq!(col.memtable_tombstone_count, 0);
+
+        // Delete "b" -> count drops to 2
+        assert_eq!(col.delete(&["b".to_string()]).unwrap(), 1);
+        assert_eq!(col.memtable_active_count(), 2);
+        assert_eq!(col.memtable_tombstone_count, 1);
+
+        // Re-delete "b" -> idempotent, counter unchanged
+        assert_eq!(col.delete(&["b".to_string()]).unwrap(), 0);
+        assert_eq!(col.memtable_active_count(), 2);
+        assert_eq!(col.memtable_tombstone_count, 1);
+
+        // Re-insert "b": delete removed id_to_index, so insert appends a new slot;
+        // active count returns to 3 while the old tombstoned slot remains until flush/compact.
+        col.insert(vec![make_doc("b")], vec![v.clone()]).unwrap();
+        assert_eq!(col.memtable_active_count(), 3);
+        assert_eq!(col.memtable_tombstone_count, 1);
+        assert_eq!(
+            col.tombstones.iter().filter(|&&t| t).count(),
+            col.memtable_tombstone_count
+        );
+
+        // Delete "a" and "c" -> flush resets memtable counter to 0
+        assert_eq!(col.delete(&["a".to_string(), "c".to_string()]).unwrap(), 2);
+        assert_eq!(col.memtable_active_count(), 1);
+        assert_eq!(col.memtable_tombstone_count, 3);
+        assert_eq!(
+            col.tombstones.iter().filter(|&&t| t).count(),
+            col.memtable_tombstone_count
+        );
+
+        col.flush_memtable_for_shutdown().unwrap();
+        assert_eq!(col.memtable_active_count(), 0);
+        assert_eq!(col.memtable_tombstone_count, 0);
+        assert_eq!(col.count(), 1);
+
+        // Reload preserves exact counts
+        drop(col);
+        let mut reopened = NativeCollection::new_without_replay(
+            "tomb_counter".into(),
+            4,
+            Metric::Cosine,
+            Some(sp),
+            true,
+            crate::bm25::Analyzer::default(),
+        )
+        .unwrap();
+        reopened.load(None::<&std::path::Path>).unwrap();
+        assert_eq!(reopened.memtable_active_count(), 0);
+        assert_eq!(reopened.memtable_tombstone_count, 0);
+        assert_eq!(reopened.count(), 1);
     }
 }

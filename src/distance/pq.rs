@@ -387,27 +387,41 @@ impl PQCodebook {
     /// Decodes (reconstructs) an approximate vector from its M-byte codes.
     pub fn decode(&self, pq_vec: &PQVector) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.dimension);
+        if self.k == 0 || self.sub_dim == 0 {
+            return out;
+        }
         for (m_idx, &code) in pq_vec.codes.iter().enumerate() {
-            if m_idx >= self.m {
+            if m_idx >= self.m || m_idx >= self.centroids.len() {
                 break;
             }
             let c = (code as usize).min(self.k - 1);
             let c_start = c * self.sub_dim;
             let c_end = c_start + self.sub_dim;
-            out.extend_from_slice(&self.centroids[m_idx][c_start..c_end]);
+            if c_end <= self.centroids[m_idx].len() {
+                out.extend_from_slice(&self.centroids[m_idx][c_start..c_end]);
+            }
         }
         out
     }
 
     /// Fallible computation of the Asymmetric Distance Computation (ADC) Lookup Table (LUT).
     pub fn try_compute_lut(&self, query: &[f32], metric: Metric) -> Result<Vec<f32>, SutraError> {
+        if self.k == 0 {
+            return Err(SutraError::InvalidQuery(
+                "Invalid PQ codebook: k must be greater than 0".into(),
+            ));
+        }
         if query.len() != self.dimension {
             return Err(SutraError::DimensionMismatch {
                 expected: self.dimension,
                 got: query.len(),
             });
         }
-        let mut lut = vec![0.0f32; self.m * self.k];
+        let lut_len = self
+            .m
+            .checked_mul(self.k)
+            .ok_or_else(|| SutraError::InvalidQuery("PQ codebook LUT size overflow".into()))?;
+        let mut lut = vec![0.0f32; lut_len];
 
         for m_idx in 0..self.m {
             let start = m_idx * self.sub_dim;
@@ -444,13 +458,21 @@ impl PQCodebook {
         lut: &[f32],
         metric: Metric,
     ) -> Result<f32, SutraError> {
+        if self.k == 0 {
+            return Err(SutraError::InvalidQuery(
+                "Invalid PQ codebook: k must be greater than 0".into(),
+            ));
+        }
         if codes.len() != self.m {
             return Err(SutraError::DimensionMismatch {
                 expected: self.m,
                 got: codes.len(),
             });
         }
-        let required_lut = self.m * self.k;
+        let required_lut = self
+            .m
+            .checked_mul(self.k)
+            .ok_or_else(|| SutraError::InvalidQuery("PQ codebook LUT size overflow".into()))?;
         if lut.len() < required_lut {
             return Err(SutraError::DimensionMismatch {
                 expected: required_lut,
@@ -524,5 +546,20 @@ mod tests {
 
         let adc_score = codebook.score_adc(&encoded, &lut, Metric::DotProduct);
         assert!(adc_score > 0.5);
+    }
+
+    #[test]
+    fn test_pq_zero_k_returns_error() {
+        let json = r#"{"dimension":4,"m":2,"k":0,"sub_dim":2,"centroids":[[],[]]}"#;
+        let corrupt: PQCodebook = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            corrupt.try_compute_lut(&[1.0, 0.0, 0.0, 0.0], Metric::DotProduct),
+            Err(SutraError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            corrupt.try_score_adc_slice(&[0, 0], &[], Metric::DotProduct),
+            Err(SutraError::InvalidQuery(_))
+        ));
+        assert!(corrupt.decode(&PQVector { codes: vec![0, 0] }).is_empty());
     }
 }

@@ -206,6 +206,22 @@ impl std::fmt::Debug for R2Config {
     }
 }
 
+fn is_loopback_host(host_authority: &str) -> bool {
+    let host = if let Some(rest) = host_authority.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(rest)
+    } else {
+        host_authority
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_authority)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl R2Config {
     pub fn is_configured_env() -> bool {
         let vars = [
@@ -263,6 +279,17 @@ impl R2Config {
             return Err(R2Error::Config(
                 "SUTRA_R2_ENDPOINT is missing host authority".into(),
             ));
+        }
+        if host_header.contains('@') || host_header.chars().any(|c| c.is_whitespace()) {
+            return Err(R2Error::Config(
+                "SUTRA_R2_ENDPOINT host authority must not contain userinfo or whitespace".into(),
+            ));
+        }
+        if scheme_lower == "http" && !is_loopback_host(host_header) {
+            return Err(R2Error::Config(format!(
+                "SUTRA_R2_ENDPOINT '{}' must use https:// (plaintext http:// is allowed only for loopback hosts)",
+                endpoint_trimmed
+            )));
         }
         let origin = format!("{}://{}", scheme_lower, host_header);
 
@@ -476,6 +503,7 @@ impl R2Client {
     pub fn new(config: R2Config) -> Result<Arc<Self>, R2Error> {
         let http = Client::builder()
             .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()
@@ -1227,6 +1255,23 @@ impl R2Client {
                 post_local.remote_etag.clone(),
                 ts,
             );
+        } else if need_manifest_put && !effective_etag.is_empty() {
+            // Local generation advanced mid-sync: do NOT advance remote_synced_lsn or
+            // prune local rotated WALs/tombstones, but record the new remote_etag so the
+            // next sync does not hit a sticky 412 PreconditionFailed with a stale ETag.
+            if post_local.remote_etag.as_deref() != Some(effective_etag.as_str()) {
+                post_local.remote_etag = Some(effective_etag.clone());
+                post_local.save_atomic(&manifest_path)?;
+                if let Some(ref mut col) = col_guard {
+                    if let Some(ref mut m) = col.lsm_manifest {
+                        m.remote_etag = Some(effective_etag.clone());
+                    }
+                }
+            }
+            if let Ok(mut guard) = self.status.lock() {
+                let entry = guard.entry(collection_name.to_string()).or_default();
+                entry.etag = Some(effective_etag.clone());
+            }
         }
         drop(col_guard);
 
@@ -2183,6 +2228,111 @@ mod tests {
             matches!(err, R2Error::Storage(ref msg) if msg.contains("corrupt rotated WAL")),
             "unexpected error: {:?}",
             err
+        );
+    }
+
+    #[test]
+    fn enforces_https_only_for_non_loopback_endpoints() {
+        for bad in [
+            "http://s3.us-east-1.amazonaws.com",
+            "http://acct.r2.cloudflarestorage.com",
+            "http://localhost.evil.example:9000",
+            "http://127.0.0.1.nip.io",
+            "http://localhost@evil.example",
+        ] {
+            let err = R2Config::from_env_with(base_env(bad, &[]))
+                .expect_err(&format!("expected {} to be rejected", bad));
+            assert!(
+                matches!(err, R2Error::Config(_)),
+                "expected R2Error::Config for {}, got {:?}",
+                bad,
+                err
+            );
+        }
+
+        for ok in [
+            "https://acct.r2.cloudflarestorage.com",
+            "http://localhost:9000",
+            "http://127.0.0.1:8080",
+            "http://[::1]:9000",
+        ] {
+            assert!(
+                R2Config::from_env_with(base_env(ok, &[])).unwrap().is_some(),
+                "expected {} to be accepted",
+                ok
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disables_http_redirects_on_r2_client() {
+        let (origin, server) = spawn_mock_s3(vec![(
+            302,
+            vec![("Location".into(), "http://127.0.0.1:1/should-not-follow".into())],
+            Vec::new(),
+        )]);
+        let client = client_for(&origin, true);
+        let err = client
+            .get_object("meta/test")
+            .await
+            .expect_err("302 redirect must not be followed");
+        assert!(matches!(err, R2Error::Http { status: 302, .. }));
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn advances_remote_etag_when_generation_bumps_mid_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sutra_path = tmp.path().join("genbump.sutra");
+        let lsm_dir = lsm_dir_for_storage(&sutra_path);
+        std::fs::create_dir_all(&lsm_dir).unwrap();
+        let mpath = manifest_path_for(&lsm_dir);
+
+        let mut manifest = CollectionManifest::new(4, "cosine");
+        manifest.generation = 1;
+        manifest.flushed_lsn = 5;
+        manifest.remote_synced_lsn = 0;
+        manifest.remote_etag = Some("\"etag-v1\"".to_string());
+        manifest.save_atomic(&mpath).unwrap();
+
+        // Mock S3 accepts MANIFEST.json PUT with new ETag "etag-v2", while bumping local
+        // generation from 1 -> 2 before post-ACK runs (simulating concurrent foreground write).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{}", port);
+        let mpath_bg = mpath.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let mut bumped = CollectionManifest::load(&mpath_bg).unwrap().unwrap();
+            bumped.generation = 2;
+            bumped.flushed_lsn = 9;
+            bumped.save_atomic(&mpath_bg).unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nETag: \"etag-v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let client = client_for(&origin, true);
+        let _ = client
+            .sync_collection_from_dir("genbump", tmp.path(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+
+        let post = CollectionManifest::load(&mpath).unwrap().unwrap();
+        assert_eq!(post.generation, 2);
+        assert_eq!(
+            post.remote_synced_lsn, 0,
+            "must NOT advance remote_synced_lsn across generation mismatch"
+        );
+        assert_eq!(
+            post.remote_etag.as_deref(),
+            Some("\"etag-v2\""),
+            "must advance remote_etag after successful PUT to prevent sticky 412"
         );
     }
 }
